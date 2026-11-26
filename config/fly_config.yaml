@@ -16,35 +16,35 @@ preflight_stable_seconds: 1
 # 起飞阶段的目标高度
 takeoff_height_m: 1.0
 # 起飞阶段的垂直上升速度
-takeoff_speed_mps: 0.8
+takeoff_speed_mps: 1.0
 # 搜索阶段需要维持的目标高度
 search_height_m: 1.0
 # 搜索目标的最长持续时间，超时后进入降落阶段，单位：秒
 search_timeout_seconds: 20.0
 # 目标短时丢失后继续使用最近一次识别位置的最长时间，单位：秒
 # 设为 0 表示不保持；超时后返回搜索状态
-target_loss_hold_seconds: 2.0
+target_loss_hold_seconds: 1.0
 # 搜索阶段的偏航旋转速度
-search_yaw_speed_deg_s: 30.0
+search_yaw_speed_deg_s: 60.0
 # 无人机到引导灯的目标距离，到达后开始稳定计时，单位：米
 target_distance_m: 0.50
 # 目标距离允许误差，单位：米
-target_distance_tolerance_m: 0.06
+target_distance_tolerance_m: 0.10
 # 引导灯左右方向的位置允许误差，单位：米
-lateral_tolerance_m: 0.06
+lateral_tolerance_m: 0.10
 # 搜索阶段目标高度的上下允许误差，单位：米
-# 程序在 search_height_m - height_tolerance_m 到
-# search_height_m + height_tolerance_m 范围内持续发送 vertical_speed_mps
-height_tolerance_m: 0.06
+# 超出 search_height_m ± height_tolerance_m 时，使用 vertical_speed_mps 的速度大小修正高度；
+# 在误差范围内不发送垂直速度（vz 为 0）
+height_tolerance_m: 0.03
 # 引导灯上下方向的位置允许误差，单位：米
-vertical_tolerance_m: 0.06
+vertical_tolerance_m: 0.10
 # 到达目标位置后需连续稳定的时间，满足后进入降落阶段，单位：秒
-target_hold_seconds: 5.0
+target_hold_seconds: 3.0
 # 跟踪阶段的最大前后平移速度
 forward_speed_mps: 0.30
 # 跟踪阶段的最大左右平移速度
 lateral_speed_mps: 0.30
-# 搜索阶段进入高度误差范围后持续发送的垂直速度，单位：米/秒，填写正值
+# 搜索阶段超出高度误差范围时用于升降修正的速度大小，单位：米/秒，填写正值
 # 应用层和 BODY_NED 约定中，负值表示向上；该速度也作为跟踪阶段垂直对齐的速度上限
 vertical_speed_mps: 0.1
 # 降落阶段的下降速度
@@ -53,6 +53,18 @@ landing_speed_mps: 0.04
 landing_stop_height_m: 0.15
 # 跟踪位置误差的控制增益
 position_gain: 0.25
+# 跟踪阶段按引导灯水平视线误差修正机头偏航的增益
+track_yaw_gain: 0.8
+# 跟踪阶段偏航角速度上限，单位：弧度/秒
+track_yaw_max_radps: 0.25
+# 引导灯椭圆长短轴比例的期望下限；比例越接近 1，视角越接近正对
+track_min_ellipse_ratio: 0.85
+# 引导灯外观较扁时用于判断较佳观察方向的横向探测速度，单位：米/秒
+shape_probe_speed_mps: 0.08
+# 每段横向探测的观察时间，单位：秒
+shape_probe_interval_seconds: 1.0
+# 椭圆轴比至少改善此数值才继续当前横向方向，否则改为相反方向
+shape_probe_min_improvement: 0.02
 # 跟踪垂直误差的控制增益
 vertical_gain: 0.25
 # 搜索阶段高度误差的控制增益

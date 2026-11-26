@@ -87,6 +87,12 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     ok &= readNumber(fly, "landing_speed_mps", config.flight.landing_speed_mps);
     ok &= readNumber(fly, "landing_stop_height_m", config.flight.landing_height_m);
     ok &= readNumber(fly, "position_gain", config.flight.position_gain);
+    ok &= readNumber(fly, "track_yaw_gain", config.flight.track_yaw_gain);
+    ok &= readNumber(fly, "track_yaw_max_radps", config.flight.max_track_yaw_radps);
+    ok &= readNumber(fly, "track_min_ellipse_ratio", config.flight.preferred_ellipse_axis_ratio);
+    ok &= readNumber(fly, "shape_probe_speed_mps", config.flight.shape_probe_speed_mps);
+    ok &= readNumber(fly, "shape_probe_interval_seconds", config.flight.shape_probe_interval_seconds);
+    ok &= readNumber(fly, "shape_probe_min_improvement", config.flight.shape_probe_min_improvement);
     ok &= readNumber(fly, "vertical_gain", config.flight.vertical_gain);
     ok &= readNumber(fly, "height_gain", config.flight.height_gain);
     ok &= readNumber(fly, "light_diameter_m", config.light_diameter_m);
@@ -131,6 +137,16 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         !std::isfinite(config.flight.target_loss_hold_seconds) ||
         config.flight.target_loss_hold_seconds < 0.0f || config.flight.target_loss_hold_seconds > 10.0f ||
         !positive(config.flight.max_search_yaw_radps) ||
+        !positive(config.flight.max_track_yaw_radps) ||
+        !std::isfinite(config.flight.track_yaw_gain) || config.flight.track_yaw_gain <= 0.0f ||
+        !std::isfinite(config.flight.preferred_ellipse_axis_ratio) ||
+        config.flight.preferred_ellipse_axis_ratio <= 0.0f ||
+        config.flight.preferred_ellipse_axis_ratio > 1.0f ||
+        !positive(config.flight.shape_probe_speed_mps) ||
+        !positive(config.flight.shape_probe_interval_seconds) ||
+        !std::isfinite(config.flight.shape_probe_min_improvement) ||
+        config.flight.shape_probe_min_improvement < 0.0f ||
+        config.flight.shape_probe_min_improvement > 1.0f ||
         !positive(config.flight.target_distance_m) || !positive(config.flight.hold_seconds) ||
         !positive(config.flight.max_forward_speed_mps) || !positive(config.flight.max_lateral_speed_mps) ||
         !positive(config.flight.max_vertical_speed_mps) || !positive(config.flight.landing_speed_mps) ||
@@ -173,10 +189,13 @@ VisionTarget makeTarget(const LightResult& light, const RuntimeConfig& config) {
     if (!light.found || !std::isfinite(light.estimated_distance) ||
         light.estimated_distance <= 0.05f || light.estimated_distance > 20.0f) return target;
     // 用已标定焦距将灯中心像素偏差换算到相机坐标系，并以已知灯直径估距。
-    const float distance = light.estimated_distance;
+    const float axis_ratio = std::max(0.01f, std::min(1.0f, light.ellipse_axis_ratio));
+    // 圆形平面斜视后投影面积约按轴比缩小，使用平方根修正面积测距偏差。
+    const float distance = light.estimated_distance * std::sqrt(axis_ratio);
     target.x_m = (light.center.x - config.principal_x_px) * distance / config.focal_x_px;
     target.y_m = (light.center.y - config.principal_y_px) * distance / config.focal_y_px;
     target.z_m = distance;
+    target.ellipse_axis_ratio = axis_ratio;
     target.valid = std::isfinite(target.x_m) && std::isfinite(target.y_m);
     return target;
 }
@@ -255,6 +274,8 @@ int main(int argc, char** argv) {
     FlightStateMachine state_machine(config.flight);
     cv::Mat frame, resized;
     auto last_log = std::chrono::steady_clock::now();
+    auto fps_window_start = last_log;
+    unsigned int fps_frame_count = 0;
     FlightState last_state = state_machine.state();
     bool disarm_attempted = false;
     const auto loop_period = std::chrono::milliseconds(1000 / kTargetLoopHz);
@@ -284,6 +305,7 @@ int main(int argc, char** argv) {
             break;
         }
         const auto now = std::chrono::steady_clock::now();
+        ++fps_frame_count;
         const FcCommand command = state_machine.update(flight, target, now);
         fc.sendCommand(command);
         if (command.land_done && normal_mode && !disarm_attempted) {
@@ -297,11 +319,22 @@ int main(int argc, char** argv) {
             last_state = state_machine.state();
         }
         if (now - last_log >= std::chrono::duration<float>(config.log_interval_seconds)) {
+            const double elapsed_seconds = std::chrono::duration<double>(now - fps_window_start).count();
+            const double actual_fps = elapsed_seconds > 0.0
+                                          ? fps_frame_count / elapsed_seconds
+                                          : 0.0;
             std::cout << "[遥测] 状态=" << state_machine.stateName()
                       << " 灯=" << (target.valid ? "已识别" : "未识别")
                       << " 距离=" << (target.valid ? target.z_m : -1.0f) << " 米"
+                      << " 椭圆轴比=" << (target.valid ? target.ellipse_axis_ratio : 0.0f)
+                      << " 目标偏差(x/y)=" << (target.valid ? target.x_m : 0.0f) << "/"
+                      << (target.valid ? target.y_m : 0.0f) << " 米"
                       << " 高度=" << (flight.optical_flow_distance_valid ? flight.optical_flow_distance_m : -1.0f)
-                      << " 米\n";
+                      << " 米 帧率=" << actual_fps << " FPS"
+                      << " 指令(vx/vy/vz/yaw)=" << command.vx << "/" << command.vy << "/"
+                      << command.vz << "/" << command.vyaw << '\n';
+            fps_frame_count = 0;
+            fps_window_start = now;
             last_log = now;
         }
         if (state_machine.terminal()) {

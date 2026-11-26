@@ -26,6 +26,7 @@ struct LightResult {
     float area = 0.0f;
     float circularity = 0.0f;
     float aspect_ratio = 0.0f;
+    float ellipse_axis_ratio = 1.0f;
     float green_ratio = 0.0f;
     float confidence = 0.0f;
     float estimated_distance = -1.0f;

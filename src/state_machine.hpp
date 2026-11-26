@@ -22,6 +22,7 @@ struct VisionTarget {
     float x_m = 0.0f;
     float y_m = 0.0f;
     float z_m = 0.0f;
+    float ellipse_axis_ratio = 1.0f;
 };
 
 struct StateMachineConfig {
@@ -40,12 +41,19 @@ struct StateMachineConfig {
     float landing_height_m = 0.10f;
     float max_forward_speed_mps = 0.12f;
     float max_lateral_speed_mps = 0.10f;
-    // 对应 vertical_speed_mps：悬停向上速度，同时限制视觉垂直对齐速度。
+    // 对应 vertical_speed_mps：搜索高度超出容差时的修正速度，
+    // 同时作为跟踪阶段视觉垂直对齐的速度上限。
     float max_vertical_speed_mps = 0.08f;
-    // 起飞及搜索高度超出容差时的修正速度，不受上述视觉速度上限限制。
+    // 起飞阶段的垂直速度；搜索阶段高度修正不使用此参数。
     float takeoff_speed_mps = 0.08f;
     float landing_speed_mps = 0.04f;
     float max_search_yaw_radps = 0.15f;
+    float track_yaw_gain = 0.8f;
+    float max_track_yaw_radps = 0.25f;
+    float preferred_ellipse_axis_ratio = 0.85f;
+    float shape_probe_speed_mps = 0.04f;
+    float shape_probe_interval_seconds = 1.0f;
+    float shape_probe_min_improvement = 0.02f;
     float position_gain = 0.25f;
     float vertical_gain = 0.25f;
     float height_gain = 0.25f;
@@ -77,5 +85,10 @@ private:
     std::chrono::steady_clock::time_point state_started_{};
     std::chrono::steady_clock::time_point target_hold_started_{};
     std::chrono::steady_clock::time_point last_target_seen_{};
+    std::chrono::steady_clock::time_point shape_probe_started_{};
+    float shape_probe_baseline_ratio_ = 1.0f;
+    float filtered_ellipse_axis_ratio_ = 1.0f;
+    int shape_probe_direction_ = 1;
+    bool ellipse_ratio_filter_initialized_ = false;
     VisionTarget last_target_{};
 };

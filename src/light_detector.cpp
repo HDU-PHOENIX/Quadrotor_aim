@@ -68,8 +68,6 @@ LightResult detectLight(const cv::Mat& image,
 
         const cv::Rect box = cv::boundingRect(contour);
         if (box.width <= 0 || box.height <= 0) continue;
-        const float aspect = static_cast<float>(box.width) / static_cast<float>(box.height);
-        if (!std::isfinite(aspect) || std::abs(aspect - 1.0f) > params.max_aspect_ratio_diff) continue;
 
         float green_ratio = 0.0f;
         if (color_mode) {
@@ -88,6 +86,19 @@ LightResult detectLight(const cv::Mat& image,
 
         const cv::Moments moments = cv::moments(contour);
         if (!std::isfinite(moments.m00) || moments.m00 <= 0.0) continue;
+        const double mu20 = moments.mu20 / moments.m00;
+        const double mu02 = moments.mu02 / moments.m00;
+        const double mu11 = moments.mu11 / moments.m00;
+        const double discriminant = std::sqrt(std::max(
+            0.0, (mu20 - mu02) * (mu20 - mu02) + 4.0 * mu11 * mu11));
+        const double major_moment = 0.5 * (mu20 + mu02 + discriminant);
+        const double minor_moment = 0.5 * (mu20 + mu02 - discriminant);
+        if (!std::isfinite(major_moment) || !std::isfinite(minor_moment) ||
+            major_moment <= 0.0 || minor_moment <= 0.0) continue;
+        const float ellipse_axis_ratio = static_cast<float>(
+            std::sqrt(minor_moment / major_moment));
+        if (!std::isfinite(ellipse_axis_ratio) ||
+            ellipse_axis_ratio < 1.0f - params.max_aspect_ratio_diff) continue;
         const cv::Point2f center(static_cast<float>(moments.m10 / moments.m00),
                                  static_cast<float>(moments.m01 / moments.m00));
         if (!std::isfinite(center.x) || !std::isfinite(center.y)) continue;
@@ -107,7 +118,8 @@ LightResult detectLight(const cv::Mat& image,
         result.area = area;
         result.radius = std::sqrt(area / static_cast<float>(CV_PI));
         result.circularity = circularity;
-        result.aspect_ratio = aspect;
+        result.aspect_ratio = static_cast<float>(box.width) / static_cast<float>(box.height);
+        result.ellipse_axis_ratio = ellipse_axis_ratio;
         result.green_ratio = green_ratio;
         result.confidence = clamp01(score);
         if (camera_focal_px > 0.0f && result.radius > 0.5f) {

@@ -22,6 +22,101 @@
 #include <cvi_vb.h>
 #include <cvi_vpss.h>
 
+
+namespace {
+
+// 映射和帧句柄都使用 RAII，保证转换失败或 OpenCV 抛异常时也会释放硬件资源。
+class MappedPlane {
+public:
+    MappedPlane(CVI_U64 physical_address, size_t size) : size_(size) {
+        if (physical_address != 0 && size_ != 0) {
+            address_ = CVI_SYS_Mmap(physical_address, size_);
+        }
+    }
+
+    ~MappedPlane() {
+        if (address_ != nullptr && CVI_SYS_Munmap(address_, size_) != CVI_SUCCESS) {
+            std::fprintf(stderr, "[camera] CVI_SYS_Munmap 失败\n");
+        }
+    }
+
+    MappedPlane(const MappedPlane&) = delete;
+    MappedPlane& operator=(const MappedPlane&) = delete;
+
+    void* data() const { return address_; }
+    explicit operator bool() const { return address_ != nullptr; }
+
+private:
+    void* address_ = nullptr;
+    size_t size_ = 0;
+};
+
+class ViFrameLease {
+public:
+    ViFrameLease() = default;
+    bool acquire(int timeout_ms) {
+        frame_ = {};
+        acquired_ = CVI_VI_GetChnFrame(0, 0, &frame_, timeout_ms) == CVI_SUCCESS;
+        return acquired_;
+    }
+
+    VIDEO_FRAME_INFO_S& frame() { return frame_; }
+
+    CVI_S32 release() {
+        if (!acquired_) return CVI_SUCCESS;
+        const CVI_S32 rc = CVI_VI_ReleaseChnFrame(0, 0, &frame_);
+        if (rc == CVI_SUCCESS) acquired_ = false;
+        return rc;
+    }
+
+    ~ViFrameLease() {
+        if (release() != CVI_SUCCESS) std::fprintf(stderr, "[camera] VI 帧析构释放重试失败\n");
+    }
+
+    ViFrameLease(const ViFrameLease&) = delete;
+    ViFrameLease& operator=(const ViFrameLease&) = delete;
+
+private:
+    VIDEO_FRAME_INFO_S frame_{};
+    bool acquired_ = false;
+};
+
+class VpssFrameLease {
+public:
+    VpssFrameLease() = default;
+    bool acquire(VPSS_GRP group, VPSS_CHN channel, int timeout_ms) {
+        group_ = group;
+        channel_ = channel;
+        frame_ = {};
+        acquired_ = CVI_VPSS_GetChnFrame(group_, channel_, &frame_, timeout_ms) == CVI_SUCCESS;
+        return acquired_;
+    }
+
+    VIDEO_FRAME_INFO_S& frame() { return frame_; }
+
+    CVI_S32 release() {
+        if (!acquired_) return CVI_SUCCESS;
+        const CVI_S32 rc = CVI_VPSS_ReleaseChnFrame(group_, channel_, &frame_);
+        if (rc == CVI_SUCCESS) acquired_ = false;
+        return rc;
+    }
+
+    ~VpssFrameLease() {
+        if (release() != CVI_SUCCESS) std::fprintf(stderr, "[camera] VPSS 帧析构释放重试失败\n");
+    }
+
+    VpssFrameLease(const VpssFrameLease&) = delete;
+    VpssFrameLease& operator=(const VpssFrameLease&) = delete;
+
+private:
+    VPSS_GRP group_ = 0;
+    VPSS_CHN channel_ = 0;
+    VIDEO_FRAME_INFO_S frame_{};
+    bool acquired_ = false;
+};
+
+}
+
 struct Camera::Impl {
     bool open(int device_id,
               int width,
@@ -30,9 +125,12 @@ struct Camera::Impl {
               int output_width,
               int output_height,
               Camera::OutputFormat output_format) {
-        // 当前单目传感器由 SDK 的 sensor_cfg.ini 固定选择，只有一路 VI，
-        // 因而 device_id 暂不参与选择；fps 同时用于校验和配置 VPSS 输出节拍。
+        // 当前 sensor_cfg.ini 只配置一路相机；保留 device_id 参数以兼容已有调用接口。
         (void)device_id;
+        if (opened || hasHardwareResources()) {
+            setError("相机仍持有硬件资源，请先成功关闭后再打开");
+            return false;
+        }
         output_format_ = output_format;
         return openLicheeRV(width, height, fps, output_width, output_height);
     }
@@ -140,6 +238,19 @@ struct Camera::Impl {
         return opened;
     }
 
+    bool hasVpssResources() const {
+        if (vpss_initialized || vpss_started || vpss_bound ||
+            vpss_pool_attached_ || vpss_pool_ != VB_INVALID_POOLID) return true;
+        for (int channel = 0; channel < VPSS_MAX_PHY_CHN_NUM; ++channel) {
+            if (vpss_chn_enable_[channel]) return true;
+        }
+        return false;
+    }
+
+    bool hasHardwareResources() const {
+        return sys_started || vi_started || hasVpssResources();
+    }
+
     bool usesHardwareScaledOutput() const {
         return vpss_started;
     }
@@ -220,11 +331,15 @@ struct Camera::Impl {
         // 使用 Nano 的 VPSS 硬件生成配置的识别输入图像。
         // 这样可避免在高频处理路径中对全分辨率图像进行 CPU 缩放。
         if (!startVpss(width, height, fps, requested_output_width, requested_output_height)) {
-            // 如果当前 SDK/板端固件不支持所选 VPSS 通道，
-            // 仍保留相机可用，并由调用方通过 usesHardwareScaledOutput() 判断，
-            // 随后回退到原有的 CPU 缩放路径。
-            std::fprintf(stderr, "[camera] VPSS output %dx%d unavailable; using VI frame\n",
-                         requested_output_width, requested_output_height);
+            const std::string vpss_error = last_error;
+            if (hasVpssResources()) {
+                shutdownLicheeRV();
+                setError(vpss_error + "；VPSS 清理未完成，已终止相机启动");
+                return false;
+            }
+            // 某些固件不支持 VPSS 时仍可读取 VI 原始帧；主程序可检查实际尺寸，
+            // 避免把高分辨率 CPU 回退误当成正常缩放输出。
+            std::fprintf(stderr, "[camera] VPSS 不可用，回退到 VI 原始帧\n");
             output_width_ = width;
             output_height_ = height;
         }
@@ -246,39 +361,43 @@ struct Camera::Impl {
     }
 
     bool readViFrame(cv::Mat& output, int timeout_ms, bool want_bgr) {
-        if (frame_acquired) {
-            CVI_VI_ReleaseChnFrame(0, 0, &frame);                  // 先释放上一帧
-            frame_acquired = false;
-        }
-
-        frame = {};
-        CVI_S32 rc = CVI_VI_GetChnFrame(0, 0, &frame, timeout_ms); // 拉取新帧
-        if (rc != CVI_SUCCESS) {
-            setError("CVI_VI_GetChnFrame failed: " + std::to_string(rc));
+        ViFrameLease lease;
+        if (!lease.acquire(timeout_ms)) {
+            setError("CVI_VI_GetChnFrame 超时或失败");
             return false;
         }
-        frame_acquired = true;                                     // 等到下次读取
-        return copyFrame(frame, output, width_, height_, want_bgr, "VI");
+        return copyAndRelease(lease, output, width_, height_, want_bgr, "VI");
     }
 
     bool readVpssFrame(cv::Mat& output, int timeout_ms, bool want_bgr) {
-        VIDEO_FRAME_INFO_S vpss_frame{};
-        const CVI_S32 rc = CVI_VPSS_GetChnFrame(
-            kVpssGroup, kVpssChannel, &vpss_frame, timeout_ms);
-        if (rc != CVI_SUCCESS) {
-            setError("CVI_VPSS_GetChnFrame failed: " + std::to_string(rc));
+        VpssFrameLease lease;
+        if (!lease.acquire(kVpssGroup, kVpssChannel, timeout_ms)) {
+            setError("CVI_VPSS_GetChnFrame 超时或失败");
             return false;
         }
+        return copyAndRelease(lease, output, output_width_, output_height_, want_bgr, "VPSS");
+    }
 
-        const bool ok = copyFrame(
-            vpss_frame, output, output_width_, output_height_, want_bgr, "VPSS");
-        const CVI_S32 release_rc = CVI_VPSS_ReleaseChnFrame(
-            kVpssGroup, kVpssChannel, &vpss_frame);
-        if (release_rc != CVI_SUCCESS && ok) {
-            setError("CVI_VPSS_ReleaseChnFrame failed: " + std::to_string(release_rc));
+    template <typename FrameLease>
+    bool copyAndRelease(FrameLease& lease,
+                        cv::Mat& output,
+                        int expected_width,
+                        int expected_height,
+                        bool want_bgr,
+                        const char* source_name) {
+        bool copied = false;
+        try {
+            copied = copyFrame(lease.frame(), output, expected_width, expected_height,
+                               want_bgr, source_name);
+        } catch (const cv::Exception& error) {
+            setError(std::string(source_name) + " 图像转换失败：" + error.what());
+        }
+        const CVI_S32 release_rc = lease.release();
+        if (release_rc != CVI_SUCCESS) {
+            setError(std::string(source_name) + " 帧释放失败：" + std::to_string(release_rc));
             return false;
         }
-        return ok;
+        return copied;
     }
 
     bool copyFrame(const VIDEO_FRAME_INFO_S& frame_info,
@@ -311,34 +430,29 @@ struct Camera::Impl {
         const int chroma_width = (expected_width + 1) / 2;
         const size_t chroma_size = static_cast<size_t>(video_frame.u32Stride[1]) * chroma_height;
         const size_t chroma_map_size = std::max<size_t>(video_frame.u32Length[1], chroma_size);
-        void* y_plane = CVI_SYS_Mmap(video_frame.u64PhyAddr[0], y_map_size);
-        void* chroma_plane = want_bgr ? CVI_SYS_Mmap(video_frame.u64PhyAddr[1], chroma_map_size) : nullptr;
-        void* v_plane = nullptr;
-        size_t v_map_size = 0;
-        if (want_bgr && is_i420) {
-            const size_t v_size = static_cast<size_t>(video_frame.u32Stride[2]) * chroma_height;
-            v_map_size = std::max<size_t>(video_frame.u32Length[2], v_size);
-            v_plane = CVI_SYS_Mmap(video_frame.u64PhyAddr[2], v_map_size);
-        }
+        const size_t v_map_size = want_bgr && is_i420
+                                      ? std::max<size_t>(video_frame.u32Length[2],
+                                                         static_cast<size_t>(video_frame.u32Stride[2]) * chroma_height)
+                                      : 0;
+        MappedPlane y_plane(video_frame.u64PhyAddr[0], y_map_size);
+        MappedPlane chroma_plane(want_bgr ? video_frame.u64PhyAddr[1] : 0, chroma_map_size);
+        MappedPlane v_plane(want_bgr && is_i420 ? video_frame.u64PhyAddr[2] : 0, v_map_size);
         if (!y_plane || (want_bgr && (!chroma_plane || (is_i420 && !v_plane)))) {
-            if (y_plane) CVI_SYS_Munmap(y_plane, y_map_size);
-            if (chroma_plane) CVI_SYS_Munmap(chroma_plane, chroma_map_size);
-            if (v_plane) CVI_SYS_Munmap(v_plane, v_map_size);
             setError(std::string("CVI_SYS_Mmap failed for ") + source_name + " YUV420 planes");
             return false;
         }
 
-        CVI_S32 rc = CVI_SYS_IonInvalidateCache(video_frame.u64PhyAddr[0], y_plane, y_map_size);
+        CVI_S32 rc = CVI_SYS_IonInvalidateCache(video_frame.u64PhyAddr[0],
+                                                  y_plane.data(), y_map_size);
         if (rc == CVI_SUCCESS && want_bgr) {
-            rc = CVI_SYS_IonInvalidateCache(video_frame.u64PhyAddr[1], chroma_plane, chroma_map_size);
+            rc = CVI_SYS_IonInvalidateCache(video_frame.u64PhyAddr[1],
+                                             chroma_plane.data(), chroma_map_size);
         }
         if (rc == CVI_SUCCESS && want_bgr && is_i420) {
-            rc = CVI_SYS_IonInvalidateCache(video_frame.u64PhyAddr[2], v_plane, v_map_size);
+            rc = CVI_SYS_IonInvalidateCache(video_frame.u64PhyAddr[2],
+                                             v_plane.data(), v_map_size);
         }
         if (rc != CVI_SUCCESS) {
-            CVI_SYS_Munmap(y_plane, y_map_size);
-            if (chroma_plane) CVI_SYS_Munmap(chroma_plane, chroma_map_size);
-            if (v_plane) CVI_SYS_Munmap(v_plane, v_map_size);
             setError(std::string("CVI_SYS_IonInvalidateCache failed for ") + source_name +
                      ": " + std::to_string(rc));
             return false;
@@ -348,18 +462,18 @@ struct Camera::Impl {
             if (output.rows != expected_height || output.cols != expected_width || output.type() != CV_8UC1) {
                 output.create(expected_height, expected_width, CV_8UC1);
             }
-            const auto* source = static_cast<const std::uint8_t*>(y_plane);
+            const auto* source = static_cast<const std::uint8_t*>(y_plane.data());
             for (int row = 0; row < expected_height; ++row) {
                 std::memcpy(output.ptr(row), source + static_cast<size_t>(row) * video_frame.u32Stride[0], expected_width);
             }
         } else {
             cv::Mat yuv(expected_height + chroma_height, expected_width, CV_8UC1);
-            const auto* y_source = static_cast<const std::uint8_t*>(y_plane);
+            const auto* y_source = static_cast<const std::uint8_t*>(y_plane.data());
             for (int row = 0; row < expected_height; ++row) {
                 std::memcpy(yuv.ptr<std::uint8_t>(row),
                             y_source + static_cast<size_t>(row) * video_frame.u32Stride[0], expected_width);
             }
-            const auto* c_source = static_cast<const std::uint8_t*>(chroma_plane);
+            const auto* c_source = static_cast<const std::uint8_t*>(chroma_plane.data());
             if (is_nv21) {
                 for (int row = 0; row < chroma_height; ++row) {
                     std::memcpy(yuv.ptr<std::uint8_t>(expected_height + row),
@@ -372,15 +486,12 @@ struct Camera::Impl {
                     std::memcpy(chroma_row,
                                 c_source + static_cast<size_t>(row) * video_frame.u32Stride[1], chroma_width);
                     std::memcpy(chroma_row + chroma_width,
-                                static_cast<const std::uint8_t*>(v_plane) +
+                                static_cast<const std::uint8_t*>(v_plane.data()) +
                                     static_cast<size_t>(row) * video_frame.u32Stride[2], chroma_width);
                 }
                 cv::cvtColor(yuv, output, cv::COLOR_YUV2BGR_I420);
             }
         }
-        CVI_SYS_Munmap(y_plane, y_map_size);
-        if (chroma_plane) CVI_SYS_Munmap(chroma_plane, chroma_map_size);
-        if (v_plane) CVI_SYS_Munmap(v_plane, v_map_size);
         return true;
     }
 
@@ -434,20 +545,32 @@ struct Camera::Impl {
             return false;
         }
 
-        vpss_chn_enable_[kVpssChannel] = CVI_TRUE;
-        std::fprintf(stderr,
-                     "[camera] VPSS init request: input=%dx%d output=%dx%d fps=%d format=%d\n",
-                     input_width, input_height, output_width_, output_height_, fps,
-                     static_cast<int>(channel_attr[kVpssChannel].enPixelFormat));
-        CVI_S32 rc = SAMPLE_COMM_VPSS_Init(
-            kVpssGroup, vpss_chn_enable_, &group_attr, channel_attr);
+        CVI_S32 rc = CVI_VPSS_CreateGrp(kVpssGroup, &group_attr);
         if (rc != CVI_SUCCESS) {
-            std::fprintf(stderr, "[camera] SAMPLE_COMM_VPSS_Init failed: %d\n", rc);
-            cleanupFailedVpssInit();
-            setError("SAMPLE_COMM_VPSS_Init failed: " + std::to_string(rc));
+            setError("CVI_VPSS_CreateGrp 失败：" + std::to_string(rc));
             return false;
         }
         vpss_initialized = true;
+
+        rc = CVI_VPSS_ResetGrp(kVpssGroup);
+        if (rc != CVI_SUCCESS) {
+            setError("CVI_VPSS_ResetGrp 失败：" + std::to_string(rc));
+            stopVpss();
+            return false;
+        }
+        rc = CVI_VPSS_SetChnAttr(kVpssGroup, kVpssChannel, &channel_attr[kVpssChannel]);
+        if (rc != CVI_SUCCESS) {
+            setError("CVI_VPSS_SetChnAttr 失败：" + std::to_string(rc));
+            stopVpss();
+            return false;
+        }
+        rc = CVI_VPSS_EnableChn(kVpssGroup, kVpssChannel);
+        if (rc != CVI_SUCCESS) {
+            setError("CVI_VPSS_EnableChn 失败：" + std::to_string(rc));
+            stopVpss();
+            return false;
+        }
+        vpss_chn_enable_[kVpssChannel] = CVI_TRUE;
 
         // 缩放输出不能依赖只按传感器尺寸创建的公共池。官方 VENC
         // sample 会为缩放通道建立独立 VB pool，否则 VPSS 可能启动
@@ -492,21 +615,19 @@ struct Camera::Impl {
             vpss_pool_attached_ = true;
         }
 
-        rc = SAMPLE_COMM_VPSS_Start(
-            kVpssGroup, vpss_chn_enable_, &group_attr, channel_attr);
+        rc = CVI_VPSS_StartGrp(kVpssGroup);
         if (rc != CVI_SUCCESS) {
-            std::fprintf(stderr, "[camera] SAMPLE_COMM_VPSS_Start failed: %d\n", rc);
-            setError("SAMPLE_COMM_VPSS_Start failed: " + std::to_string(rc));
+            setError("CVI_VPSS_StartGrp 失败：" + std::to_string(rc));
             stopVpss();
             releaseVpssPool();
             return false;
         }
         vpss_started = true;
-        std::fprintf(stderr, "[camera] SAMPLE_COMM_VPSS_Start succeeded\n");
+        std::fprintf(stderr, "[camera] CVI_VPSS_StartGrp 成功\n");
 
         rc = SAMPLE_COMM_VI_Bind_VPSS(0, 0, kVpssGroup);
         if (rc != CVI_SUCCESS) {
-            std::fprintf(stderr, "[camera] SAMPLE_COMM_VI_Bind_VPSS failed: %d\n", rc);
+            std::fprintf(stderr, "[camera] SAMPLE_COMM_VI_Bind_VPSS 失败：%d\n", rc);
             setError("VI-to-VPSS bind failed: " + std::to_string(rc));
             stopVpss();
             releaseVpssPool();
@@ -518,110 +639,105 @@ struct Camera::Impl {
     }
 
     void shutdownLicheeRV() {
-        releaseFrame();
+        bool cleanup_ok = true;
         if (vpss_bound) {
             const CVI_S32 rc = SAMPLE_COMM_VI_UnBind_VPSS(0, 0, kVpssGroup);
-            if (rc != CVI_SUCCESS) {
-                std::fprintf(stderr, "[camera] SAMPLE_COMM_VI_UnBind_VPSS failed: %d\n", rc);
+            if (rc == CVI_SUCCESS) {
+                vpss_bound = false;
+            } else {
+                std::fprintf(stderr, "[camera] VI/VPSS 解绑定失败：%d\n", rc);
+                cleanup_ok = false;
             }
-            vpss_bound = false;
         }
-        stopVpss();
-        releaseVpssPool();
-        if (vi_started) {
+        // 保持 VI/ISP 运行直到绑定解除并且 VPSS group 已销毁。
+        if (!vpss_bound) {
+            stopVpss();
+            if (hasVpssResources()) cleanup_ok = false;
+        }
+        if (!vpss_initialized && !vpss_bound) {
+            releaseVpssPool();
+            if (vpss_pool_attached_ || vpss_pool_ != VB_INVALID_POOLID) cleanup_ok = false;
+        }
+        if (!hasVpssResources() && vi_started) {
             SAMPLE_COMM_VI_DestroyIsp(&vi_config);
             SAMPLE_COMM_VI_DestroyVi(&vi_config);
             SAMPLE_COMM_VI_CLOSE();
             vi_started = false;
         }
-        if (sys_started) {
+        if (!vi_started && sys_started) {
             SAMPLE_COMM_SYS_Exit();
             sys_started = false;
         }
         opened = false;
-        width_ = 0;
-        height_ = 0;
-        output_width_ = 0;
-        output_height_ = 0;
-        last_error.clear();
-    }
-
-    void releaseFrame() {
-        if (frame_acquired) {
-            CVI_VI_ReleaseChnFrame(0, 0, &frame);
-            frame_acquired = false;
+        if (!hasHardwareResources()) {
+            width_ = height_ = output_width_ = output_height_ = 0;
+            if (cleanup_ok) last_error.clear();
+        } else {
+            setError("相机资源未能完全释放；请检查上方 SDK 错误，勿立即重启相机程序");
         }
-    }
-
-    void cleanupFailedVpssInit() {
-        // SAMPLE_COMM_VPSS_Init is not transactional: CreateGrp may have
-        // succeeded before a channel attribute/enable operation fails.
-        // Destroy the partially-created group so the next camera open can retry.
-        const CVI_S32 disable_rc = CVI_VPSS_DisableChn(kVpssGroup, kVpssChannel);
-        if (disable_rc != CVI_SUCCESS) {
-            std::fprintf(stderr, "[camera] cleanup CVI_VPSS_DisableChn failed: %d\n", disable_rc);
-        }
-        const CVI_S32 destroy_rc = CVI_VPSS_DestroyGrp(kVpssGroup);
-        if (destroy_rc != CVI_SUCCESS) {
-            std::fprintf(stderr, "[camera] cleanup CVI_VPSS_DestroyGrp failed: %d\n", destroy_rc);
-        }
-        vpss_chn_enable_[kVpssChannel] = CVI_FALSE;
-        vpss_initialized = false;
-        vpss_started = false;
     }
 
     void stopVpss() {
-        if (!vpss_initialized && !vpss_started) return;
-
-        // 分步清理，避免 SDK sample 的 Stop 在 DisableChn 失败后提前返回，
-        // 留下仍占用的 VPSS group，导致程序第二次启动时无法创建 group。
         for (int channel = 0; channel < VPSS_MAX_PHY_CHN_NUM; ++channel) {
             if (!vpss_chn_enable_[channel]) continue;
             const CVI_S32 rc = CVI_VPSS_DisableChn(kVpssGroup, channel);
-            if (rc != CVI_SUCCESS) {
-                std::fprintf(stderr, "[camera] CVI_VPSS_DisableChn(%d) cleanup failed: %d\n",
-                             channel, rc);
+            if (rc == CVI_SUCCESS) {
+                vpss_chn_enable_[channel] = CVI_FALSE;
+            } else {
+                std::fprintf(stderr, "[camera] CVI_VPSS_DisableChn(%d) 失败：%d\n", channel, rc);
             }
+        }
+
+        // 通道未成功禁用时不能继续停组或拆池，否则会留下仍引用 VB pool 的 VPSS。
+        for (int channel = 0; channel < VPSS_MAX_PHY_CHN_NUM; ++channel) {
+            if (vpss_chn_enable_[channel]) return;
         }
 
         if (vpss_started) {
             const CVI_S32 rc = CVI_VPSS_StopGrp(kVpssGroup);
-            if (rc != CVI_SUCCESS) {
-                std::fprintf(stderr, "[camera] CVI_VPSS_StopGrp cleanup failed: %d\n", rc);
+            if (rc == CVI_SUCCESS) {
+                vpss_started = false;
+            } else {
+                std::fprintf(stderr, "[camera] CVI_VPSS_StopGrp 失败：%d\n", rc);
+                return;
             }
         }
 
         if (vpss_initialized) {
+            // 先在 group 存在时解除并销毁专属输出池，再销毁 group。
+            releaseVpssPool();
+            if (vpss_pool_attached_ || vpss_pool_ != VB_INVALID_POOLID) return;
             const CVI_S32 rc = CVI_VPSS_DestroyGrp(kVpssGroup);
-            if (rc != CVI_SUCCESS) {
-                std::fprintf(stderr, "[camera] CVI_VPSS_DestroyGrp cleanup failed: %d\n", rc);
+            if (rc == CVI_SUCCESS) {
+                vpss_initialized = false;
+            } else {
+                std::fprintf(stderr, "[camera] CVI_VPSS_DestroyGrp 失败：%d\n", rc);
             }
         }
-        vpss_initialized = false;
-        vpss_started = false;
-        vpss_chn_enable_[kVpssChannel] = CVI_FALSE;
     }
 
     void releaseVpssPool() {
         if (vpss_pool_attached_) {
             const CVI_S32 rc = CVI_VPSS_DetachVbPool(kVpssGroup, kVpssChannel);
-            if (rc != CVI_SUCCESS) {
-                std::fprintf(stderr, "[camera] CVI_VPSS_DetachVbPool failed: %d\n", rc);
+            if (rc == CVI_SUCCESS) {
+                vpss_pool_attached_ = false;
+            } else {
+                std::fprintf(stderr, "[camera] CVI_VPSS_DetachVbPool 失败：%d\n", rc);
+                return;
             }
-            vpss_pool_attached_ = false;
         }
         if (vpss_pool_ != VB_INVALID_POOLID) {
             const CVI_S32 rc = CVI_VB_DestroyPool(vpss_pool_);
-            if (rc != CVI_SUCCESS) {
-                std::fprintf(stderr, "[camera] CVI_VB_DestroyPool failed: %d\n", rc);
+            if (rc == CVI_SUCCESS) {
+                vpss_pool_ = VB_INVALID_POOLID;
+            } else {
+                std::fprintf(stderr, "[camera] CVI_VB_DestroyPool 失败：%d\n", rc);
             }
-            vpss_pool_ = VB_INVALID_POOLID;
         }
     }
 
     bool sys_started = false;
     bool vi_started = false;
-    bool frame_acquired = false;
     int width_ = 0;
     int height_ = 0;
     int output_width_ = 0;
@@ -634,7 +750,6 @@ struct Camera::Impl {
     Camera::OutputFormat output_format_ = Camera::OutputFormat::Nv21;
     CVI_BOOL vpss_chn_enable_[VPSS_MAX_PHY_CHN_NUM]{};
     SAMPLE_VI_CONFIG_S vi_config{};
-    VIDEO_FRAME_INFO_S frame{};
     bool opened = false;
     std::string last_error;
 };

@@ -21,7 +21,7 @@ green_hue_max: 95
 green_saturation_min: 60
 green_value_min: 45
 min_green_ratio: 0.20
-light_max_aspect_ratio_diff: 0.30
+light_max_aspect_ratio_diff: 0.55
 
 
 # GC4653 针孔相机标定结果，图片来自 camera_calibration/photo0，标定分辨率为 1280x720。

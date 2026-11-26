@@ -13,6 +13,11 @@ void FlightStateMachine::reset() {
     state_started_ = std::chrono::steady_clock::now();
     target_hold_started_ = {};
     last_target_seen_ = {};
+    shape_probe_started_ = {};
+    shape_probe_baseline_ratio_ = 1.0f;
+    filtered_ellipse_axis_ratio_ = 1.0f;
+    shape_probe_direction_ = 1;
+    ellipse_ratio_filter_initialized_ = false;
     last_target_ = {};
 }
 
@@ -41,6 +46,8 @@ void FlightStateMachine::changeState(FlightState next,
     if (next == FlightState::Search) {
         last_target_seen_ = {};
         last_target_ = {};
+        shape_probe_started_ = {};
+        ellipse_ratio_filter_initialized_ = false;
     }
 }
 
@@ -112,16 +119,13 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                 break;
             }
             const float height_error = config_.search_height_m - height;
-            // 容差外使用起飞速度修正高度；容差内持续发送向上的垂直速度。
-            // 两种速度互相覆盖，不叠加，也不再由高度增益缩小。
+            // 仅在高度超出容差时用 vertical_speed_mps 大小进行升降修正；
+            // 容差内保持 vz 为 0，不发送垂直补偿速度。
             if (std::abs(height_error) > config_.height_tolerance_m) {
                 // BODY_NED 的 +Z 向下，低于目标高度时输出负 vz 上升。
                 command.vz = height_error > 0.0f
-                                 ? -config_.takeoff_speed_mps
-                                 : config_.takeoff_speed_mps;
-            } else {
-                // 配置为正的速度大小；BODY_NED 的向上速度需要取负号。
-                command.vz = -config_.max_vertical_speed_mps;
+                                 ? -config_.max_vertical_speed_mps
+                                 : config_.max_vertical_speed_mps;
             }
             command.vyaw = config_.max_search_yaw_radps;
             break;
@@ -143,23 +147,62 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             }
             const VisionTarget& active_target = target.valid ? target : last_target_;
             const float distance_error = active_target.z_m - config_.target_distance_m;
-            const float horizontal_angle = std::atan2(active_target.x_m, active_target.z_m);
 
-            // 转向、靠近和到位等待时持续发送向上的配置垂直速度；
-            // 下方的视觉上下对齐控制仍会覆盖此值，不叠加两种速度。
-            command.vz = -config_.max_vertical_speed_mps;
+            // 跟踪时三个平移轴独立控制，避免高度未对齐时暂停前后/左右移动。
+            // 应用层约定 vx<0 向前、vy<0 向右、vz>0 向下。
+            const float shape_ratio = std::isfinite(active_target.ellipse_axis_ratio)
+                                           ? std::max(0.0f, std::min(1.0f, active_target.ellipse_axis_ratio))
+                                           : 0.0f;
+            const float shape_scale = std::max(
+                0.25f, std::min(1.0f, shape_ratio / config_.preferred_ellipse_axis_ratio));
+            command.vx = clamp(-config_.position_gain * distance_error * shape_scale,
+                               config_.max_forward_speed_mps);
+            const float bearing_rad = std::atan2(active_target.x_m, active_target.z_m);
+            command.vyaw = clamp(-config_.track_yaw_gain * bearing_rad,
+                                 config_.max_track_yaw_radps);
 
-            // 先調整目標的上下角度，使灯中心与机体高度对齐；垂直误差进入
-            // 容差后再通过偏航旋转把灯转到画面中心，最后才前后靠近。
+            const float lateral_center_speed = clamp(-config_.position_gain * active_target.x_m,
+                                                     config_.max_lateral_speed_mps);
+            if (target.valid && shape_ratio < config_.preferred_ellipse_axis_ratio) {
+                if (!ellipse_ratio_filter_initialized_) {
+                    filtered_ellipse_axis_ratio_ = shape_ratio;
+                    shape_probe_baseline_ratio_ = shape_ratio;
+                    shape_probe_started_ = now;
+                    ellipse_ratio_filter_initialized_ = true;
+                } else {
+                    constexpr float kEllipseRatioEmaWeight = 0.25f;
+                    filtered_ellipse_axis_ratio_ =
+                        kEllipseRatioEmaWeight * shape_ratio +
+                        (1.0f - kEllipseRatioEmaWeight) * filtered_ellipse_axis_ratio_;
+                    const auto probe_interval = std::chrono::duration_cast<
+                        std::chrono::steady_clock::duration>(
+                        std::chrono::duration<float>(config_.shape_probe_interval_seconds));
+                    if (now - shape_probe_started_ >= probe_interval) {
+                        const float improvement = filtered_ellipse_axis_ratio_ -
+                                                  shape_probe_baseline_ratio_;
+                        if (improvement < config_.shape_probe_min_improvement) {
+                            shape_probe_direction_ = -shape_probe_direction_;
+                        }
+                        shape_probe_baseline_ratio_ = filtered_ellipse_axis_ratio_;
+                        shape_probe_started_ = now;
+                    }
+                }
+                // 以固定方向进行短时横向探测，偏航继续把灯保持在视线中心附近。
+                // 轴比没有改善时，下一段探测自动改为相反方向。
+                command.vy = shape_probe_direction_ * std::min(
+                    config_.shape_probe_speed_mps, config_.max_lateral_speed_mps);
+            } else {
+                shape_probe_started_ = {};
+                ellipse_ratio_filter_initialized_ = false;
+                command.vy = lateral_center_speed;
+            }
+
+            // 灯中心低于图像中心时向下修正；误差较小时延续配置的上升补偿速度。
             if (std::abs(active_target.y_m) > config_.vertical_tolerance_m) {
                 command.vz = clamp(config_.vertical_gain * active_target.y_m,
                                    config_.max_vertical_speed_mps);
-            } else if (std::abs(active_target.x_m) > config_.lateral_tolerance_m) {
-                command.vyaw = clamp(-horizontal_angle,
-                                     config_.max_search_yaw_radps);
             } else {
-                command.vx = clamp(-config_.position_gain * distance_error,
-                                   config_.max_forward_speed_mps);
+                command.vz = -config_.max_vertical_speed_mps;
             }
 
             const bool in_position = std::abs(distance_error) <=

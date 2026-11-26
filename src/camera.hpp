@@ -9,8 +9,7 @@ class Mat;
 
 class Camera {
 public:
-    // VPSS 输出格式。默认保持识别主程序原来的 NV21 行为；需要
-    // YUV420P 消费者时可显式选择平面格式。
+    // VPSS 输出格式。默认 NV21；需要 YUV420P 时可显式选择平面格式。
     enum class OutputFormat {
         Nv21,
         Yuv420Planar,
@@ -34,13 +33,13 @@ public:
     // 相机打开后调用；读取曝光时间，缺省或 0 为自动，正整数为微秒。
     // 手动模式固定各级增益为 1 倍；参数或 ISP 设置失败时返回 false。
     bool configureExposureFromFile(const std::string& config_path);
-    bool readGray(cv::Mat& out_gray, int timeout_ms = 1000);         // 读取一帧图像的 Y 平面
-    bool readBgr(cv::Mat& out_bgr, int timeout_ms = 1000);            // 读取一帧并转换为 BGR
-    void close();                                                    // 关闭相机，释放所有硬件资源
-    void shutdown();                                                 // 同上
+    bool readGray(cv::Mat& out_gray, int timeout_ms = 1000);
+    bool readBgr(cv::Mat& out_bgr, int timeout_ms = 1000);
+    void close();
+    void shutdown();
     bool isOpened() const;
-    bool usesHardwareScaledOutput() const;                           // 告诉主程序当前是否正在使用 VPSS 硬件缩放
-    const std::string& lastError() const;                            // 判断错误原因
+    bool usesHardwareScaledOutput() const;
+    const std::string& lastError() const;
 
 private:
     struct Impl;
