@@ -58,13 +58,21 @@ track_yaw_gain: 0.8
 # 跟踪阶段偏航角速度上限，单位：弧度/秒
 track_yaw_max_radps: 0.25
 # 引导灯椭圆长短轴比例的期望下限；比例越接近 1，视角越接近正对
-track_min_ellipse_ratio: 0.85
+track_min_ellipse_ratio: 0.80
 # 引导灯外观较扁时用于判断较佳观察方向的横向探测速度，单位：米/秒
 shape_probe_speed_mps: 0.08
 # 每段横向探测的观察时间，单位：秒
 shape_probe_interval_seconds: 1.0
 # 椭圆轴比至少改善此数值才继续当前横向方向，否则改为相反方向
 shape_probe_min_improvement: 0.02
+# 只有目标距离大于目标距离加此余量时，才进行椭圆形状探测，单位：米
+shape_probe_distance_margin_m: 0.15
+# 跟踪阶段横向误差死区，误差绝对值小于此数值时不根据位置误差横向移动，单位：米
+track_lateral_deadband_m: 0.025
+# 跟踪阶段允许改变横向控制方向的误差阈值，单位：米
+track_lateral_reverse_threshold_m: 0.05
+# 跟踪阶段根据横向误差变化速度施加的阻尼时间，单位：秒
+track_lateral_damping_seconds: 0.15
 # 跟踪垂直误差的控制增益
 vertical_gain: 0.25
 # 搜索阶段高度误差的控制增益

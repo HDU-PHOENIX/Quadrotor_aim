@@ -16,8 +16,13 @@ void FlightStateMachine::reset() {
     shape_probe_started_ = {};
     shape_probe_baseline_ratio_ = 1.0f;
     filtered_ellipse_axis_ratio_ = 1.0f;
+    filtered_lateral_error_m_ = 0.0f;
+    filtered_lateral_rate_mps_ = 0.0f;
     shape_probe_direction_ = 1;
+    lateral_control_side_ = 0;
     ellipse_ratio_filter_initialized_ = false;
+    shape_probe_active_ = false;
+    lateral_filter_initialized_ = false;
     last_target_ = {};
 }
 
@@ -48,6 +53,11 @@ void FlightStateMachine::changeState(FlightState next,
         last_target_ = {};
         shape_probe_started_ = {};
         ellipse_ratio_filter_initialized_ = false;
+        shape_probe_active_ = false;
+        filtered_lateral_error_m_ = 0.0f;
+        filtered_lateral_rate_mps_ = 0.0f;
+        lateral_control_side_ = 0;
+        lateral_filter_initialized_ = false;
     }
 }
 
@@ -133,6 +143,29 @@ FcCommand FlightStateMachine::update(const FcState& fc,
 
         case FlightState::Track: {
             if (target.valid) {
+                const float previous_filtered_error = filtered_lateral_error_m_;
+                const auto previous_target_time = last_target_seen_;
+                if (!lateral_filter_initialized_) {
+                    filtered_lateral_error_m_ = target.x_m;
+                    filtered_lateral_rate_mps_ = 0.0f;
+                    lateral_filter_initialized_ = true;
+                } else {
+                    constexpr float kLateralErrorEmaWeight = 0.25f;
+                    filtered_lateral_error_m_ =
+                        kLateralErrorEmaWeight * target.x_m +
+                        (1.0f - kLateralErrorEmaWeight) * filtered_lateral_error_m_;
+                    const float elapsed = std::chrono::duration<float>(
+                        now - previous_target_time).count();
+                    if (elapsed > 0.0f && elapsed <= 0.5f) {
+                        const float measured_rate =
+                            (filtered_lateral_error_m_ - previous_filtered_error) / elapsed;
+                        filtered_lateral_rate_mps_ =
+                            kLateralErrorEmaWeight * measured_rate +
+                            (1.0f - kLateralErrorEmaWeight) * filtered_lateral_rate_mps_;
+                    } else {
+                        filtered_lateral_rate_mps_ = 0.0f;
+                    }
+                }
                 last_target_ = target;
                 last_target_seen_ = now;
             } else {
@@ -161,9 +194,38 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             command.vyaw = clamp(-config_.track_yaw_gain * bearing_rad,
                                  config_.max_track_yaw_radps);
 
-            const float lateral_center_speed = clamp(-config_.position_gain * active_target.x_m,
-                                                     config_.max_lateral_speed_mps);
-            if (target.valid && shape_ratio < config_.preferred_ellipse_axis_ratio) {
+            if (lateral_control_side_ == 0) {
+                if (filtered_lateral_error_m_ > config_.track_lateral_deadband_m) {
+                    lateral_control_side_ = 1;
+                } else if (filtered_lateral_error_m_ < -config_.track_lateral_deadband_m) {
+                    lateral_control_side_ = -1;
+                }
+            } else if (lateral_control_side_ > 0 &&
+                       filtered_lateral_error_m_ < -config_.track_lateral_reverse_threshold_m) {
+                lateral_control_side_ = -1;
+            } else if (lateral_control_side_ < 0 &&
+                       filtered_lateral_error_m_ > config_.track_lateral_reverse_threshold_m) {
+                lateral_control_side_ = 1;
+            }
+
+            float lateral_position_speed = 0.0f;
+            if (lateral_control_side_ > 0 &&
+                filtered_lateral_error_m_ > config_.track_lateral_deadband_m) {
+                lateral_position_speed = -config_.position_gain *
+                    (filtered_lateral_error_m_ - config_.track_lateral_deadband_m);
+            } else if (lateral_control_side_ < 0 &&
+                       filtered_lateral_error_m_ < -config_.track_lateral_deadband_m) {
+                lateral_position_speed = -config_.position_gain *
+                    (filtered_lateral_error_m_ + config_.track_lateral_deadband_m);
+            }
+            const float lateral_damping_speed = -config_.track_lateral_damping_seconds *
+                                                filtered_lateral_rate_mps_;
+            float shape_probe_speed = 0.0f;
+            const bool probe_condition = target.valid &&
+                shape_ratio < config_.preferred_ellipse_axis_ratio &&
+                active_target.z_m > config_.target_distance_m +
+                                        config_.shape_probe_distance_margin_m;
+            if (probe_condition) {
                 if (!ellipse_ratio_filter_initialized_) {
                     filtered_ellipse_axis_ratio_ = shape_ratio;
                     shape_probe_baseline_ratio_ = shape_ratio;
@@ -185,17 +247,21 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                         }
                         shape_probe_baseline_ratio_ = filtered_ellipse_axis_ratio_;
                         shape_probe_started_ = now;
+                        shape_probe_active_ = true;
                     }
                 }
-                // 以固定方向进行短时横向探测，偏航继续把灯保持在视线中心附近。
-                // 轴比没有改善时，下一段探测自动改为相反方向。
-                command.vy = shape_probe_direction_ * std::min(
-                    config_.shape_probe_speed_mps, config_.max_lateral_speed_mps);
+                if (shape_probe_active_) {
+                    shape_probe_speed = shape_probe_direction_ * std::min(
+                        config_.shape_probe_speed_mps, config_.max_lateral_speed_mps);
+                }
             } else {
                 shape_probe_started_ = {};
                 ellipse_ratio_filter_initialized_ = false;
-                command.vy = lateral_center_speed;
+                shape_probe_active_ = false;
             }
+            command.vy = clamp(lateral_position_speed + lateral_damping_speed +
+                                   shape_probe_speed,
+                               config_.max_lateral_speed_mps);
 
             // 灯中心低于图像中心时向下修正；误差较小时延续配置的上升补偿速度。
             if (std::abs(active_target.y_m) > config_.vertical_tolerance_m) {

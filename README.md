@@ -232,7 +232,7 @@ TCP 的帧率，更适合和笔记本端的显示效果对照。修改上述常�
 
 搜索阶段优先以飞控相对高度反馈稳高，只有该高度暂不可用时才回退到光流测距值。跟踪阶段同时控制前后速度、左右速度、垂直速度和偏航角速度，使引导灯保持在相机视线中心附近。检测器通过轮廓二阶矩估计椭圆长短轴比例；比例越小，表示目标外观越扁，程序会降低前进速度，并按目标水平视线误差修正偏航。`camera_config.yaml` 中的 `light_max_aspect_ratio_diff` 限制可接受的椭圆程度。短暂丢失目标时会沿用最近一次目标估计继续跟踪，最长时间由 `fly_config.yaml` 的 `target_loss_hold_seconds` 控制；超时后返回搜索。椭圆比例反映引导灯所在平面相对相机的观察角度，水平视线误差用于确定偏航修正方向。
 
-跟踪偏航控制由 `track_yaw_gain` 和 `track_yaw_max_radps` 设置；`track_min_ellipse_ratio` 是开始降低前进速度并启动横向探测的比例基准。目标外观较扁时，程序按 `shape_probe_speed_mps` 在一个横向方向移动，并同时使用偏航控制保持目标接近视线中心；经过 `shape_probe_interval_seconds` 后比较平滑轴比，改善幅度小于 `shape_probe_min_improvement` 时改为相反方向。前进速度随轴比下降而缩小，最低保留原指令的 25%。圆形平面斜视会缩小投影面积，主程序使用椭圆轴比修正面积测距。日志中的“椭圆轴比”范围为 0–1，越接近 1 表示目标外观越接近圆形。
+跟踪偏航控制由 `track_yaw_gain` 和 `track_yaw_max_radps` 设置；`track_min_ellipse_ratio` 是开始降低前进速度并启动横向探测的比例基准。目标外观较扁且距离仍较远时，程序按 `shape_probe_speed_mps` 在一个横向方向进行短时探测，并同时使用偏航控制保持目标接近视线中心；经过 `shape_probe_interval_seconds` 后比较平滑轴比，改善幅度小于 `shape_probe_min_improvement` 时改为相反方向。接近目标距离后会停止形状探测，防止稳定阶段持续横向移动。横向位置控制使用 `track_lateral_deadband_m` 抑制小误差换向，使用 `track_lateral_reverse_threshold_m` 形成方向滞回，并根据横向误差变化速度施加 `track_lateral_damping_seconds` 阻尼，减少无人机自身漂移造成的反向放大。前进速度随轴比下降而缩小，最低保留原指令的 25%。圆形平面斜视会缩小投影面积，主程序使用椭圆轴比修正面积测距。日志中的“椭圆轴比”范围为 0–1，越接近 1 表示目标外观越接近圆形。
 
 默认 `--test` 模式只发送速度设定值，不切换 Offboard、不解锁，也不发送停桨命令；只有明确使用
 `--normal` 才执行切换 Offboard、解锁，并在光流高度达到 `landing_stop_height_m` 时发送强制解除武装命令。建议先用测试模式核对识别方向与设定值，正常模式必须由具备遥控器接管能力的人员在空旷场地测试。

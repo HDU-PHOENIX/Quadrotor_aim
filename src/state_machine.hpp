@@ -54,6 +54,10 @@ struct StateMachineConfig {
     float shape_probe_speed_mps = 0.04f;
     float shape_probe_interval_seconds = 1.0f;
     float shape_probe_min_improvement = 0.02f;
+    float shape_probe_distance_margin_m = 0.20f;
+    float track_lateral_deadband_m = 0.025f;
+    float track_lateral_reverse_threshold_m = 0.05f;
+    float track_lateral_damping_seconds = 0.15f;
     float position_gain = 0.25f;
     float vertical_gain = 0.25f;
     float height_gain = 0.25f;
@@ -88,7 +92,12 @@ private:
     std::chrono::steady_clock::time_point shape_probe_started_{};
     float shape_probe_baseline_ratio_ = 1.0f;
     float filtered_ellipse_axis_ratio_ = 1.0f;
+    float filtered_lateral_error_m_ = 0.0f;
+    float filtered_lateral_rate_mps_ = 0.0f;
     int shape_probe_direction_ = 1;
+    int lateral_control_side_ = 0;
     bool ellipse_ratio_filter_initialized_ = false;
+    bool shape_probe_active_ = false;
+    bool lateral_filter_initialized_ = false;
     VisionTarget last_target_{};
 };

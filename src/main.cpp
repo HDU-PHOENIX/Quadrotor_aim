@@ -93,6 +93,10 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     ok &= readNumber(fly, "shape_probe_speed_mps", config.flight.shape_probe_speed_mps);
     ok &= readNumber(fly, "shape_probe_interval_seconds", config.flight.shape_probe_interval_seconds);
     ok &= readNumber(fly, "shape_probe_min_improvement", config.flight.shape_probe_min_improvement);
+    ok &= readNumber(fly, "shape_probe_distance_margin_m", config.flight.shape_probe_distance_margin_m);
+    ok &= readNumber(fly, "track_lateral_deadband_m", config.flight.track_lateral_deadband_m);
+    ok &= readNumber(fly, "track_lateral_reverse_threshold_m", config.flight.track_lateral_reverse_threshold_m);
+    ok &= readNumber(fly, "track_lateral_damping_seconds", config.flight.track_lateral_damping_seconds);
     ok &= readNumber(fly, "vertical_gain", config.flight.vertical_gain);
     ok &= readNumber(fly, "height_gain", config.flight.height_gain);
     ok &= readNumber(fly, "light_diameter_m", config.light_diameter_m);
@@ -147,6 +151,11 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         !std::isfinite(config.flight.shape_probe_min_improvement) ||
         config.flight.shape_probe_min_improvement < 0.0f ||
         config.flight.shape_probe_min_improvement > 1.0f ||
+        !positive(config.flight.shape_probe_distance_margin_m) ||
+        !positive(config.flight.track_lateral_deadband_m) ||
+        !positive(config.flight.track_lateral_reverse_threshold_m) ||
+        config.flight.track_lateral_reverse_threshold_m <= config.flight.track_lateral_deadband_m ||
+        !positive(config.flight.track_lateral_damping_seconds) ||
         !positive(config.flight.target_distance_m) || !positive(config.flight.hold_seconds) ||
         !positive(config.flight.max_forward_speed_mps) || !positive(config.flight.max_lateral_speed_mps) ||
         !positive(config.flight.max_vertical_speed_mps) || !positive(config.flight.landing_speed_mps) ||
