@@ -48,6 +48,6 @@ target_link_libraries(aim_light_test ${OpenCV_LIBS} ${PLATFORM_LIBS} pthread m d
 target_link_libraries(camera_compressed_stream_test ${OpenCV_LIBS} ${PLATFORM_LIBS} pthread m dl atomic)
 target_link_libraries(camera_calibration_stream ${OpenCV_LIBS} ${PLATFORM_LIBS} pthread m dl atomic)
 
-add_executable(main_test test/main_test.cpp test/ArUco_detector.cpp src/camera.cpp src/communicate.cpp src/state_machine.cpp)
+add_executable(main_test test/main_test.cpp src/camera.cpp src/light_detector.cpp src/communicate.cpp src/state_machine.cpp)
 set_target_properties(main_test PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN/lib")
 target_link_libraries(main_test ${OpenCV_LIBS} ${PLATFORM_LIBS} pthread m dl atomic)

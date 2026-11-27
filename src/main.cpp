@@ -91,14 +91,24 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     ok &= readNumber(fly, "track_yaw_max_radps", config.flight.max_track_yaw_radps);
     ok &= readNumber(fly, "track_min_ellipse_ratio", config.flight.preferred_ellipse_axis_ratio);
     ok &= readNumber(fly, "shape_probe_speed_mps", config.flight.shape_probe_speed_mps);
+    if (!readNumber(fly, "shape_probe_yaw_radps", config.flight.shape_probe_yaw_radps)) {
+        config.flight.shape_probe_yaw_radps = StateMachineConfig{}.shape_probe_yaw_radps;
+    }
     ok &= readNumber(fly, "shape_probe_interval_seconds", config.flight.shape_probe_interval_seconds);
     ok &= readNumber(fly, "shape_probe_min_improvement", config.flight.shape_probe_min_improvement);
-    ok &= readNumber(fly, "shape_probe_distance_margin_m", config.flight.shape_probe_distance_margin_m);
     ok &= readNumber(fly, "track_lateral_deadband_m", config.flight.track_lateral_deadband_m);
     ok &= readNumber(fly, "track_lateral_reverse_threshold_m", config.flight.track_lateral_reverse_threshold_m);
     ok &= readNumber(fly, "track_lateral_damping_seconds", config.flight.track_lateral_damping_seconds);
+    if (!readNumber(fly, "track_forward_damping_seconds", config.flight.track_forward_damping_seconds)) {
+        config.flight.track_forward_damping_seconds = StateMachineConfig{}.track_forward_damping_seconds;
+    }
+    if (!readNumber(fly, "track_hold_integral_gain", config.flight.track_hold_integral_gain)) {
+        config.flight.track_hold_integral_gain = StateMachineConfig{}.track_hold_integral_gain;
+    }
+    if (!readNumber(fly, "track_hold_integral_limit_mps", config.flight.track_hold_integral_limit_mps)) {
+        config.flight.track_hold_integral_limit_mps = StateMachineConfig{}.track_hold_integral_limit_mps;
+    }
     ok &= readNumber(fly, "vertical_gain", config.flight.vertical_gain);
-    ok &= readNumber(fly, "height_gain", config.flight.height_gain);
     ok &= readNumber(fly, "light_diameter_m", config.light_diameter_m);
     ok &= readNumber(fly, "log_interval_seconds", config.log_interval_seconds);
 
@@ -147,15 +157,18 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         config.flight.preferred_ellipse_axis_ratio <= 0.0f ||
         config.flight.preferred_ellipse_axis_ratio > 1.0f ||
         !positive(config.flight.shape_probe_speed_mps) ||
+        !positive(config.flight.shape_probe_yaw_radps) ||
         !positive(config.flight.shape_probe_interval_seconds) ||
         !std::isfinite(config.flight.shape_probe_min_improvement) ||
         config.flight.shape_probe_min_improvement < 0.0f ||
         config.flight.shape_probe_min_improvement > 1.0f ||
-        !positive(config.flight.shape_probe_distance_margin_m) ||
         !positive(config.flight.track_lateral_deadband_m) ||
         !positive(config.flight.track_lateral_reverse_threshold_m) ||
         config.flight.track_lateral_reverse_threshold_m <= config.flight.track_lateral_deadband_m ||
         !positive(config.flight.track_lateral_damping_seconds) ||
+        !positive(config.flight.track_forward_damping_seconds) ||
+        !positive(config.flight.track_hold_integral_gain) ||
+        !positive(config.flight.track_hold_integral_limit_mps) ||
         !positive(config.flight.target_distance_m) || !positive(config.flight.hold_seconds) ||
         !positive(config.flight.max_forward_speed_mps) || !positive(config.flight.max_lateral_speed_mps) ||
         !positive(config.flight.max_vertical_speed_mps) || !positive(config.flight.landing_speed_mps) ||
@@ -168,8 +181,7 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         config.flight.height_tolerance_m < 0.0f ||
         config.flight.vertical_tolerance_m < 0.0f ||
         !std::isfinite(config.flight.position_gain) || config.flight.position_gain <= 0.0f ||
-        !std::isfinite(config.flight.vertical_gain) || config.flight.vertical_gain <= 0.0f ||
-        !std::isfinite(config.flight.height_gain) || config.flight.height_gain <= 0.0f) {
+        !std::isfinite(config.flight.vertical_gain) || config.flight.vertical_gain <= 0.0f) {
         std::cerr << "[配置] 飞行参数缺失或超出有效范围，请检查 fly_config.yaml。\n";
         return false;
     }

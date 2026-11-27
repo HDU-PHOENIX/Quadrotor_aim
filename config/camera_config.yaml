@@ -19,7 +19,8 @@ light_min_circularity: 0.55
 green_hue_min: 35
 green_hue_max: 95
 green_saturation_min: 60
-green_value_min: 45
+# 绿色亮度
+green_value_min: 65
 min_green_ratio: 0.20
 light_max_aspect_ratio_diff: 0.55
 

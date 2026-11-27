@@ -52,15 +52,18 @@ struct StateMachineConfig {
     float max_track_yaw_radps = 0.25f;
     float preferred_ellipse_axis_ratio = 0.85f;
     float shape_probe_speed_mps = 0.04f;
+    float shape_probe_yaw_radps = 0.08f;
     float shape_probe_interval_seconds = 1.0f;
     float shape_probe_min_improvement = 0.02f;
-    float shape_probe_distance_margin_m = 0.20f;
     float track_lateral_deadband_m = 0.025f;
     float track_lateral_reverse_threshold_m = 0.05f;
     float track_lateral_damping_seconds = 0.15f;
+    // 跟踪阶段距离变化阻尼时间，以及到位后的低速积分补偿参数。
+    float track_forward_damping_seconds = 0.35f;
+    float track_hold_integral_gain = 0.08f;
+    float track_hold_integral_limit_mps = 0.04f;
     float position_gain = 0.25f;
     float vertical_gain = 0.25f;
-    float height_gain = 0.25f;
 };
 
 class FlightStateMachine {
@@ -90,14 +93,21 @@ private:
     std::chrono::steady_clock::time_point target_hold_started_{};
     std::chrono::steady_clock::time_point last_target_seen_{};
     std::chrono::steady_clock::time_point shape_probe_started_{};
-    float shape_probe_baseline_ratio_ = 1.0f;
     float filtered_ellipse_axis_ratio_ = 1.0f;
+    float best_ellipse_axis_ratio_ = 0.0f;
     float filtered_lateral_error_m_ = 0.0f;
     float filtered_lateral_rate_mps_ = 0.0f;
+    float filtered_distance_rate_mps_ = 0.0f;
+    float hold_integral_forward_ = 0.0f;
+    float hold_integral_lateral_ = 0.0f;
     int shape_probe_direction_ = 1;
+    bool shape_probe_reversed_ = false;
+    bool shape_probe_completed_ = false;
+    bool shape_ratio_target_reached_ = false;
     int lateral_control_side_ = 0;
     bool ellipse_ratio_filter_initialized_ = false;
     bool shape_probe_active_ = false;
     bool lateral_filter_initialized_ = false;
+    bool distance_filter_initialized_ = false;
     VisionTarget last_target_{};
 };

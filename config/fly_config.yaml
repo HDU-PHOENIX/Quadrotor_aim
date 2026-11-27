@@ -16,7 +16,7 @@ preflight_stable_seconds: 1
 # 起飞阶段的目标高度
 takeoff_height_m: 1.0
 # 起飞阶段的垂直上升速度
-takeoff_speed_mps: 1.0
+takeoff_speed_mps: 0.8
 # 搜索阶段需要维持的目标高度
 search_height_m: 1.0
 # 搜索目标的最长持续时间，超时后进入降落阶段，单位：秒
@@ -29,7 +29,7 @@ search_yaw_speed_deg_s: 60.0
 # 无人机到引导灯的目标距离，到达后开始稳定计时，单位：米
 target_distance_m: 0.50
 # 目标距离允许误差，单位：米
-target_distance_tolerance_m: 0.10
+target_distance_tolerance_m: 0.15
 # 引导灯左右方向的位置允许误差，单位：米
 lateral_tolerance_m: 0.10
 # 搜索阶段目标高度的上下允许误差，单位：米
@@ -37,18 +37,18 @@ lateral_tolerance_m: 0.10
 # 在误差范围内不发送垂直速度（vz 为 0）
 height_tolerance_m: 0.03
 # 引导灯上下方向的位置允许误差，单位：米
-vertical_tolerance_m: 0.10
+vertical_tolerance_m: 0.13
 # 到达目标位置后需连续稳定的时间，满足后进入降落阶段，单位：秒
-target_hold_seconds: 3.0
+target_hold_seconds: 1.0
 # 跟踪阶段的最大前后平移速度
-forward_speed_mps: 0.30
+forward_speed_mps: 0.60
 # 跟踪阶段的最大左右平移速度
-lateral_speed_mps: 0.30
+lateral_speed_mps: 0.60
 # 搜索阶段超出高度误差范围时用于升降修正的速度大小，单位：米/秒，填写正值
 # 应用层和 BODY_NED 约定中，负值表示向上；该速度也作为跟踪阶段垂直对齐的速度上限
 vertical_speed_mps: 0.1
 # 降落阶段的下降速度
-landing_speed_mps: 0.04
+landing_speed_mps: 0.1
 # 光流测得离地高度达到此值时触发强制解除武装（停桨），单位：米
 landing_stop_height_m: 0.15
 # 跟踪位置误差的控制增益
@@ -58,27 +58,31 @@ track_yaw_gain: 0.8
 # 跟踪阶段偏航角速度上限，单位：弧度/秒
 track_yaw_max_radps: 0.25
 # 引导灯椭圆长短轴比例的期望下限；比例越接近 1，视角越接近正对
-track_min_ellipse_ratio: 0.80
+track_min_ellipse_ratio: 0.90
 # 引导灯外观较扁时用于判断较佳观察方向的横向探测速度，单位：米/秒
-shape_probe_speed_mps: 0.08
+shape_probe_speed_mps: 0.1
+# 引导灯外观较扁时用于判断较佳观察方向的偏航探测角速度，单位：弧度/秒
+shape_probe_yaw_radps: 1.0
 # 每段横向探测的观察时间，单位：秒
-shape_probe_interval_seconds: 1.0
-# 椭圆轴比至少改善此数值才继续当前横向方向，否则改为相反方向
+shape_probe_interval_seconds: 0.8
+# 椭圆轴比在观察时间内至少改善此数值，才继续当前探测方向
 shape_probe_min_improvement: 0.02
-# 只有目标距离大于目标距离加此余量时，才进行椭圆形状探测，单位：米
-shape_probe_distance_margin_m: 0.15
 # 跟踪阶段横向误差死区，误差绝对值小于此数值时不根据位置误差横向移动，单位：米
 track_lateral_deadband_m: 0.025
 # 跟踪阶段允许改变横向控制方向的误差阈值，单位：米
 track_lateral_reverse_threshold_m: 0.05
 # 跟踪阶段根据横向误差变化速度施加的阻尼时间，单位：秒
 track_lateral_damping_seconds: 0.15
+# 跟踪阶段根据目标距离变化速度提前减速的时间系数，单位：秒
+track_forward_damping_seconds: 0.35
+# 接近目标并进入保持范围后，持续修正残余位置偏差的积分增益
+track_hold_integral_gain: 0.08
+# 到位保持时积分修正速度的最大值，单位：米/秒
+track_hold_integral_limit_mps: 0.04
 # 跟踪垂直误差的控制增益
 vertical_gain: 0.25
-# 搜索阶段高度误差的控制增益
-height_gain: 0.25
 
 # 引导灯圆形外径，用于根据成像尺寸估算距离，单位：米（55 毫米）
 light_diameter_m: 0.055
 # 状态与遥测信息的输出间隔，单位：秒
-log_interval_seconds: 2.0
+log_interval_seconds: 1.0

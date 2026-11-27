@@ -5,3 +5,4 @@
 - 光流消息请求是按当前 MAVLink 链路发出的，不等于永久修改飞控参数；重启程序后会再次请求。若请求被拒绝或超时，程序会停止，不会切模式或解锁。可在 PX4 NSH 用 `mavlink status` 确认对应 serial instance，并用 `listener vehicle_optical_flow` 检查飞控内部光流；本程序实际订阅的是 MAVLink `OPTICAL_FLOW_RAD.distance`，不是直接读取 UORB。
 - 进入动作前要求心跳与有效光流连续 5 秒。运行中若心跳、光流、Offboard 或解锁状态失效，程序停止发送非零运动设定并持续发零速度；零速度并不等同于位置/高度锁定，遥控器必须随时可接管。
 - 可在 NSH 通过 `listener trajectory_setpoint 5` 核对垂直速度和 yaw 速度设定。MAVLink `SET_POSITION_TARGET_LOCAL_NED` 的 `yaw_rate` 单位为 rad/s；程序命令行则用度/秒。
+- `main_test` 默认以 `--test` 运行，读取 `config/fly_config.yaml` 和 `config/camera_config.yaml`，使用正式引导灯检测器及状态机，并发送速度设定值；该模式不切换飞控模式、不解锁、不发送停桨命令。每秒诊断行包含目标轴比、位置误差、速度指令、光流积分量与质量，可用于核对形状修正指令和相机观测变化。`--normal` 会切换 Offboard 并解锁，仅限有人工接管条件的安全测试。

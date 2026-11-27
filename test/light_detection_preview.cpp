@@ -153,13 +153,148 @@ bool readFloat(const cv::FileStorage& file, const char* key, float& value) {
     return std::isfinite(value);
 }
 
-bool loadCameraConfig(int& width, int& height, LightDetectorParams& params) {
+struct ShapeProbeConfig {
+    float target_distance_m = 0.0f;
+    float target_distance_tolerance_m = 0.0f;
+    float preferred_ratio = 0.0f;
+    float lateral_speed_mps = 0.0f;
+    float yaw_speed_radps = 0.0f;
+    float interval_seconds = 0.0f;
+    float min_improvement = 0.0f;
+    float max_lateral_speed_mps = 0.0f;
+    float max_yaw_speed_radps = 0.0f;
+    float max_forward_speed_mps = 0.0f;
+    float position_gain = 0.0f;
+};
+
+bool loadShapeProbeConfig(ShapeProbeConfig& config) {
+    cv::FileStorage file("config/fly_config.yaml", cv::FileStorage::READ);
+    if (!file.isOpened()) {
+        std::cerr << "[配置] 无法打开 config/fly_config.yaml。\n";
+        return false;
+    }
+    const bool ok = readFloat(file, "target_distance_m", config.target_distance_m) &&
+        readFloat(file, "target_distance_tolerance_m", config.target_distance_tolerance_m) &&
+        readFloat(file, "track_min_ellipse_ratio", config.preferred_ratio) &&
+        readFloat(file, "shape_probe_speed_mps", config.lateral_speed_mps) &&
+        readFloat(file, "shape_probe_yaw_radps", config.yaw_speed_radps) &&
+        readFloat(file, "shape_probe_interval_seconds", config.interval_seconds) &&
+        readFloat(file, "shape_probe_min_improvement", config.min_improvement) &&
+        readFloat(file, "lateral_speed_mps", config.max_lateral_speed_mps) &&
+        readFloat(file, "track_yaw_max_radps", config.max_yaw_speed_radps) &&
+        readFloat(file, "forward_speed_mps", config.max_forward_speed_mps) &&
+        readFloat(file, "position_gain", config.position_gain);
+    if (!ok || config.target_distance_m <= 0.0f ||
+        config.target_distance_tolerance_m < 0.0f || config.preferred_ratio <= 0.0f ||
+        config.preferred_ratio > 1.0f || config.lateral_speed_mps < 0.0f ||
+        config.yaw_speed_radps < 0.0f || config.interval_seconds <= 0.0f ||
+        config.min_improvement < 0.0f || config.max_lateral_speed_mps <= 0.0f ||
+        config.max_yaw_speed_radps <= 0.0f || config.max_forward_speed_mps <= 0.0f ||
+        config.position_gain <= 0.0f) {
+        std::cerr << "[配置] fly_config.yaml 中形状探测参数缺失或无效。\n";
+        return false;
+    }
+    return true;
+}
+
+class ShapeProbePreview {
+public:
+    explicit ShapeProbePreview(ShapeProbeConfig config) : config_(config) {}
+
+    void update(const LightResult& result, std::chrono::steady_clock::time_point now) {
+        const bool eligible = result.found && result.estimated_distance > 0.0f &&
+            result.estimated_distance > config_.target_distance_m -
+                                       config_.target_distance_tolerance_m;
+        const float ratio = result.ellipse_axis_ratio;
+        if (!eligible) {
+            initialized_ = false;
+            active_ = false;
+            return;
+        }
+        if (ratio >= config_.preferred_ratio) {
+            initialized_ = false;
+            active_ = false;
+            return;
+        }
+        if (!initialized_) {
+            filtered_ratio_ = ratio;
+            baseline_ratio_ = ratio;
+            probe_started_ = now;
+            active_ = true;
+            initialized_ = true;
+        } else {
+            filtered_ratio_ = 0.25f * ratio + 0.75f * filtered_ratio_;
+            const auto interval = std::chrono::duration_cast<
+                std::chrono::steady_clock::duration>(
+                std::chrono::duration<float>(config_.interval_seconds));
+            if (now - probe_started_ >= interval && active_) {
+                if (filtered_ratio_ - baseline_ratio_ < config_.min_improvement) {
+                    orbit_direction_ = -orbit_direction_;
+                }
+                baseline_ratio_ = filtered_ratio_;
+                probe_started_ = now;
+            }
+        }
+    }
+
+    std::string direction(const LightResult& result, int image_width) const {
+        if (result.found && result.ellipse_axis_ratio >= config_.preferred_ratio) {
+            return "RATIO OK: no orbit correction";
+        }
+        if (!result.found || !initialized_ || !active_ ||
+            result.estimated_distance <= config_.target_distance_m -
+                                         config_.target_distance_tolerance_m) {
+            return "WAIT: target outside probe range";
+        }
+        const float vy = orbit_direction_ * std::min(
+            config_.lateral_speed_mps, config_.max_lateral_speed_mps);
+        const float orbit_yaw_speed = std::min(
+            {config_.yaw_speed_radps, config_.max_yaw_speed_radps,
+             std::abs(vy) / result.estimated_distance});
+        const float normalized_center_error =
+            (result.center.x - image_width * 0.5f) / (image_width * 0.5f);
+        const float center_yaw = -normalized_center_error * config_.max_yaw_speed_radps;
+        const float yaw = std::max(-config_.max_yaw_speed_radps,
+            std::min(config_.max_yaw_speed_radps,
+                     center_yaw - orbit_direction_ * orbit_yaw_speed));
+        const float distance_error = result.estimated_distance - config_.target_distance_m;
+        const float shape_scale = std::max(0.25f, std::min(
+            1.0f, result.ellipse_axis_ratio / config_.preferred_ratio));
+        const float forward_command = -config_.position_gain * distance_error;
+        const float vx = std::max(-config_.max_forward_speed_mps,
+            std::min(config_.max_forward_speed_mps, forward_command)) * shape_scale;
+        char text[160];
+        std::snprintf(text, sizeof(text), "ORBIT %s vx=%.2f vy=%+.2f yaw=%+.2f",
+                      orbit_direction_ > 0 ? "LEFT" : "RIGHT", vx, vy, yaw);
+        return text;
+    }
+
+    float preferredRatio() const { return config_.preferred_ratio; }
+
+private:
+    ShapeProbeConfig config_;
+    bool initialized_ = false;
+    bool active_ = false;
+    int orbit_direction_ = 1;
+    float filtered_ratio_ = 1.0f;
+    float baseline_ratio_ = 1.0f;
+    std::chrono::steady_clock::time_point probe_started_{};
+};
+
+bool loadCameraConfig(int& width, int& height, float& focal_px,
+                      LightDetectorParams& params) {
     cv::FileStorage config("config/camera_config.yaml", cv::FileStorage::READ);
     if (!config.isOpened()) {
         std::cerr << "[配置] 无法打开 config/camera_config.yaml，请从项目目录启动程序。\n";
         return false;
     }
+    int calibration_width = 0;
+    int calibration_height = 0;
+    cv::Mat camera_matrix;
+    config["camera_matrix"] >> camera_matrix;
     bool ok = readInt(config, "input_width", width) && readInt(config, "input_height", height) &&
+              readInt(config, "calibration_image_width", calibration_width) &&
+              readInt(config, "calibration_image_height", calibration_height) &&
               readInt(config, "light_threshold", params.binary_threshold) &&
               readInt(config, "light_min_area", params.min_area) &&
               readInt(config, "light_max_area", params.max_area) &&
@@ -170,7 +305,9 @@ bool loadCameraConfig(int& width, int& height, LightDetectorParams& params) {
               readFloat(config, "light_min_circularity", params.min_circularity) &&
               readFloat(config, "light_max_aspect_ratio_diff", params.max_aspect_ratio_diff) &&
               readFloat(config, "min_green_ratio", params.min_green_ratio);
-    if (!ok || width <= 0 || height <= 0 || (width & 1) || (height & 1) ||
+    if (!ok || camera_matrix.rows != 3 || camera_matrix.cols != 3 ||
+        camera_matrix.type() != CV_64F || calibration_width <= 0 || calibration_height <= 0 ||
+        width <= 0 || height <= 0 || (width & 1) || (height & 1) ||
         width > kSensorWidth || height > kSensorHeight || params.min_area < 0 ||
         params.max_area < params.min_area || params.green_hue_min < 0 ||
         params.green_hue_max > 179 || params.green_hue_min > params.green_hue_max ||
@@ -182,10 +319,13 @@ bool loadCameraConfig(int& width, int& height, LightDetectorParams& params) {
         std::cerr << "[配置] 相机尺寸或引导灯识别参数缺失/无效，请检查 camera_config.yaml。\n";
         return false;
     }
+    focal_px = static_cast<float>(camera_matrix.at<double>(0, 0) * width /
+                                  calibration_width);
     return true;
 }
 
-void drawOverlay(cv::Mat& frame, const LightResult& result, double fps) {
+void drawOverlay(cv::Mat& frame, const LightResult& result, double fps,
+                 const ShapeProbePreview& shape_probe) {
     const cv::Point center(frame.cols / 2, frame.rows / 2);
     cv::drawMarker(frame, center, cv::Scalar(255, 255, 0), cv::MARKER_CROSS, 18, 1);
     if (result.found) {
@@ -194,14 +334,18 @@ void drawOverlay(cv::Mat& frame, const LightResult& result, double fps) {
         cv::putText(frame, "GREEN FOUND", cv::Point(8, 24), cv::FONT_HERSHEY_SIMPLEX,
                     0.6, cv::Scalar(0, 255, 0), 2);
         char info[128];
-        std::snprintf(info, sizeof(info), "center=(%.0f,%.0f) conf=%.2f area=%.0f",
-                      result.center.x, result.center.y, result.confidence, result.area);
-        cv::putText(frame, info, cv::Point(8, frame.rows - 10), cv::FONT_HERSHEY_SIMPLEX,
-                    0.42, cv::Scalar(255, 255, 0), 1);
+        std::snprintf(info, sizeof(info), "ratio=%.3f / %.3f  center=(%.0f,%.0f)",
+                      result.ellipse_axis_ratio, shape_probe.preferredRatio(),
+                      result.center.x, result.center.y);
+        cv::putText(frame, info, cv::Point(8, 48), cv::FONT_HERSHEY_SIMPLEX,
+                    0.48, cv::Scalar(255, 255, 0), 1);
     } else {
         cv::putText(frame, "GREEN NOT FOUND", cv::Point(8, 24), cv::FONT_HERSHEY_SIMPLEX,
                     0.6, cv::Scalar(0, 0, 255), 2);
     }
+    const std::string direction = "SHAPE: " + shape_probe.direction(result, frame.cols);
+    cv::putText(frame, direction, cv::Point(8, 72), cv::FONT_HERSHEY_SIMPLEX,
+                0.36, cv::Scalar(255, 255, 0), 1);
     char fps_text[48];
     std::snprintf(fps_text, sizeof(fps_text), "FPS %.1f", fps);
     cv::putText(frame, fps_text, cv::Point(8, frame.rows - 10), cv::FONT_HERSHEY_SIMPLEX,
@@ -214,8 +358,12 @@ int main() {
     std::signal(SIGTERM, handleSignal);
 
     int width = 0, height = 0;
+    float focal_px = 0.0f;
     LightDetectorParams params;
-    if (!loadCameraConfig(width, height, params)) return 2;
+    if (!loadCameraConfig(width, height, focal_px, params)) return 2;
+    ShapeProbeConfig shape_config;
+    if (!loadShapeProbeConfig(shape_config)) return 2;
+    ShapeProbePreview shape_probe(shape_config);
 
     Camera camera;
     if (!camera.open(0, kSensorWidth, kSensorHeight, kSensorFps, width, height)) {
@@ -259,10 +407,11 @@ int main() {
             std::this_thread::sleep_until(next_frame);
             continue;
         }
-        const LightResult result = detectLight(frame, params, kLightDiameterM);
+        const LightResult result = detectLight(frame, params, kLightDiameterM, focal_px);
+        shape_probe.update(result, std::chrono::steady_clock::now());
         const double elapsed = std::chrono::duration<double>(start - last_report).count();
         const double fps = elapsed > 0.0 ? 1.0 / elapsed : 0.0;
-        drawOverlay(frame, result, fps);
+        drawOverlay(frame, result, fps, shape_probe);
         last_report = start;
 
         if (!encodeJpeg(frame, jpeg)) {
