@@ -23,7 +23,7 @@ search_height_m: 1.0
 search_timeout_seconds: 20.0
 # 目标短时丢失后继续使用最近一次识别位置的最长时间，单位：秒
 # 设为 0 表示不保持；超时后返回搜索状态
-target_loss_hold_seconds: 1.0
+target_loss_hold_seconds: 0.5
 # 搜索阶段的偏航旋转速度
 search_yaw_speed_deg_s: 60.0
 # 无人机到引导灯的目标距离，到达后开始稳定计时，单位：米
@@ -37,7 +37,7 @@ lateral_tolerance_m: 0.10
 # 在误差范围内不发送垂直速度（vz 为 0）
 height_tolerance_m: 0.03
 # 引导灯上下方向的位置允许误差，单位：米
-vertical_tolerance_m: 0.13
+vertical_tolerance_m: 0.10
 # 到达目标位置后需连续稳定的时间，满足后进入降落阶段，单位：秒
 target_hold_seconds: 1.0
 # 跟踪阶段的最大前后平移速度
@@ -57,12 +57,20 @@ position_gain: 0.25
 track_yaw_gain: 0.8
 # 跟踪阶段偏航角速度上限，单位：弧度/秒
 track_yaw_max_radps: 0.25
-# 引导灯椭圆长短轴比例的期望下限；比例越接近 1，视角越接近正对
-track_min_ellipse_ratio: 0.90
+# 接近引导灯时椭圆长短轴比例的目标下限；比例越接近 1，视角越接近正对
+track_min_ellipse_ratio: 0.92
+# 远距离正面观察时椭圆轴比目标下限，接近过程中会逐步提高到 track_min_ellipse_ratio
+front_observe_far_ellipse_ratio: 0.50
+# 正面观察期间的前进速度上限，单位：米/秒
+front_observe_forward_speed_mps: 0.3
+# 无人机距离引导灯达到此值后开始正面观察，单位：米
+front_observe_distance_m: 1.8
+# 椭圆轴比和灯中心位置连续满足要求的时间，满足后继续接近，单位：秒
+front_stable_seconds: 0.5
 # 引导灯外观较扁时用于判断较佳观察方向的横向探测速度，单位：米/秒
-shape_probe_speed_mps: 0.1
-# 引导灯外观较扁时用于判断较佳观察方向的偏航探测角速度，单位：弧度/秒
-shape_probe_yaw_radps: 1.0
+shape_probe_speed_mps: 0.06
+# 圆弧偏航速度上限，按目标相对位置和实际平移速度计算后进行限制，单位：弧度/秒
+shape_probe_yaw_radps: 0.20
 # 每段横向探测的观察时间，单位：秒
 shape_probe_interval_seconds: 0.8
 # 椭圆轴比在观察时间内至少改善此数值，才继续当前探测方向

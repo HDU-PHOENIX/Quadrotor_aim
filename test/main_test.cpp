@@ -73,6 +73,20 @@ bool loadConfig(TestConfig& config, cv::Mat& camera_matrix) {
     fly["track_yaw_gain"] >> config.flight.track_yaw_gain;
     fly["track_yaw_max_radps"] >> config.flight.max_track_yaw_radps;
     fly["track_min_ellipse_ratio"] >> config.flight.preferred_ellipse_axis_ratio;
+    if (!fly["front_observe_far_ellipse_ratio"].empty()) {
+        fly["front_observe_far_ellipse_ratio"] >>
+            config.flight.front_observe_far_ellipse_ratio;
+    }
+    if (!fly["front_observe_forward_speed_mps"].empty()) {
+        fly["front_observe_forward_speed_mps"] >>
+            config.flight.front_observe_forward_speed_mps;
+    }
+    if (!fly["front_observe_distance_m"].empty()) {
+        fly["front_observe_distance_m"] >> config.flight.front_observe_distance_m;
+    }
+    if (!fly["front_stable_seconds"].empty()) {
+        fly["front_stable_seconds"] >> config.flight.front_stable_seconds;
+    }
     fly["shape_probe_speed_mps"] >> config.flight.shape_probe_speed_mps;
     fly["shape_probe_yaw_radps"] >> config.flight.shape_probe_yaw_radps;
     fly["shape_probe_interval_seconds"] >> config.flight.shape_probe_interval_seconds;

@@ -29,30 +29,30 @@ void checkHeightSpeedControl() {
     FlightStateMachine sm(config);
     sm.update(fc, VisionTarget{}, time(0));
     auto command = sm.update(fc, VisionTarget{}, time(0.1));
-    check(sm.state() == FlightState::Search && near(command.vz, -config.max_vertical_speed_mps),
-          "search sends configured hover compensation at target height");
+    check(sm.state() == FlightState::Search && near(command.vz, 0.0f),
+          "search sends no vertical correction inside the target-height tolerance");
     fc.height_m = config.search_height_m - 0.2f;
     command = sm.update(fc, VisionTarget{}, time(0.2));
-    check(near(command.vz, -config.takeoff_speed_mps),
-          "search climb uses takeoff speed, not hover speed or their sum");
+    check(near(command.vz, -config.max_vertical_speed_mps),
+          "search climb uses configured vertical speed");
     fc.height_m = config.search_height_m + 0.2f;
     command = sm.update(fc, VisionTarget{}, time(0.3));
-    check(near(command.vz, config.takeoff_speed_mps),
-          "search descent uses takeoff speed, not the visual speed limit");
-    // 容差边界包含在悬停区间，越过边界才改用起飞速度修正。
+    check(near(command.vz, config.max_vertical_speed_mps),
+          "search descent uses configured vertical speed");
+    // 容差边界保持 vz 为 0，越过边界后才使用垂直速度修正。
     for (float offset : {-config.height_tolerance_m, 0.0f, config.height_tolerance_m}) {
         fc.height_m = config.search_height_m + offset;
         command = sm.update(fc, VisionTarget{}, time(0.4));
-        check(near(command.vz, -config.max_vertical_speed_mps),
-              "search hover speed is used throughout inclusive height tolerance");
+        check(near(command.vz, 0.0f),
+              "search sends no vertical correction throughout inclusive height tolerance");
     }
     fc.height_valid = false;
     fc.optical_flow_distance_m = config.search_height_m - config.height_tolerance_m - 0.001f;
     command = sm.update(fc, VisionTarget{}, time(0.5));
-    check(near(command.vz, -config.takeoff_speed_mps), "optical fallback climbs at takeoff speed");
+    check(near(command.vz, -config.max_vertical_speed_mps), "optical fallback climbs at configured vertical speed");
     fc.optical_flow_distance_m = config.search_height_m + config.height_tolerance_m + 0.001f;
     command = sm.update(fc, VisionTarget{}, time(0.6));
-    check(near(command.vz, config.takeoff_speed_mps), "optical fallback descends at takeoff speed");
+    check(near(command.vz, config.max_vertical_speed_mps), "optical fallback descends at configured vertical speed");
     fc.height_valid = true;
     fc.height_m = fc.optical_flow_distance_m = config.search_height_m;
 
@@ -101,15 +101,18 @@ void checkHeightSpeedControl() {
     check(sm.state() == FlightState::Failsafe && command.vz == 0,
           "telemetry failure never applies hover compensation");
 
-    // 悬停始终从垂直速度参数取值，不再使用旧的独立补偿字段。
+    // 搜索高度超出容差时直接使用配置的垂直速度。
     fc.heartbeat_valid = true;
-    fc.height_m = fc.optical_flow_distance_m = config.takeoff_height_m;
+    fc.height_m = config.search_height_m - config.height_tolerance_m - 0.1f;
+    fc.optical_flow_distance_m = fc.height_m;
     for (float speed : {0.02f, 0.08f, 0.3f}) {
         config.max_vertical_speed_mps = speed;
         FlightStateMachine checked(config);
+        fc.height_m = config.takeoff_height_m;
         checked.update(fc, VisionTarget{}, time(11));
+        fc.height_m = config.search_height_m - config.height_tolerance_m - 0.1f;
         command = checked.update(fc, VisionTarget{}, time(11.1));
-        check(near(command.vz, -speed), "hover output follows vertical speed directly");
+        check(near(command.vz, -speed), "search correction follows configured vertical speed");
     }
     std::cout << "PASS: takeoff/hover/correction speed selection, thresholds and safety isolation\n";
 }
@@ -136,28 +139,28 @@ int main() {
     sm.update(fc, target, time(0));
     check(sm.state() == FlightState::Track, "enter Track");
     sm.update(fc, target, time(0.1));
-    sm.update(fc, target, time(5.0));
+    sm.update(fc, target, time(0.1 + config.hold_seconds - 0.1));
     check(sm.state() == FlightState::Track, "hold not premature");
-    sm.update(fc, target, time(5.2));
+    sm.update(fc, target, time(0.1 + config.hold_seconds + 0.1));
     check(sm.state() == FlightState::Land, "hold enters Land");
-    auto command = sm.update(fc, VisionTarget{}, time(5.3));
+    auto command = sm.update(fc, VisionTarget{}, time(0.1 + config.hold_seconds + 0.2));
     check(command.vx == 0 && command.vy == 0 && command.vyaw == 0 && command.vz > 0, "vertical descent despite vision loss");
     fc.optical_flow_distance_m = config.landing_height_m;
-    command = sm.update(fc, VisionTarget{}, time(5.4));
+    command = sm.update(fc, VisionTarget{}, time(0.1 + config.hold_seconds + 0.3));
     check(command.land_done && sm.state() == FlightState::Finished, "stop at configured height");
-    std::cout << "PASS: target 0.5 m -> hold 5 s -> vertical descent -> land_done at " << config.landing_height_m << " m\n";
+    std::cout << "PASS: target 0.5 m -> configured hold -> vertical descent -> land_done at " << config.landing_height_m << " m\n";
 
     fc.optical_flow_distance_m = 1;
     sm.reset();
     sm.update(fc, target, time(10));
     sm.update(fc, target, time(10.1));
     target.z_m = 0.8f;
-    sm.update(fc, target, time(13));
+    sm.update(fc, target, time(10.3));
     target.z_m = 0.5f;
-    sm.update(fc, target, time(14));
-    sm.update(fc, target, time(18.9));
+    sm.update(fc, target, time(10.4));
+    sm.update(fc, target, time(10.4 + config.hold_seconds - 0.1));
     check(sm.state() == FlightState::Track, "bad alignment resets hold");
-    sm.update(fc, target, time(19.1));
+    sm.update(fc, target, time(10.4 + config.hold_seconds + 0.1));
     check(sm.state() == FlightState::Land, "renewed hold completes");
     std::cout << "PASS: leaving tolerance resets continuous hold\n";
 
@@ -165,17 +168,17 @@ int main() {
     target = {true, 0.2f, 0.1f, 1.0f};
     sm.update(fc, target, time(25));
     command = sm.update(fc, target, time(25.1));
-    check(command.vz > 0 && command.vx == 0 && command.vyaw == 0,
-          "vertical alignment precedes yaw and forward motion");
+    check(command.vz > 0 && command.vx < 0 && command.vyaw < 0,
+          "vertical, lateral-position and yaw corrections run concurrently");
     target.y_m = 0.0f;
     command = sm.update(fc, target, time(25.2));
-    check(command.vyaw < 0 && command.vx == 0 && command.vy == 0,
-          "yaw alignment precedes forward approach");
+    check(command.vyaw < 0 && command.vx < 0 && std::abs(command.vy) > 0,
+          "yaw, lateral-position and forward corrections run concurrently");
     target.x_m = 0.0f;
     target.z_m = 1.0f;
     command = sm.update(fc, target, time(25.3));
     check(command.vx < 0 && command.vyaw == 0, "forward approach after alignment");
-    std::cout << "PASS: vertical alignment -> yaw centering -> forward approach\n";
+    std::cout << "PASS: concurrent vertical, position, yaw and forward control\n";
 
     command = sm.update(fc, VisionTarget{}, time(25.4));
     check(sm.state() == FlightState::Track && command.vx < 0,
@@ -201,16 +204,16 @@ int main() {
     check(search_sm.state() == FlightState::Search, "takeoff reaches Search");
     command = search_sm.update(fc, VisionTarget{}, time(51.1));
     check(search_sm.state() == FlightState::Search &&
-              std::abs(command.vz + config.takeoff_speed_mps) < 1e-6f && command.vyaw > 0,
-          "search climbs at takeoff speed using relative altitude");
+              std::abs(command.vz + config.max_vertical_speed_mps) < 1e-6f && command.vyaw > 0,
+          "search climbs at configured vertical speed using relative altitude");
     fc.height_m = config.search_height_m + 0.4f;
     command = search_sm.update(fc, VisionTarget{}, time(51.2));
-    check(std::abs(command.vz - config.takeoff_speed_mps) < 1e-6f,
-          "search descends at takeoff speed when above setpoint");
+    check(std::abs(command.vz - config.max_vertical_speed_mps) < 1e-6f,
+          "search descends at configured vertical speed when above setpoint");
     fc.height_m = config.search_height_m + config.height_tolerance_m * 0.5f;
     command = search_sm.update(fc, VisionTarget{}, time(51.3));
-    check(std::abs(command.vz + config.max_vertical_speed_mps) < 1e-6f,
-          "search continuously sends upward vertical speed inside height tolerance");
+    check(std::abs(command.vz) < 1e-6f,
+          "search sends no vertical correction inside height tolerance");
     config.search_height_m = saved_search_height;
     std::cout << "PASS: search altitude feedback direction and relative-altitude priority\n";
 

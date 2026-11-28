@@ -3,7 +3,9 @@
 #include "communicate.hpp"
 
 #include <chrono>
+#include <deque>
 #include <string>
+#include <utility>
 
 // 状态机只负责把飞控状态和视觉结果转换成速度设定值，
 // 不直接操作串口，也不负责切换飞控模式或解锁。
@@ -51,6 +53,10 @@ struct StateMachineConfig {
     float track_yaw_gain = 0.8f;
     float max_track_yaw_radps = 0.25f;
     float preferred_ellipse_axis_ratio = 0.85f;
+    float front_observe_far_ellipse_ratio = 0.65f;
+    float front_observe_forward_speed_mps = 0.08f;
+    float front_observe_distance_m = 1.5f;
+    float front_stable_seconds = 1.0f;
     float shape_probe_speed_mps = 0.04f;
     float shape_probe_yaw_radps = 0.08f;
     float shape_probe_interval_seconds = 1.0f;
@@ -92,21 +98,21 @@ private:
     std::chrono::steady_clock::time_point state_started_{};
     std::chrono::steady_clock::time_point target_hold_started_{};
     std::chrono::steady_clock::time_point last_target_seen_{};
-    std::chrono::steady_clock::time_point shape_probe_started_{};
-    float filtered_ellipse_axis_ratio_ = 1.0f;
-    float best_ellipse_axis_ratio_ = 0.0f;
+    std::chrono::steady_clock::time_point front_stable_started_{};
+    std::chrono::steady_clock::time_point shape_degradation_started_{};
+    std::chrono::steady_clock::time_point ratio_window_evaluated_{};
+    std::deque<std::pair<std::chrono::steady_clock::time_point, float>> ellipse_ratio_samples_;
+    float previous_ratio_window_average_ = 0.0f;
     float filtered_lateral_error_m_ = 0.0f;
     float filtered_lateral_rate_mps_ = 0.0f;
     float filtered_distance_rate_mps_ = 0.0f;
     float hold_integral_forward_ = 0.0f;
     float hold_integral_lateral_ = 0.0f;
     int shape_probe_direction_ = 1;
-    bool shape_probe_reversed_ = false;
-    bool shape_probe_completed_ = false;
-    bool shape_ratio_target_reached_ = false;
+    int ratio_decline_window_count_ = 0;
     int lateral_control_side_ = 0;
-    bool ellipse_ratio_filter_initialized_ = false;
-    bool shape_probe_active_ = false;
+    bool front_alignment_complete_ = false;
+    bool shape_realign_active_ = false;
     bool lateral_filter_initialized_ = false;
     bool distance_filter_initialized_ = false;
     VisionTarget last_target_{};

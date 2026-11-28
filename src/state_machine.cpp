@@ -13,21 +13,21 @@ void FlightStateMachine::reset() {
     state_started_ = std::chrono::steady_clock::now();
     target_hold_started_ = {};
     last_target_seen_ = {};
-    shape_probe_started_ = {};
-    filtered_ellipse_axis_ratio_ = 1.0f;
-    best_ellipse_axis_ratio_ = 0.0f;
+    front_stable_started_ = {};
+    shape_degradation_started_ = {};
+    ratio_window_evaluated_ = {};
+    ellipse_ratio_samples_.clear();
+    previous_ratio_window_average_ = 0.0f;
     filtered_lateral_error_m_ = 0.0f;
     filtered_lateral_rate_mps_ = 0.0f;
     filtered_distance_rate_mps_ = 0.0f;
     hold_integral_forward_ = 0.0f;
     hold_integral_lateral_ = 0.0f;
     shape_probe_direction_ = 1;
-    shape_probe_reversed_ = false;
-    shape_probe_completed_ = false;
-    shape_ratio_target_reached_ = false;
+    ratio_decline_window_count_ = 0;
     lateral_control_side_ = 0;
-    ellipse_ratio_filter_initialized_ = false;
-    shape_probe_active_ = false;
+    front_alignment_complete_ = false;
+    shape_realign_active_ = false;
     lateral_filter_initialized_ = false;
     distance_filter_initialized_ = false;
     last_target_ = {};
@@ -58,13 +58,13 @@ void FlightStateMachine::changeState(FlightState next,
     if (next == FlightState::Search) {
         last_target_seen_ = {};
         last_target_ = {};
-        shape_probe_started_ = {};
-        ellipse_ratio_filter_initialized_ = false;
-        shape_probe_active_ = false;
-        shape_probe_reversed_ = false;
-        shape_probe_completed_ = false;
-        shape_ratio_target_reached_ = false;
-        best_ellipse_axis_ratio_ = 0.0f;
+        front_stable_started_ = {};
+        shape_degradation_started_ = {};
+        ratio_window_evaluated_ = {};
+        ellipse_ratio_samples_.clear();
+        front_alignment_complete_ = false;
+        shape_realign_active_ = false;
+        ratio_decline_window_count_ = 0;
         filtered_lateral_error_m_ = 0.0f;
         filtered_lateral_rate_mps_ = 0.0f;
         filtered_distance_rate_mps_ = 0.0f;
@@ -199,6 +199,12 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             } else {
                 filtered_lateral_rate_mps_ = 0.0f;
                 filtered_distance_rate_mps_ = 0.0f;
+                ellipse_ratio_samples_.clear();
+                ratio_window_evaluated_ = {};
+                previous_ratio_window_average_ = 0.0f;
+                ratio_decline_window_count_ = 0;
+                shape_degradation_started_ = {};
+                front_stable_started_ = {};
                 const auto hold_duration = std::chrono::duration_cast<
                     std::chrono::steady_clock::duration>(
                     std::chrono::duration<float>(config_.target_loss_hold_seconds));
@@ -216,23 +222,104 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             const float shape_ratio = std::isfinite(active_target.ellipse_axis_ratio)
                                            ? std::max(0.0f, std::min(1.0f, active_target.ellipse_axis_ratio))
                                            : 0.0f;
-            const float shape_recovery_hysteresis = std::min(
-                config_.shape_probe_min_improvement,
-                config_.preferred_ellipse_axis_ratio * 0.25f);
-            const float shape_recovery_threshold = std::max(
-                0.0f, config_.preferred_ellipse_axis_ratio - shape_recovery_hysteresis);
-            const bool shape_distance_allowed = active_target.z_m >
-                config_.target_distance_m - config_.target_distance_tolerance_m;
-            if (target.valid && shape_ratio_target_reached_ && shape_distance_allowed &&
-                shape_ratio < shape_recovery_threshold) {
-                // 轴比明显低于合格线时重新启动圆弧修正，避免短暂达标后持续失去正面视角。
-                shape_ratio_target_reached_ = false;
-                ellipse_ratio_filter_initialized_ = false;
-                shape_probe_active_ = false;
-                shape_probe_reversed_ = false;
+            const auto trend_window = std::chrono::duration_cast<
+                std::chrono::steady_clock::duration>(
+                std::chrono::duration<float>(config_.shape_probe_interval_seconds));
+            if (target.valid) {
+                ellipse_ratio_samples_.emplace_back(now, shape_ratio);
+                const auto oldest_sample = now - trend_window * 2;
+                while (!ellipse_ratio_samples_.empty() &&
+                       ellipse_ratio_samples_.front().first < oldest_sample) {
+                    ellipse_ratio_samples_.pop_front();
+                }
             }
+            float average_shape_ratio = shape_ratio;
+            float recent_window_average = shape_ratio;
+            bool trend_windows_ready = false;
+            if (!ellipse_ratio_samples_.empty()) {
+                const auto recent_start = now - trend_window;
+                float recent_sum = 0.0f;
+                int recent_count = 0;
+                int previous_count = 0;
+                float all_sum = 0.0f;
+                for (const auto& sample : ellipse_ratio_samples_) {
+                    all_sum += sample.second;
+                    if (sample.first >= recent_start) {
+                        recent_sum += sample.second;
+                        ++recent_count;
+                    } else {
+                        ++previous_count;
+                    }
+                }
+                average_shape_ratio = all_sum /
+                    static_cast<float>(ellipse_ratio_samples_.size());
+                if (recent_count > 0) {
+                    recent_window_average = recent_sum / static_cast<float>(recent_count);
+                }
+                trend_windows_ready = recent_count >= 2 && previous_count >= 2;
+            }
+
+            const bool far_front_observation = active_target.z_m >=
+                config_.front_observe_distance_m;
+            const float alignment_near_distance = config_.target_distance_m +
+                                                  config_.target_distance_tolerance_m;
+            const float alignment_span = config_.front_observe_distance_m -
+                                         alignment_near_distance;
+            const float alignment_progress = std::max(
+                0.0f, std::min(1.0f, (config_.front_observe_distance_m - active_target.z_m) /
+                                        alignment_span));
+            const float required_shape_ratio = config_.front_observe_far_ellipse_ratio +
+                alignment_progress * (config_.preferred_ellipse_axis_ratio -
+                                      config_.front_observe_far_ellipse_ratio);
+            const bool center_is_stable = std::abs(active_target.x_m) <=
+                                              config_.lateral_tolerance_m &&
+                                          std::abs(active_target.y_m) <=
+                                              config_.vertical_tolerance_m;
+            if (!front_alignment_complete_ && !shape_realign_active_ &&
+                !far_front_observation) {
+                front_alignment_complete_ = true;
+            }
+            if (trend_windows_ready &&
+                (ratio_window_evaluated_ == std::chrono::steady_clock::time_point{} ||
+                 now - ratio_window_evaluated_ >= trend_window)) {
+                if (ratio_window_evaluated_ != std::chrono::steady_clock::time_point{}) {
+                    const float delta = recent_window_average - previous_ratio_window_average_;
+                    if (delta < -config_.shape_probe_min_improvement) {
+                        ++ratio_decline_window_count_;
+                    } else {
+                        ratio_decline_window_count_ = 0;
+                    }
+                    if (ratio_decline_window_count_ >= 2) {
+                        shape_probe_direction_ = -shape_probe_direction_;
+                        ratio_decline_window_count_ = 0;
+                    }
+                }
+                previous_ratio_window_average_ = recent_window_average;
+                ratio_window_evaluated_ = now;
+            }
+
+            const bool quality_is_degrading = target.valid &&
+                ((average_shape_ratio < required_shape_ratio -
+                                      config_.shape_probe_min_improvement) ||
+                 !center_is_stable);
+            if (front_alignment_complete_ && quality_is_degrading) {
+                if (shape_degradation_started_ == std::chrono::steady_clock::time_point{}) {
+                    shape_degradation_started_ = now;
+                } else if (now - shape_degradation_started_ >= trend_window * 2) {
+                    front_alignment_complete_ = false;
+                    shape_realign_active_ = true;
+                    front_stable_started_ = {};
+                    shape_degradation_started_ = {};
+                    hold_integral_forward_ = 0.0f;
+                }
+            } else {
+                shape_degradation_started_ = {};
+            }
+
+            const bool front_alignment_active = !front_alignment_complete_ &&
+                (far_front_observation || shape_realign_active_);
             const float shape_scale = std::max(
-                0.25f, std::min(1.0f, shape_ratio / config_.preferred_ellipse_axis_ratio));
+                0.25f, std::min(1.0f, average_shape_ratio / required_shape_ratio));
             command.vx = clamp(-config_.position_gain * distance_error * shape_scale -
                                    config_.track_forward_damping_seconds * filtered_distance_rate_mps_,
                                config_.max_forward_speed_mps);
@@ -288,63 +375,25 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                                config_.max_forward_speed_mps);
             const float lateral_integral_speed = -config_.track_hold_integral_gain * hold_integral_lateral_;
             float shape_probe_speed = 0.0f;
-            float shape_probe_yaw = 0.0f;
-            const bool shape_search_allowed = target.valid && !shape_probe_completed_ &&
-                !shape_ratio_target_reached_ && shape_distance_allowed;
-            if (shape_search_allowed) {
-                if (!ellipse_ratio_filter_initialized_) {
-                    filtered_ellipse_axis_ratio_ = shape_ratio;
-                    best_ellipse_axis_ratio_ = shape_ratio;
-                    shape_probe_started_ = now;
-                    shape_probe_reversed_ = false;
-                    shape_probe_active_ = true;
-                    ellipse_ratio_filter_initialized_ = true;
-                } else {
-                    constexpr float kEllipseRatioEmaWeight = 0.25f;
-                    filtered_ellipse_axis_ratio_ =
-                        kEllipseRatioEmaWeight * shape_ratio +
-                        (1.0f - kEllipseRatioEmaWeight) * filtered_ellipse_axis_ratio_;
-                    const auto probe_interval = std::chrono::duration_cast<
-                        std::chrono::steady_clock::duration>(
-                        std::chrono::duration<float>(config_.shape_probe_interval_seconds));
-                    if (now - shape_probe_started_ >= probe_interval && shape_probe_active_) {
-                        const float peak_drop = best_ellipse_axis_ratio_ -
-                                                filtered_ellipse_axis_ratio_;
-                        if (peak_drop >= config_.shape_probe_min_improvement) {
-                            if (shape_probe_reversed_) {
-                                // 反向绕行仍未改善轴比，保持当前位置并停止形状修正。
-                                shape_probe_active_ = false;
-                                shape_probe_completed_ = true;
-                            } else {
-                                // 轴比越过局部峰值时，同时反转横移和偏航方向。
-                                shape_probe_direction_ = -shape_probe_direction_;
-                                shape_probe_reversed_ = true;
-                                best_ellipse_axis_ratio_ = filtered_ellipse_axis_ratio_;
-                            }
-                        } else if (filtered_ellipse_axis_ratio_ > best_ellipse_axis_ratio_) {
-                            best_ellipse_axis_ratio_ = filtered_ellipse_axis_ratio_;
-                        }
-                        shape_probe_started_ = now;
-                    }
-                }
-            }
-            const bool probe_condition = shape_search_allowed &&
-                shape_ratio < config_.preferred_ellipse_axis_ratio;
-            if (shape_search_allowed &&
-                shape_ratio >= config_.preferred_ellipse_axis_ratio) {
-                shape_probe_active_ = false;
-                shape_ratio_target_reached_ = true;
-            }
-            if (probe_condition && shape_probe_active_) {
+            const bool probe_condition = target.valid && front_alignment_active &&
+                average_shape_ratio < required_shape_ratio;
+            if (probe_condition) {
                 shape_probe_speed = shape_probe_direction_ * std::min(
                     config_.shape_probe_speed_mps, config_.max_lateral_speed_mps);
-                shape_probe_yaw = shape_probe_direction_ * std::min(
-                    config_.shape_probe_yaw_radps, config_.max_track_yaw_radps);
-            } else if (!probe_condition) {
-                shape_probe_started_ = {};
-                ellipse_ratio_filter_initialized_ = false;
-                shape_probe_active_ = false;
-                shape_probe_reversed_ = false;
+            }
+            if (front_alignment_active && target.valid &&
+                average_shape_ratio >= required_shape_ratio && center_is_stable) {
+                if (front_stable_started_ == std::chrono::steady_clock::time_point{}) {
+                    front_stable_started_ = now;
+                } else if (now - front_stable_started_ >=
+                           std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                               std::chrono::duration<float>(config_.front_stable_seconds))) {
+                    front_alignment_complete_ = true;
+                    shape_realign_active_ = false;
+                    front_stable_started_ = {};
+                }
+            } else if (front_alignment_active) {
+                front_stable_started_ = {};
             }
             const float lateral_correction = lateral_position_speed + lateral_damping_speed +
                                              lateral_integral_speed;
@@ -357,18 +406,22 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             } else {
                 command.vy = clamp(lateral_correction, config_.max_lateral_speed_mps);
             }
-            command.vyaw = clamp(command.vyaw + shape_probe_yaw,
-                                 config_.max_track_yaw_radps);
-            if (probe_condition) {
-                if (distance_error > config_.target_distance_tolerance_m) {
-                    // 形状优化期间继续前进，并随轴比下降减小前进速度。
-                    const float forward_speed = std::min(
-                        config_.max_forward_speed_mps,
-                        config_.position_gain * distance_error) * shape_scale;
-                    command.vx = -forward_speed;
-                }
+            if (front_alignment_active) {
+                command.vx = clamp(command.vx,
+                                   config_.front_observe_forward_speed_mps);
             }
-
+            // 根据目标相对坐标和实际平移速度计算偏航前馈，使机头持续朝向目标。
+            const float target_range_squared = active_target.x_m * active_target.x_m +
+                                               active_target.z_m * active_target.z_m;
+            const float shape_yaw_limit = std::min(config_.shape_probe_yaw_radps,
+                                                   config_.max_track_yaw_radps);
+            const float shape_yaw_feedforward = shape_probe_speed != 0.0f
+                ? clamp((active_target.x_m * command.vx - active_target.z_m * command.vy) /
+                            std::max(target_range_squared, 0.01f),
+                        shape_yaw_limit)
+                : 0.0f;
+            command.vyaw = clamp(command.vyaw + shape_yaw_feedforward,
+                                 config_.max_track_yaw_radps);
             // 灯中心低于图像中心时向下修正；误差较小时延续配置的上升补偿速度。
             if (std::abs(active_target.y_m) > config_.vertical_tolerance_m) {
                 command.vz = clamp(config_.vertical_gain * active_target.y_m,
@@ -380,7 +433,8 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                                          config_.target_distance_tolerance_m &&
                                      std::abs(active_target.x_m) <= config_.lateral_tolerance_m &&
                                      std::abs(active_target.y_m) <= config_.vertical_tolerance_m &&
-                                     shape_ratio >= config_.preferred_ellipse_axis_ratio;
+                                     average_shape_ratio >= required_shape_ratio &&
+                                     front_alignment_complete_;
             if (target.valid && in_position) {
                 if (target_hold_started_ == std::chrono::steady_clock::time_point{}) {
                     target_hold_started_ = now;

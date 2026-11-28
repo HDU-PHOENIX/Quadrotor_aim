@@ -90,6 +90,22 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     ok &= readNumber(fly, "track_yaw_gain", config.flight.track_yaw_gain);
     ok &= readNumber(fly, "track_yaw_max_radps", config.flight.max_track_yaw_radps);
     ok &= readNumber(fly, "track_min_ellipse_ratio", config.flight.preferred_ellipse_axis_ratio);
+    if (!readNumber(fly, "front_observe_far_ellipse_ratio",
+                    config.flight.front_observe_far_ellipse_ratio)) {
+        config.flight.front_observe_far_ellipse_ratio =
+            StateMachineConfig{}.front_observe_far_ellipse_ratio;
+    }
+    if (!readNumber(fly, "front_observe_forward_speed_mps",
+                    config.flight.front_observe_forward_speed_mps)) {
+        config.flight.front_observe_forward_speed_mps =
+            StateMachineConfig{}.front_observe_forward_speed_mps;
+    }
+    if (!readNumber(fly, "front_observe_distance_m", config.flight.front_observe_distance_m)) {
+        config.flight.front_observe_distance_m = StateMachineConfig{}.front_observe_distance_m;
+    }
+    if (!readNumber(fly, "front_stable_seconds", config.flight.front_stable_seconds)) {
+        config.flight.front_stable_seconds = StateMachineConfig{}.front_stable_seconds;
+    }
     ok &= readNumber(fly, "shape_probe_speed_mps", config.flight.shape_probe_speed_mps);
     if (!readNumber(fly, "shape_probe_yaw_radps", config.flight.shape_probe_yaw_radps)) {
         config.flight.shape_probe_yaw_radps = StateMachineConfig{}.shape_probe_yaw_radps;
@@ -156,11 +172,19 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         !std::isfinite(config.flight.preferred_ellipse_axis_ratio) ||
         config.flight.preferred_ellipse_axis_ratio <= 0.0f ||
         config.flight.preferred_ellipse_axis_ratio > 1.0f ||
+        !positive(config.flight.front_observe_far_ellipse_ratio) ||
+        config.flight.front_observe_far_ellipse_ratio >
+            config.flight.preferred_ellipse_axis_ratio ||
+        !positive(config.flight.front_observe_forward_speed_mps) ||
+        !positive(config.flight.front_observe_distance_m) ||
+        !positive(config.flight.front_stable_seconds) ||
+        config.flight.front_observe_distance_m <=
+            config.flight.target_distance_m + config.flight.target_distance_tolerance_m ||
         !positive(config.flight.shape_probe_speed_mps) ||
         !positive(config.flight.shape_probe_yaw_radps) ||
         !positive(config.flight.shape_probe_interval_seconds) ||
         !std::isfinite(config.flight.shape_probe_min_improvement) ||
-        config.flight.shape_probe_min_improvement < 0.0f ||
+        config.flight.shape_probe_min_improvement <= 0.0f ||
         config.flight.shape_probe_min_improvement > 1.0f ||
         !positive(config.flight.track_lateral_deadband_m) ||
         !positive(config.flight.track_lateral_reverse_threshold_m) ||
@@ -171,6 +195,7 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         !positive(config.flight.track_hold_integral_limit_mps) ||
         !positive(config.flight.target_distance_m) || !positive(config.flight.hold_seconds) ||
         !positive(config.flight.max_forward_speed_mps) || !positive(config.flight.max_lateral_speed_mps) ||
+        config.flight.front_observe_forward_speed_mps > config.flight.max_forward_speed_mps ||
         !positive(config.flight.max_vertical_speed_mps) || !positive(config.flight.landing_speed_mps) ||
         !positive(config.flight.landing_height_m) || !positive(config.light_diameter_m) ||
         !positive(config.focal_x_px) || !positive(config.focal_y_px) || !positive(config.log_interval_seconds) ||
