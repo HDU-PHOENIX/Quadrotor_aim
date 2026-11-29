@@ -372,14 +372,24 @@ int main(int argc, char** argv) {
             const double actual_fps = elapsed_seconds > 0.0
                                           ? fps_frame_count / elapsed_seconds
                                           : 0.0;
+            const StateMachineDiagnostics& diagnostics = state_machine.diagnostics();
             std::cout << "[遥测] 状态=" << state_machine.stateName()
                       << " 灯=" << (target.valid ? "已识别" : "未识别")
                       << " 距离=" << (target.valid ? target.z_m : -1.0f) << " 米"
                       << " 椭圆轴比=" << (target.valid ? target.ellipse_axis_ratio : 0.0f)
+                      << " 平均轴比=" << diagnostics.average_shape_ratio
+                      << " 要求轴比=" << diagnostics.required_shape_ratio
                       << " 目标偏差(x/y)=" << (target.valid ? target.x_m : 0.0f) << "/"
                       << (target.valid ? target.y_m : 0.0f) << " 米"
                       << " 高度=" << (flight.optical_flow_distance_valid ? flight.optical_flow_distance_m : -1.0f)
                       << " 米 帧率=" << actual_fps << " FPS"
+                      << " 正面观察=" << (diagnostics.front_alignment_active ? "进行中" : "未进行")
+                      << " 正面完成=" << (diagnostics.front_alignment_complete ? "是" : "否")
+                      << " 正面稳定=" << diagnostics.front_stable_elapsed_seconds << " 秒"
+                      << " 降落条件=" << (diagnostics.landing_conditions_met ? "满足" : "不满足")
+                      << " 降落稳定=" << diagnostics.target_stable_elapsed_seconds << " 秒"
+                      << " 圆弧探测=" << (diagnostics.shape_probe_active ? "进行中" : "未进行")
+                      << " 圆弧方向=" << (diagnostics.shape_probe_direction > 0 ? "左" : "右")
                       << " 指令(vx/vy/vz/yaw)=" << command.vx << "/" << command.vy << "/"
                       << command.vz << "/" << command.vyaw << '\n';
             fps_frame_count = 0;

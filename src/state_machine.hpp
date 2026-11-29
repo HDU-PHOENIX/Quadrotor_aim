@@ -73,6 +73,18 @@ struct StateMachineConfig {
     float vertical_gain = 0.25f;
 };
 
+struct StateMachineDiagnostics {
+    float average_shape_ratio = 0.0f;
+    float required_shape_ratio = 0.0f;
+    float front_stable_elapsed_seconds = 0.0f;
+    float target_stable_elapsed_seconds = 0.0f;
+    bool front_alignment_active = false;
+    bool front_alignment_complete = false;
+    bool shape_probe_active = false;
+    bool landing_conditions_met = false;
+    int shape_probe_direction = 1;
+};
+
 class FlightStateMachine {
 public:
     explicit FlightStateMachine(StateMachineConfig config = {});
@@ -81,6 +93,7 @@ public:
     FlightState state() const { return state_; }
     const char* stateName() const;
     bool terminal() const;
+    const StateMachineDiagnostics& diagnostics() const { return diagnostics_; }
 
     // 当前高度优先使用估计器相对高度；搜索时必须额外使用有效的
     // OPTICAL_FLOW_RAD.distance 进行高度保护。
@@ -117,4 +130,5 @@ private:
     bool lateral_filter_initialized_ = false;
     bool distance_filter_initialized_ = false;
     VisionTarget last_target_{};
+    StateMachineDiagnostics diagnostics_{};
 };

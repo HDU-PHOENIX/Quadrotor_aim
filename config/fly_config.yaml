@@ -23,7 +23,7 @@ search_height_m: 1.0
 search_timeout_seconds: 20.0
 # 目标短时丢失后继续使用最近一次识别位置的最长时间，单位：秒
 # 设为 0 表示不保持；超时后返回搜索状态
-target_loss_hold_seconds: 0.5
+target_loss_hold_seconds: 0.2
 # 搜索阶段的偏航旋转速度
 search_yaw_speed_deg_s: 60.0
 # 无人机到引导灯的目标距离，到达后开始稳定计时，单位：米
@@ -31,7 +31,7 @@ target_distance_m: 0.50
 # 目标距离允许误差，单位：米
 target_distance_tolerance_m: 0.15
 # 引导灯左右方向的位置允许误差，单位：米
-lateral_tolerance_m: 0.10
+lateral_tolerance_m: 0.15
 # 搜索阶段目标高度的上下允许误差，单位：米
 # 超出 search_height_m ± height_tolerance_m 时，使用 vertical_speed_mps 的速度大小修正高度；
 # 在误差范围内不发送垂直速度（vz 为 0）
@@ -41,7 +41,7 @@ vertical_tolerance_m: 0.10
 # 进入降落稳定计时允许的引导灯上下方向偏差，独立于跟踪控制容差，单位：米
 landing_vertical_tolerance_m: 0.20
 # 到达目标位置后需连续稳定的时间，满足后进入降落阶段，单位：秒
-target_hold_seconds: 1.0
+target_hold_seconds: 0.5
 # 跟踪阶段的最大前后平移速度
 forward_speed_mps: 0.60
 # 跟踪阶段的最大左右平移速度
@@ -52,7 +52,7 @@ vertical_speed_mps: 0.1
 # 降落阶段的下降速度
 landing_speed_mps: 0.1
 # 光流测得离地高度达到此值时触发强制解除武装（停桨），单位：米
-landing_stop_height_m: 0.13
+landing_stop_height_m: 0.10
 # 跟踪位置误差的控制增益
 position_gain: 0.25
 # 跟踪阶段按引导灯水平视线误差修正机头偏航的增益
@@ -62,9 +62,9 @@ track_yaw_max_radps: 0.25
 # 接近引导灯时椭圆长短轴比例的目标下限；比例越接近 1，视角越接近正对
 track_min_ellipse_ratio: 0.90
 # 远距离正面观察时椭圆轴比目标下限，接近过程中会逐步提高到 track_min_ellipse_ratio
-front_observe_far_ellipse_ratio: 0.50
+front_observe_far_ellipse_ratio: 0.65
 # 正面观察期间的前进速度上限，单位：米/秒
-front_observe_forward_speed_mps: 0.3
+front_observe_forward_speed_mps: 0.5
 # 无人机距离引导灯达到此值后开始正面观察，单位：米
 front_observe_distance_m: 1.8
 # 椭圆轴比和灯中心位置连续满足要求的时间，满足后继续接近，单位：秒
@@ -94,5 +94,5 @@ vertical_gain: 0.25
 
 # 引导灯圆形外径，用于根据成像尺寸估算距离，单位：米（55 毫米）
 light_diameter_m: 0.055
-# 状态与遥测信息的输出间隔，单位：秒
-log_interval_seconds: 1.0
+# 状态与遥测信息的输出间隔，单位：秒；20 赫兹控制循环下设为 0.05 秒可逐周期输出
+log_interval_seconds: 0.05

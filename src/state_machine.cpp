@@ -93,6 +93,9 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                                      const VisionTarget& target,
                                      std::chrono::steady_clock::time_point now) {
     FcCommand command{};
+    diagnostics_ = {};
+    diagnostics_.front_alignment_complete = front_alignment_complete_;
+    diagnostics_.shape_probe_direction = shape_probe_direction_;
 
     // 心跳或光流失效时禁止继续输出运动指令。搜索和降落都依赖光流高度
     // 保护，因此不能在数据失效后“保持上一次速度”。
@@ -318,6 +321,9 @@ FcCommand FlightStateMachine::update(const FcState& fc,
 
             const bool front_alignment_active = !front_alignment_complete_ &&
                 (far_front_observation || shape_realign_active_);
+            diagnostics_.average_shape_ratio = average_shape_ratio;
+            diagnostics_.required_shape_ratio = required_shape_ratio;
+            diagnostics_.front_alignment_active = front_alignment_active;
             const float shape_scale = std::max(
                 0.25f, std::min(1.0f, average_shape_ratio / required_shape_ratio));
             command.vx = clamp(-config_.position_gain * distance_error * shape_scale -
@@ -373,6 +379,11 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             }
             command.vx = clamp(command.vx - config_.track_hold_integral_gain * hold_integral_forward_,
                                config_.max_forward_speed_mps);
+            // 以配置的目标距离作为前后移动的分界点。距离小于目标值时，禁止继续向前，
+            // 允许输出零速度或向后速度，避免距离阻尼和积分项抵消距离误差修正。
+            if (active_target.z_m < config_.target_distance_m) {
+                command.vx = std::max(0.0f, command.vx);
+            }
             const float lateral_integral_speed = -config_.track_hold_integral_gain * hold_integral_lateral_;
             float shape_probe_speed = 0.0f;
             const bool probe_condition = target.valid && front_alignment_active &&
@@ -381,6 +392,8 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                 shape_probe_speed = shape_probe_direction_ * std::min(
                     config_.shape_probe_speed_mps, config_.max_lateral_speed_mps);
             }
+            diagnostics_.shape_probe_active = probe_condition;
+            diagnostics_.shape_probe_direction = shape_probe_direction_;
             if (front_alignment_active && target.valid &&
                 average_shape_ratio >= required_shape_ratio && center_is_stable) {
                 if (front_stable_started_ == std::chrono::steady_clock::time_point{}) {
@@ -394,6 +407,11 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                 }
             } else if (front_alignment_active) {
                 front_stable_started_ = {};
+            }
+            diagnostics_.front_alignment_complete = front_alignment_complete_;
+            if (front_stable_started_ != std::chrono::steady_clock::time_point{}) {
+                diagnostics_.front_stable_elapsed_seconds =
+                    std::chrono::duration<float>(now - front_stable_started_).count();
             }
             const float lateral_correction = lateral_position_speed + lateral_damping_speed +
                                              lateral_integral_speed;
@@ -436,14 +454,20 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                                          config_.landing_vertical_tolerance_m &&
                                      average_shape_ratio >= required_shape_ratio &&
                                      front_alignment_complete_;
+            diagnostics_.landing_conditions_met = target.valid && in_position;
             if (target.valid && in_position) {
                 if (target_hold_started_ == std::chrono::steady_clock::time_point{}) {
                     target_hold_started_ = now;
                 } else if (now - target_hold_started_ >=
                            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                std::chrono::duration<float>(config_.hold_seconds))) {
+                    diagnostics_.target_stable_elapsed_seconds =
+                        std::chrono::duration<float>(now - target_hold_started_).count();
                     changeState(FlightState::Land, now);
+                    break;
                 }
+                diagnostics_.target_stable_elapsed_seconds =
+                    std::chrono::duration<float>(now - target_hold_started_).count();
             } else {
                 // 位置稳定计时只接受实时识别，丢帧期间不累计稳定时间。
                 target_hold_started_ = {};
