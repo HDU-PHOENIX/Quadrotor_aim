@@ -80,6 +80,8 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     ok &= readNumber(fly, "target_distance_tolerance_m", config.flight.target_distance_tolerance_m);
     ok &= readNumber(fly, "lateral_tolerance_m", config.flight.lateral_tolerance_m);
     ok &= readNumber(fly, "vertical_tolerance_m", config.flight.vertical_tolerance_m);
+    ok &= readNumber(fly, "landing_vertical_tolerance_m",
+                     config.flight.landing_vertical_tolerance_m);
     ok &= readNumber(fly, "target_hold_seconds", config.flight.hold_seconds);
     ok &= readNumber(fly, "forward_speed_mps", config.flight.max_forward_speed_mps);
     ok &= readNumber(fly, "lateral_speed_mps", config.flight.max_lateral_speed_mps);
@@ -205,6 +207,7 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         config.flight.target_distance_tolerance_m < 0.0f || config.flight.lateral_tolerance_m < 0.0f ||
         config.flight.height_tolerance_m < 0.0f ||
         config.flight.vertical_tolerance_m < 0.0f ||
+        !positive(config.flight.landing_vertical_tolerance_m) ||
         !std::isfinite(config.flight.position_gain) || config.flight.position_gain <= 0.0f ||
         !std::isfinite(config.flight.vertical_gain) || config.flight.vertical_gain <= 0.0f) {
         std::cerr << "[配置] 飞行参数缺失或超出有效范围，请检查 fly_config.yaml。\n";

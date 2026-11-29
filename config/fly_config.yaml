@@ -38,19 +38,21 @@ lateral_tolerance_m: 0.10
 height_tolerance_m: 0.03
 # 引导灯上下方向的位置允许误差，单位：米
 vertical_tolerance_m: 0.10
+# 进入降落稳定计时允许的引导灯上下方向偏差，独立于跟踪控制容差，单位：米
+landing_vertical_tolerance_m: 0.20
 # 到达目标位置后需连续稳定的时间，满足后进入降落阶段，单位：秒
 target_hold_seconds: 1.0
 # 跟踪阶段的最大前后平移速度
 forward_speed_mps: 0.60
 # 跟踪阶段的最大左右平移速度
-lateral_speed_mps: 0.60
+lateral_speed_mps: 0.20
 # 搜索阶段超出高度误差范围时用于升降修正的速度大小，单位：米/秒，填写正值
 # 应用层和 BODY_NED 约定中，负值表示向上；该速度也作为跟踪阶段垂直对齐的速度上限
 vertical_speed_mps: 0.1
 # 降落阶段的下降速度
 landing_speed_mps: 0.1
 # 光流测得离地高度达到此值时触发强制解除武装（停桨），单位：米
-landing_stop_height_m: 0.15
+landing_stop_height_m: 0.13
 # 跟踪位置误差的控制增益
 position_gain: 0.25
 # 跟踪阶段按引导灯水平视线误差修正机头偏航的增益
@@ -58,7 +60,7 @@ track_yaw_gain: 0.8
 # 跟踪阶段偏航角速度上限，单位：弧度/秒
 track_yaw_max_radps: 0.25
 # 接近引导灯时椭圆长短轴比例的目标下限；比例越接近 1，视角越接近正对
-track_min_ellipse_ratio: 0.92
+track_min_ellipse_ratio: 0.90
 # 远距离正面观察时椭圆轴比目标下限，接近过程中会逐步提高到 track_min_ellipse_ratio
 front_observe_far_ellipse_ratio: 0.50
 # 正面观察期间的前进速度上限，单位：米/秒

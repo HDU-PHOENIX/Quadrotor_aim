@@ -432,7 +432,8 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             const bool in_position = std::abs(distance_error) <=
                                          config_.target_distance_tolerance_m &&
                                      std::abs(active_target.x_m) <= config_.lateral_tolerance_m &&
-                                     std::abs(active_target.y_m) <= config_.vertical_tolerance_m &&
+                                     std::abs(active_target.y_m) <=
+                                         config_.landing_vertical_tolerance_m &&
                                      average_shape_ratio >= required_shape_ratio &&
                                      front_alignment_complete_;
             if (target.valid && in_position) {

@@ -36,6 +36,7 @@ struct StateMachineConfig {
     float target_distance_tolerance_m = 0.06f;
     float lateral_tolerance_m = 0.06f;
     float vertical_tolerance_m = 0.06f;
+    float landing_vertical_tolerance_m = 0.15f;
     float hold_seconds = 5.0f;
     float search_timeout_seconds = 30.0f;
     float target_loss_hold_seconds = 1.5f;

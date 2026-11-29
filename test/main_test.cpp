@@ -63,6 +63,7 @@ bool loadConfig(TestConfig& config, cv::Mat& camera_matrix) {
     fly["target_distance_tolerance_m"] >> config.flight.target_distance_tolerance_m;
     fly["lateral_tolerance_m"] >> config.flight.lateral_tolerance_m;
     fly["vertical_tolerance_m"] >> config.flight.vertical_tolerance_m;
+    fly["landing_vertical_tolerance_m"] >> config.flight.landing_vertical_tolerance_m;
     fly["target_hold_seconds"] >> config.flight.hold_seconds;
     fly["forward_speed_mps"] >> config.flight.max_forward_speed_mps;
     fly["lateral_speed_mps"] >> config.flight.max_lateral_speed_mps;

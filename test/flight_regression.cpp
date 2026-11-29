@@ -164,6 +164,21 @@ int main() {
     check(sm.state() == FlightState::Land, "renewed hold completes");
     std::cout << "PASS: leaving tolerance resets continuous hold\n";
 
+    StateMachineConfig landing_tolerance_config = config;
+    landing_tolerance_config.vertical_tolerance_m = 0.10f;
+    landing_tolerance_config.landing_vertical_tolerance_m = 0.15f;
+    landing_tolerance_config.hold_seconds = 1.0f;
+    FlightStateMachine landing_tolerance_sm(landing_tolerance_config);
+    target = {true, 0.0f, 0.13f, landing_tolerance_config.target_distance_m, 1.0f};
+    landing_tolerance_sm.update(fc, target, time(20.0));
+    command = landing_tolerance_sm.update(fc, target, time(20.1));
+    check(std::abs(command.vz - landing_tolerance_config.vertical_gain * target.y_m) < 1e-6f,
+          "tracking keeps narrow vertical control tolerance");
+    landing_tolerance_sm.update(fc, target, time(21.2));
+    check(landing_tolerance_sm.state() == FlightState::Land,
+          "expanded landing vertical tolerance permits landing after continuous hold");
+    std::cout << "PASS: landing tolerance is wider than vertical control tolerance\n";
+
     sm.reset();
     target = {true, 0.2f, 0.1f, 1.0f};
     sm.update(fc, target, time(25));
