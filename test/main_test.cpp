@@ -99,6 +99,22 @@ bool loadConfig(TestConfig& config, cv::Mat& camera_matrix) {
     fly["track_hold_integral_gain"] >> config.flight.track_hold_integral_gain;
     fly["track_hold_integral_limit_mps"] >> config.flight.track_hold_integral_limit_mps;
     fly["vertical_gain"] >> config.flight.vertical_gain;
+    float armor_enabled = 0.0f;
+    fly["armor_enabled"] >> armor_enabled;
+    config.flight.armor_enabled = armor_enabled > 0.5f;
+    fly["armor_forward_offset_m"] >> config.flight.armor_forward_offset_m;
+    fly["armor_upward_offset_m"] >> config.flight.armor_upward_offset_m;
+    fly["armor_prepare_hold_seconds"] >> config.flight.armor_prepare_hold_seconds;
+    fly["armor_ascent_height_m"] >> config.flight.armor_ascent_height_m;
+    fly["armor_ascent_speed_mps"] >> config.flight.armor_ascent_speed_mps;
+    fly["armor_ascent_timeout_seconds"] >> config.flight.armor_ascent_timeout_seconds;
+    fly["armor_attack_speed_mps"] >> config.flight.armor_attack_speed_mps;
+    fly["armor_attack_duration_seconds"] >> config.flight.armor_attack_duration_seconds;
+    fly["armor_attack_timeout_seconds"] >> config.flight.armor_attack_timeout_seconds;
+    fly["armor_retreat_distance_m"] >> config.flight.armor_retreat_distance_m;
+    fly["armor_retreat_speed_mps"] >> config.flight.armor_retreat_speed_mps;
+    fly["armor_max_lateral_speed_mps"] >> config.flight.armor_max_lateral_speed_mps;
+    fly["armor_max_yaw_radps"] >> config.flight.armor_max_yaw_radps;
     fly["light_diameter_m"] >> config.light_diameter_m;
     camera["green_hue_min"] >> config.light.green_hue_min;
     camera["green_hue_max"] >> config.light.green_hue_max;
@@ -313,6 +329,16 @@ int main(int argc, char** argv) {
                       << " 视觉FPS=" << fps
                       << " 灯识别=" << target.valid
                       << " 轴比=" << (target.valid ? target.ellipse_axis_ratio : 0.0f)
+                      << " Armor 攻击=" << (state_machine.diagnostics().armor_active ? "进行中" : "未进行")
+                      << " 预升=" << (state_machine.diagnostics().armor_ascent_active ? "进行中" : "未进行")
+                      << " 预升时间=" << state_machine.diagnostics().armor_ascent_elapsed_seconds
+                      << " 秒"
+                      << " 已升高度=" << state_machine.diagnostics().armor_ascent_progress_m
+                      << " 米"
+                      << " 攻击时间=" << state_machine.diagnostics().armor_attack_elapsed_seconds
+                      << " 秒"
+                      << " 后退保护="
+                      << (state_machine.diagnostics().armor_retreat_active ? "进行中" : "未进行")
                       << " 绿色占比=" << detection.green_ratio
                       << " 圆度=" << detection.circularity
                       << " 外接框=" << detection.bounding_box.width << "x" << detection.bounding_box.height

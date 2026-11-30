@@ -127,6 +127,34 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         config.flight.track_hold_integral_limit_mps = StateMachineConfig{}.track_hold_integral_limit_mps;
     }
     ok &= readNumber(fly, "vertical_gain", config.flight.vertical_gain);
+    float armor_enabled = 0.0f;
+    if (!readNumber(fly, "armor_enabled", armor_enabled)) {
+        armor_enabled = config.flight.armor_enabled ? 1.0f : 0.0f;
+    }
+    config.flight.armor_enabled = armor_enabled > 0.5f;
+    ok &= readNumber(fly, "armor_forward_offset_m", config.flight.armor_forward_offset_m);
+    ok &= readNumber(fly, "armor_upward_offset_m", config.flight.armor_upward_offset_m);
+    ok &= readNumber(fly, "armor_prepare_hold_seconds",
+                     config.flight.armor_prepare_hold_seconds);
+    ok &= readNumber(fly, "armor_ascent_height_m",
+                     config.flight.armor_ascent_height_m);
+    ok &= readNumber(fly, "armor_ascent_speed_mps",
+                     config.flight.armor_ascent_speed_mps);
+    ok &= readNumber(fly, "armor_ascent_timeout_seconds",
+                     config.flight.armor_ascent_timeout_seconds);
+    ok &= readNumber(fly, "armor_attack_speed_mps",
+                     config.flight.armor_attack_speed_mps);
+    ok &= readNumber(fly, "armor_attack_duration_seconds",
+                     config.flight.armor_attack_duration_seconds);
+    ok &= readNumber(fly, "armor_attack_timeout_seconds",
+                     config.flight.armor_attack_timeout_seconds);
+    ok &= readNumber(fly, "armor_retreat_distance_m",
+                     config.flight.armor_retreat_distance_m);
+    ok &= readNumber(fly, "armor_retreat_speed_mps",
+                     config.flight.armor_retreat_speed_mps);
+    ok &= readNumber(fly, "armor_max_lateral_speed_mps",
+                     config.flight.armor_max_lateral_speed_mps);
+    ok &= readNumber(fly, "armor_max_yaw_radps", config.flight.armor_max_yaw_radps);
     ok &= readNumber(fly, "light_diameter_m", config.light_diameter_m);
     ok &= readNumber(fly, "log_interval_seconds", config.log_interval_seconds);
 
@@ -163,7 +191,9 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     camera["min_green_ratio"] >> config.light.min_green_ratio;
 
     const auto positive = [](float v) { return std::isfinite(v) && v > 0.0f; };
-    if (!ok || !positive(config.flight.takeoff_height_m) ||
+    if (!ok || !std::isfinite(armor_enabled) ||
+        (armor_enabled != 0.0f && armor_enabled != 1.0f) ||
+        !positive(config.flight.takeoff_height_m) ||
         !positive(config.flight.takeoff_speed_mps) || !positive(config.flight.search_height_m) ||
         !positive(config.flight.search_timeout_seconds) ||
         !std::isfinite(config.flight.target_loss_hold_seconds) ||
@@ -211,6 +241,35 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         !std::isfinite(config.flight.position_gain) || config.flight.position_gain <= 0.0f ||
         !std::isfinite(config.flight.vertical_gain) || config.flight.vertical_gain <= 0.0f) {
         std::cerr << "[配置] 飞行参数缺失或超出有效范围，请检查 fly_config.yaml。\n";
+        return false;
+    }
+    if (!positive(config.flight.armor_forward_offset_m) ||
+        !positive(config.flight.armor_upward_offset_m) ||
+        !positive(config.flight.armor_prepare_hold_seconds) ||
+        !positive(config.flight.armor_ascent_height_m) ||
+        !positive(config.flight.armor_ascent_speed_mps) ||
+        !positive(config.flight.armor_ascent_timeout_seconds) ||
+        !positive(config.flight.armor_attack_speed_mps) ||
+        !positive(config.flight.armor_attack_duration_seconds) ||
+        !positive(config.flight.armor_attack_timeout_seconds) ||
+        !positive(config.flight.armor_retreat_distance_m) ||
+        !positive(config.flight.armor_retreat_speed_mps) ||
+        !positive(config.flight.armor_max_lateral_speed_mps) ||
+        !positive(config.flight.armor_max_yaw_radps)) {
+        std::cerr << "[配置] Armor 攻击参数缺失或超出有效范围，请检查 fly_config.yaml。\n";
+        return false;
+    }
+    if (config.flight.armor_enabled &&
+        config.flight.armor_ascent_height_m <= config.flight.armor_upward_offset_m) {
+        std::cerr << "[配置] armor_ascent_height_m 必须大于 armor_upward_offset_m，确保撞击轨迹向下。\n";
+        return false;
+    }
+    const float armor_ascent_required_seconds = config.flight.armor_ascent_height_m /
+                                                config.flight.armor_ascent_speed_mps;
+    if (config.flight.armor_enabled &&
+        config.flight.armor_ascent_timeout_seconds < armor_ascent_required_seconds) {
+        std::cerr << "[配置] armor_ascent_timeout_seconds 小于按设定上升速度达到目标高度所需的时间："
+                  << armor_ascent_required_seconds << " 秒。\n";
         return false;
     }
     config.communication.enable_motion = true;
@@ -281,6 +340,16 @@ int main(int argc, char** argv) {
     std::cout << "[主程序] " << (normal_mode ? "正常模式" : "测试模式（不切模式、不解锁、不停桨）") << '\n'
               << "[主程序] 目标距离=" << config.flight.target_distance_m << " 米，灯外径="
               << config.light_diameter_m << " 米，停桨高度=" << config.flight.landing_height_m << " 米。\n";
+    std::cout << "[主程序] Armor 攻击流程=" << (config.flight.armor_enabled ? "启用" : "关闭")
+              << "，预升高度=" << config.flight.armor_ascent_height_m
+              << " 米，预升速度=" << config.flight.armor_ascent_speed_mps
+              << " 米/秒，俯冲速度=" << config.flight.armor_attack_speed_mps
+              << " 米/秒，攻击持续时间="
+              << config.flight.armor_attack_duration_seconds
+              << " 秒，最长保护时间=" << config.flight.armor_attack_timeout_seconds
+              << " 秒，计划攻击距离="
+              << config.flight.target_distance_m + config.flight.armor_forward_offset_m
+              << " 米。\n";
 
     Camera camera;
     if (!camera.open(0, kSensorWidth, kSensorHeight, kSensorFps, kImageWidth, kImageHeight)) {
@@ -390,6 +459,10 @@ int main(int argc, char** argv) {
                       << " 降落稳定=" << diagnostics.target_stable_elapsed_seconds << " 秒"
                       << " 圆弧探测=" << (diagnostics.shape_probe_active ? "进行中" : "未进行")
                       << " 圆弧方向=" << (diagnostics.shape_probe_direction > 0 ? "左" : "右")
+                      << " Armor 攻击=" << (diagnostics.armor_active ? "进行中" : "未进行")
+                      << " Armor 目标灯高差=" << diagnostics.armor_target_y_m << " 米"
+                      << " 攻击时间=" << diagnostics.armor_attack_elapsed_seconds << " 秒"
+                      << " 后退保护=" << (diagnostics.armor_retreat_active ? "进行中" : "未进行")
                       << " 指令(vx/vy/vz/yaw)=" << command.vx << "/" << command.vy << "/"
                       << command.vz << "/" << command.vyaw << '\n';
             fps_frame_count = 0;

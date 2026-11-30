@@ -241,6 +241,25 @@ TCP 的帧率，更适合和笔记本端的显示效果对照。修改上述常�
 
 注意：强制解除武装会绕过飞控部分检查，阈值过高可能造成空中停桨和坠落。必须根据实测离地距离校准 `landing_stop_height_m`，先拆桨验证通信，再在极低高度受控测试。测试模式不会执行停桨。搜索超时后状态机按既有逻辑转入降落；若任务场景不允许盲目降落，应先调整状态机策略。
 
+### Armor 攻击流程
+
+框体只作为 Armor 的固定参考物，任务目标为撞击框中心的 Armor。`fly_config.yaml` 中的
+`armor_enabled` 设置为 `1` 后，状态机在引导灯前方目标位置连续稳定后执行 Armor 攻击流程：
+
+1. `ARMOR_PREPARE` 继续保持引导灯前后、左右和上下位置，确认撞击前的姿态稳定。
+2. `ARMOR_ASCENT` 使用光流高度增量确认爬升量，按 `armor_ascent_speed_mps` 上升到 `armor_ascent_height_m`；超过 `armor_ascent_timeout_seconds` 仍未达到高度时立即后退并降落。
+3. `ARMOR_ATTACK` 同时向前飞行并向下俯冲。按照当前结构尺寸，Armor 中心默认位于引导灯后方 0.10 米、上方 0.07 米；下降距离由预升高度减去 Armor 上方偏移得到，下降速度与前进速度按下降距离和总前进距离的比例计算。攻击过程中不根据倾斜状态下的视觉误差或光流高度调整运动轨迹。
+4. 攻击从引导灯前方 `target_distance_m` 米处开始，计划前进距离为
+   `target_distance_m + armor_forward_offset_m`。攻击阶段持续
+   `armor_attack_duration_seconds` 后进入 `ARMOR_RETREAT`；
+   `armor_attack_timeout_seconds` 是最长时间保护。状态机向后移动
+   `armor_retreat_distance_m`，随后进入 `LAND`。实际撞击结果没有传感器确认。
+5. `LAND` 使用光流高度判断最后高度。光流高度达到 `landing_stop_height_m` 后，正常模式发送强制停桨命令，测试模式只结束状态机。
+
+攻击阶段不会根据框的倾角计算飞行轨迹，也不会执行穿过框体后的继续前进动作。攻击速度、攻击持续时间、最长保护时间、Armor 相对引导灯的位置和后退保护距离都可以在 `fly_config.yaml` 中调整。攻击持续时间需要根据实际飞行速度和响应延迟设定。
+
+预升阶段只发送垂直上升速度，并使用水平飞行时的光流高度增量确认上升距离；达到预设高度后，俯冲阶段同时发送前进速度和向下速度。俯冲角度由 `armor_ascent_height_m`、`armor_upward_offset_m`、目标距离和 `armor_attack_speed_mps` 共同决定。测试模式只观察状态机输出，正常模式才执行飞控模式切换、解锁和停桨动作。正式测试前需要在拆桨条件下核对 Armor 相对引导灯的前后高度偏移、预升高度、速度方向、俯冲轨迹、攻击超时和后退保护。
+
 ### 相机标定参数
 
 `config/camera_config.yaml` 中的 `camera_matrix` 保存 GC4653 在原始标定分辨率 `1280x720` 下的内参，`calibration_image_width` / `calibration_image_height` 明确记录该矩阵对应的分辨率。引导灯主程序及 ArUco 测试程序共用内参缩放函数，按实际算法图像尺寸自动缩放焦距和主点；当前两者均处理 `320x180` 图像，缩放比例为 0.25。`input_width` / `input_height` 是处理尺寸，不是内参的参考尺寸；修改处理尺寸时不要手动改写原始内参。畸变系数保持标定原值。程序与此配置文件必须一起更新，避免新旧缩放规则混用。

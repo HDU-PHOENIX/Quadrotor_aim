@@ -164,3 +164,79 @@ track_yaw_max_radps: 0.25
 - 目标持续有效，并保持以上条件达到 `target_hold_seconds`。
 
 稳定计时期间只要条件不满足或目标识别失效，计时就会清零。达到稳定时间后进入 `LAND`，下降到 `landing_stop_height_m` 后由主程序发送强制停桨指令。
+
+## Armor 攻击流程
+
+当 `armor_enabled` 为 `1` 时，`TRACK` 到达目标距离并连续稳定 `hold_seconds` 后进入 Armor 攻击流程：
+
+```mermaid
+flowchart LR
+    TRACK --> ARMOR_PREPARE --> ARMOR_ASCENT --> ARMOR_ATTACK --> ARMOR_RETREAT --> LAND
+```
+
+状态机使用相机坐标约定：`x_m` 向右、`y_m` 向下、`z_m` 向前；速度指令中 `vx < 0` 表示向前，`vy < 0` 表示向右，`vz > 0` 表示向下。
+
+### `ARMOR_PREPARE`
+
+状态机继续保持引导灯的目标距离、横向位置和垂直位置，并修正偏航方向。位置条件连续满足
+`armor_prepare_hold_seconds` 后进入 `ARMOR_ASCENT`。目标丢失超过
+`target_loss_hold_seconds` 后进入 `ARMOR_RETREAT`。
+
+稳定保持完成后，状态机进入 `ARMOR_ASCENT`，从引导灯中心高度按
+`armor_ascent_speed_mps` 上升；使用水平状态下的光流高度增量确认上升
+`armor_ascent_height_m` 后开始俯冲。超过 `armor_ascent_timeout_seconds` 仍未达到高度时，状态机立即进入后退阶段。
+
+### `ARMOR_ASCENT`
+
+预升阶段只发送垂直上升速度，并使用尚未倾斜时的光流高度增量确认爬升距离。
+
+### `ARMOR_ATTACK`
+
+Armor 位于引导灯后方和上方时，配置目标偏移：
+
+```text
+armor_target_y_m = armor_upward_offset_m
+```
+
+预升后相对 Armor 中心需要下降的距离为：
+
+```text
+descent_distance_m = armor_ascent_height_m - armor_upward_offset_m
+```
+
+攻击从引导灯前方 `target_distance_m` 处开始，计划前进距离为
+`target_distance_m + armor_forward_offset_m`。状态机按
+`armor_attack_duration_seconds` 控制攻击持续时间；达到该时间后进入
+`ARMOR_RETREAT`。`armor_attack_timeout_seconds` 作为最长时间保护，防止攻击
+阶段持续过久。程序没有传感器反馈确认实际撞击结果。
+
+俯冲阶段同时发送前进和下降速度：
+
+```text
+attack_distance_m = target_distance_m + armor_forward_offset_m
+vx = -armor_attack_speed_mps
+vz = armor_attack_speed_mps * descent_distance_m / attack_distance_m
+```
+
+因此，速度倾角由预升后至 Armor 的垂直距离与水平距离共同决定。配置必须满足
+`armor_ascent_height_m > armor_upward_offset_m`。攻击阶段不根据光流高度或视觉误差改变速度，也不计算框体倾角或执行到达 Armor 后的继续前进动作。
+
+### `ARMOR_RETREAT`
+
+状态机发送正方向 `vx = armor_retreat_speed_mps`，向后移动
+`armor_retreat_distance_m` 后进入 `LAND`。`LAND` 使用光流距离判断最后高度，达到
+`landing_stop_height_m` 后由正常模式发送强制停桨命令。
+
+### 配置参数
+
+- `armor_enabled`：是否启用 Armor 攻击流程。
+- `armor_forward_offset_m`：Armor 中心相对引导灯中心的前后距离，并参与计算攻击所需前进距离。
+- `armor_upward_offset_m`：Armor 中心相对引导灯中心的向上距离。
+- `armor_prepare_hold_seconds`：攻击前稳定保持时间。
+- `armor_ascent_height_m`、`armor_ascent_speed_mps`：预升高度和上升速度。
+- `armor_ascent_timeout_seconds`：未达到预升高度时的最长等待时间，超时后进入后退阶段。
+- `armor_attack_speed_mps`：俯冲撞击时的前进速度；下降速度按几何距离比例计算。
+- `armor_attack_duration_seconds`：俯冲阶段的设定持续时间，由用户依据实际飞行情况配置。
+- `armor_attack_timeout_seconds`：俯冲阶段的最长保护时间，达到后进入后退阶段。
+- `armor_retreat_distance_m`、`armor_retreat_speed_mps`：攻击结束后的后退距离和速度。
+- `armor_max_lateral_speed_mps`、`armor_max_yaw_radps`：攻击准备阶段的左右修正速度和偏航速度上限。
