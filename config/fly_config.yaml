@@ -1,127 +1,127 @@
-%YAML:1.0
----
-# 飞控串口与 MAVLink 通信参数
-# 飞控串口设备路径
-serial_device: "/dev/ttyS1"
-# 串口波特率
-baud_rate: 230400
-# 飞控消息请求与速度指令发送频率，单位：赫兹
-send_rate_hz: 20
-# 飞控命令等待确认的超时时间，单位：毫秒
-message_timeout_ms: 5000
-# 起飞前心跳和光流数据需连续有效的时间，单位：秒
-preflight_stable_seconds: 1
+%YAML:1.0                                                                            
+---                                                                                  
+# 飞控串口与 MAVLink 通信参数                                                        
+# 飞控串口设备路径                                                                   
+serial_device: "/dev/ttyS1"                                                          
+# 串口波特率                                                                         
+baud_rate: 230400                                                                    
+# 飞控消息请求与速度指令发送频率，单位：赫兹                                         
+send_rate_hz: 20                                                                     
+# 飞控命令等待确认的超时时间，单位：毫秒                                             
+message_timeout_ms: 5000                                                             
+# 起飞前心跳和光流数据需连续有效的时间，单位：秒                                     
+preflight_stable_seconds: 1                                                          
+                                                                                     
+# 飞行任务参数；高度、距离单位为米，速度单位为米/秒，角速度参数按各自注释使用        
+# 起飞阶段的目标高度                                                                 
+takeoff_height_m: 1.0                                                                
+# 起飞阶段的垂直上升速度                                                             
+takeoff_speed_mps: 0.8                                                               
+# 搜索阶段需要维持的目标高度                                                         
+search_height_m: 1.0                                                                 
+# 搜索目标的最长持续时间，超时后进入降落阶段，单位：秒                               
+search_timeout_seconds: 20.0                                                         
+# 目标短时丢失后继续使用最近一次识别位置的最长时间，单位：秒                         
+# 设为 0 表示不保持；超时后返回搜索状态                                              
+target_loss_hold_seconds: 0.50                                                       
+# 搜索阶段的偏航旋转速度                                                             
+search_yaw_speed_deg_s: 60.0                                                         
+# 无人机到引导灯的目标距离，到达后开始稳定计时，单位：米                             
+target_distance_m: 0.40                                                              
+# 目标距离允许误差，单位：米                                                         
+target_distance_tolerance_m: 0.15                                                    
+# 引导灯左右方向的位置允许误差，单位：米                                             
+lateral_tolerance_m: 0.03                                                       
+# 搜索阶段目标高度的上下允许误差，单位：米                                           
+# 超出 search_height_m ± height_tolerance_m 时，使用 vertical_speed_mps 的速度大小修正
+# 在误差范围内不发送垂直速度（vz 为 0）                                              
+height_tolerance_m: 0.03                                                             
+# 引导灯上下方向的位置允许误差，单位：米                                             
+vertical_tolerance_m: 0.05                                                           
+# 进入降落稳定计时允许的引导灯上下方向偏差，独立于跟踪控制容差，单位：米             
+landing_vertical_tolerance_m: 0.20                                                   
+# 到达目标位置后需连续稳定的时间，满足后进入降落阶段，单位：秒                       
+target_hold_seconds: 0.15                                                            
+# 跟踪阶段的最大前后平移速度                                                         
+forward_speed_mps: 0.60                                                              
+# 跟踪阶段的最大左右平移速度                                                         
+lateral_speed_mps: 0.30                                                              
+# 搜索阶段超出高度误差范围时用于升降修正的速度大小，单位：米/秒，填写正值            
+# 应用层和 BODY_NED 约定中，负值表示向上；该速度也作为跟踪阶段垂直对齐的速度上限     
+vertical_speed_mps: 0.10                                                             
+# 降落阶段的下降速度                                                                 
+landing_speed_mps: 0.10                                                               
+# 光流测得离地高度达到此值时触发强制解除武装（停桨），单位：米                       
+landing_stop_height_m: 0.10                                                          
+# 跟踪位置误差的控制增益                                                             
+position_gain: 0.55                                                                  
+# 跟踪阶段按引导灯水平视线误差修正机头偏航的增益                                     
+track_yaw_gain: 0.15                                                                 
+# 跟踪阶段偏航角速度上限，单位：弧度/秒                                              
+track_yaw_max_radps: 0.08                                                            
+# 接近引导灯时椭圆长短轴比例的目标下限；比例越接近 1，视角越接近正对                 
+track_min_ellipse_ratio: 0.70                                                        
+# 远距离正面观察时椭圆轴比目标下限，接近过程中会逐步提高到 track_min_ellipse_ratio   
+front_observe_far_ellipse_ratio: 0.50                                                
+# 正面观察期间的前进速度上限，单位：米/秒                                            
+front_observe_forward_speed_mps: 0.5                                                 
+# 无人机距离引导灯达到此值后开始正面观察，单位：米                                   
+front_observe_distance_m: 1.8                                                        
+# 椭圆轴比和灯中心位置连续满足要求的时间，满足后继续接近，单位：秒                   
+front_stable_seconds: 0.15                                                           
+# 引导灯外观较扁时用于判断较佳观察方向的横向探测速度，单位：米/秒                    
+shape_probe_speed_mps: 0.001                                                         
+# 圆弧偏航速度上限，按目标相对位置和实际平移速度计算后进行限制，单位：弧度/秒        
+shape_probe_yaw_radps: 0.001                                                         
+# 正面观察质量退化的趋势观察间隔，单位：秒                                           
+shape_probe_interval_seconds: 0.5                                                    
+# 滤波轴比相对峰值下降此数值并连续确认后，反转圆弧方向                               
+shape_probe_min_improvement: 0.02                                                    
+# 跟踪阶段横向误差死区，误差绝对值小于此数值时不根据位置误差横向移动，单位：米       
+track_lateral_deadband_m: 0.005                                                      
+# 跟踪阶段允许改变横向控制方向的误差阈值，单位：米                                   
+track_lateral_reverse_threshold_m: 0.02                                              
+# 跟踪阶段根据横向误差变化速度施加的阻尼时间，单位：秒                               
+track_lateral_damping_seconds: 0.05                                                  
+# 跟踪阶段根据目标距离变化速度提前减速的时间系数，单位：秒                           
+track_forward_damping_seconds: 0.35                                                  
+# 接近目标并进入保持范围后，持续修正残余位置偏差的积分增益                           
+track_hold_integral_gain: 0.08                                                       
+# 到位保持时积分修正速度的最大值，单位：米/秒                                        
+track_hold_integral_limit_mps: 0.04                                                  
+# 跟踪垂直误差的控制增益                                                             
+vertical_gain: 0.35
 
-# 飞行任务参数；高度、距离单位为米，速度单位为米/秒，角速度参数按各自注释使用
-# 起飞阶段的目标高度
-takeoff_height_m: 1.0
-# 起飞阶段的垂直上升速度
-takeoff_speed_mps: 0.8
-# 搜索阶段需要维持的目标高度
-search_height_m: 1.0
-# 搜索目标的最长持续时间，超时后进入降落阶段，单位：秒
-search_timeout_seconds: 20.0
-# 目标短时丢失后继续使用最近一次识别位置的最长时间，单位：秒
-# 设为 0 表示不保持；超时后返回搜索状态
-target_loss_hold_seconds: 0.2
-# 搜索阶段的偏航旋转速度
-search_yaw_speed_deg_s: 60.0
-# 无人机到引导灯的目标距离，到达后开始稳定计时，单位：米
-target_distance_m: 0.40
-# 目标距离允许误差，单位：米
-target_distance_tolerance_m: 0.15
-# 引导灯左右方向的位置允许误差，单位：米
-lateral_tolerance_m: 0.15
-# 搜索阶段目标高度的上下允许误差，单位：米
-# 超出 search_height_m ± height_tolerance_m 时，使用 vertical_speed_mps 的速度大小修正高度；
-# 在误差范围内不发送垂直速度（vz 为 0）
-height_tolerance_m: 0.03
-# 引导灯上下方向的位置允许误差，单位：米
-vertical_tolerance_m: 0.10
-# 进入降落稳定计时允许的引导灯上下方向偏差，独立于跟踪控制容差，单位：米
-landing_vertical_tolerance_m: 0.20
-# 到达目标位置后需连续稳定的时间，满足后进入降落阶段，单位：秒
-target_hold_seconds: 0.5
-# 跟踪阶段的最大前后平移速度
-forward_speed_mps: 0.60
-# 跟踪阶段的最大左右平移速度
-lateral_speed_mps: 0.20
-# 搜索阶段超出高度误差范围时用于升降修正的速度大小，单位：米/秒，填写正值
-# 应用层和 BODY_NED 约定中，负值表示向上；该速度也作为跟踪阶段垂直对齐的速度上限
-vertical_speed_mps: 0.1
-# 降落阶段的下降速度
-landing_speed_mps: 0.1
-# 光流测得离地高度达到此值时触发强制解除武装（停桨），单位：米
-landing_stop_height_m: 0.10
-# 跟踪位置误差的控制增益
-position_gain: 0.25
-# 跟踪阶段按引导灯水平视线误差修正机头偏航的增益
-track_yaw_gain: 0.8
-# 跟踪阶段偏航角速度上限，单位：弧度/秒
-track_yaw_max_radps: 0.25
-# 接近引导灯时椭圆长短轴比例的目标下限；比例越接近 1，视角越接近正对
-track_min_ellipse_ratio: 0.90
-# 远距离正面观察时椭圆轴比目标下限，接近过程中会逐步提高到 track_min_ellipse_ratio
-front_observe_far_ellipse_ratio: 0.65
-# 正面观察期间的前进速度上限，单位：米/秒
-front_observe_forward_speed_mps: 0.5
-# 无人机距离引导灯达到此值后开始正面观察，单位：米
-front_observe_distance_m: 1.8
-# 椭圆轴比和灯中心位置连续满足要求的时间，满足后继续接近，单位：秒
-front_stable_seconds: 0.5
-# 引导灯外观较扁时用于判断较佳观察方向的横向探测速度，单位：米/秒
-shape_probe_speed_mps: 0.06
-# 圆弧偏航速度上限，按目标相对位置和实际平移速度计算后进行限制，单位：弧度/秒
-shape_probe_yaw_radps: 0.20
-# 每段横向探测的观察时间，单位：秒
-shape_probe_interval_seconds: 0.8
-# 椭圆轴比在观察时间内至少改善此数值，才继续当前探测方向
-shape_probe_min_improvement: 0.02
-# 跟踪阶段横向误差死区，误差绝对值小于此数值时不根据位置误差横向移动，单位：米
-track_lateral_deadband_m: 0.025
-# 跟踪阶段允许改变横向控制方向的误差阈值，单位：米
-track_lateral_reverse_threshold_m: 0.05
-# 跟踪阶段根据横向误差变化速度施加的阻尼时间，单位：秒
-track_lateral_damping_seconds: 0.15
-# 跟踪阶段根据目标距离变化速度提前减速的时间系数，单位：秒
-track_forward_damping_seconds: 0.35
-# 接近目标并进入保持范围后，持续修正残余位置偏差的积分增益
-track_hold_integral_gain: 0.08
-# 到位保持时积分修正速度的最大值，单位：米/秒
-track_hold_integral_limit_mps: 0.04
-# 跟踪垂直误差的控制增益
-vertical_gain: 0.25
-
-# 是否启用识别引导灯后的 Armor 攻击流程，1 表示启用，0 表示稳定后直接降落
-armor_enabled: 1
-# Armor 中心相对引导灯中心的前后距离，Armor 位于引导灯后方时填写正值，单位：米
-armor_forward_offset_m: 0.10
-# Armor 中心相对引导灯中心的向上距离，Armor 位于引导灯上方时填写正值，单位：米
-armor_upward_offset_m: 0.07
-# 攻击前保持引导灯位置稳定的时间，单位：秒
-armor_prepare_hold_seconds: 0.50
-# 进入撞击流程后从引导灯中心高度上升的高度，单位：米
-armor_ascent_height_m: 0.40
-# 攻击前垂直上升速度，单位：米/秒
-armor_ascent_speed_mps: 0.12
-# 达不到预升高度时结束攻击并进入后退，单位：秒
-armor_ascent_timeout_seconds: 4.5
-# 俯冲撞击时的前进速度，下降速度按预升高度、Armor 高度和前进距离计算，单位：米/秒
-armor_attack_speed_mps: 2.0
-# 俯冲阶段按设定速度持续前进的时间，由实际飞行测试调整，单位：秒
-armor_attack_duration_seconds: 0.7
-# 俯冲阶段允许持续的最长保护时间，超过后立即进入后退阶段，单位：秒
-armor_attack_timeout_seconds: 4.0
-# 攻击超时或目标丢失后向后移动的距离，单位：米
-armor_retreat_distance_m: 0.40
-# 攻击超时或目标丢失后的后退速度，单位：米/秒
-armor_retreat_speed_mps: 0.20
-# Armor 攻击阶段允许的最大左右修正速度，单位：米/秒
-armor_max_lateral_speed_mps: 0.03
-# Armor 攻击阶段允许的最大偏航速度，单位：弧度/秒
-armor_max_yaw_radps: 0.10
-
-# 引导灯圆形外径，用于根据成像尺寸估算距离，单位：米（55 毫米）
-light_diameter_m: 0.055
-# 状态与遥测信息的输出间隔，单位：秒；20 赫兹控制循环下设为 0.05 秒可逐周期输出
-log_interval_seconds: 0.05
+# 是否启用识别引导灯后的 Armor 攻击流程，1 表示启用，0 表示稳定后直接降落            
+armor_enabled: 1                                                                     
+# Armor 中心相对引导灯中心的前后距离，Armor 位于引导灯后方时填写正值，单位：米       
+armor_forward_offset_m: 0.20                                                         
+# Armor 中心相对引导灯中心的向上距离，Armor 位于引导灯上方时填写正值，单位：米       
+armor_upward_offset_m: 0.30                                                          
+# 攻击前保持引导灯位置稳定的时间，单位：秒                                           
+armor_prepare_hold_seconds: 0.20                                                     
+# 进入撞击流程后从引导灯中心高度上升的高度，单位：米                                 
+armor_ascent_height_m: 0.60                                                         
+# 攻击前垂直上升速度，单位：米/秒                                                    
+armor_ascent_speed_mps: 0.30                                                         
+# 达不到预升高度时结束攻击并进入后退，单位：秒                                       
+armor_ascent_timeout_seconds: 4.0                                                    
+# 俯冲撞击时的前进速度，下降速度按预升高度、Armor 高度和前进距离计算，单位：米/秒    
+armor_attack_speed_mps: 4.0                                                          
+# 俯冲阶段按设定速度持续前进的时间，由实际飞行测试调整，单位：秒                     
+armor_attack_duration_seconds: 0.50                                                  
+# 俯冲阶段允许持续的最长保护时间，超过后立即进入后退阶段，单位：秒                   
+armor_attack_timeout_seconds: 4.0                                                    
+# 攻击超时或目标丢失后向后移动的距离，单位：米                                       
+armor_retreat_distance_m: 0.40                                                       
+# 攻击超时或目标丢失后的后退速度，单位：米/秒                                        
+armor_retreat_speed_mps: 0.20                                                        
+# Armor 攻击阶段允许的最大左右修正速度，单位：米/秒                                  
+armor_max_lateral_speed_mps: 0.18                                                   
+# Armor 攻击阶段允许的最大偏航速度，单位：弧度/秒                                    
+armor_max_yaw_radps: 0.10                                                            
+                                                                                     
+# 引导灯圆形外径，用于根据成像尺寸估算距离，单位：米（55 毫米）                      
+light_diameter_m: 0.055                                                              
+# 状态与遥测信息的输出间隔，单位：秒；20 赫兹控制循环下设为 0.05 秒可逐周期输出      
+log_interval_seconds: 0.05 

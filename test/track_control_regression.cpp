@@ -51,6 +51,8 @@ int main() {
     }
     check(hold_command.vy < 0.0f && std::abs(hold_command.vy) > 0.0f,
           "到位范围内的小幅横向偏移应产生回正指令");
+    check(std::abs(hold_command.vz) < 1e-5f,
+          "引导灯垂直误差处于容差内时应发送零垂直速度");
 
     StateMachineConfig shape_config = config;
     shape_config.preferred_ellipse_axis_ratio = 0.9f;
@@ -79,6 +81,31 @@ int main() {
     check(arc_command.vx < 0.0f &&
               std::abs(arc_command.vx) <= shape_config.front_observe_forward_speed_mps + 1e-5f,
           "远距离正面观察期间应保持受限的低速前进");
+
+    FlightStateMachine satisfied_probe(shape_config);
+    target = VisionTarget{true, 0.0f, 0.0f, 0.7f, 0.90f};
+    satisfied_probe.update(fc, target, time(10.5));
+    const FcCommand satisfied_command = satisfied_probe.update(fc, target, time(10.6));
+    check(std::abs(satisfied_command.vy) < 1e-5f,
+          "椭圆轴比达到当前要求时应停止圆弧横移修正");
+
+    FlightStateMachine near_start_probe(shape_config);
+    target = VisionTarget{true, 0.0f, 0.0f, 0.55f, 0.60f};
+    near_start_probe.update(fc, target, time(10.7));
+    const FcCommand near_start_command = near_start_probe.update(fc, target, time(10.8));
+    check(std::abs(near_start_command.vy) > 0.0f &&
+              near_start_probe.diagnostics().front_alignment_active,
+          "近距离首次识别且轴比未达要求时应启动圆弧修正");
+
+    FlightStateMachine near_start_stable(shape_config);
+    target = VisionTarget{true, 0.0f, 0.0f, 0.55f, 0.96f};
+    near_start_stable.update(fc, target, time(10.9));
+    FcCommand stable_near_command{};
+    for (int i = 1; i <= 10; ++i) {
+        stable_near_command = near_start_stable.update(fc, target, time(10.9 + i * 0.1));
+    }
+    check(near_start_stable.diagnostics().front_alignment_complete,
+          "近距离首次识别且观察质量稳定后应完成正面观察");
 
     const float probe_direction = arc_command.vy;
     target.ellipse_axis_ratio = 0.2f;

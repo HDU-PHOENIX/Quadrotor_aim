@@ -28,7 +28,6 @@ void FlightStateMachine::reset() {
     ratio_decline_window_count_ = 0;
     lateral_control_side_ = 0;
     front_alignment_complete_ = false;
-    shape_realign_active_ = false;
     lateral_filter_initialized_ = false;
     distance_filter_initialized_ = false;
     armor_target_y_m_ = 0.0f;
@@ -82,7 +81,6 @@ void FlightStateMachine::changeState(FlightState next,
         ratio_window_evaluated_ = {};
         ellipse_ratio_samples_.clear();
         front_alignment_complete_ = false;
-        shape_realign_active_ = false;
         ratio_decline_window_count_ = 0;
         filtered_lateral_error_m_ = 0.0f;
         filtered_lateral_rate_mps_ = 0.0f;
@@ -315,10 +313,6 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                                               config_.lateral_tolerance_m &&
                                           std::abs(active_target.y_m) <=
                                               config_.vertical_tolerance_m;
-            if (!front_alignment_complete_ && !shape_realign_active_ &&
-                !far_front_observation) {
-                front_alignment_complete_ = true;
-            }
             if (trend_windows_ready &&
                 (ratio_window_evaluated_ == std::chrono::steady_clock::time_point{} ||
                  now - ratio_window_evaluated_ >= trend_window)) {
@@ -347,7 +341,6 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                     shape_degradation_started_ = now;
                 } else if (now - shape_degradation_started_ >= trend_window * 2) {
                     front_alignment_complete_ = false;
-                    shape_realign_active_ = true;
                     front_stable_started_ = {};
                     shape_degradation_started_ = {};
                     hold_integral_forward_ = 0.0f;
@@ -356,8 +349,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                 shape_degradation_started_ = {};
             }
 
-            const bool front_alignment_active = !front_alignment_complete_ &&
-                (far_front_observation || shape_realign_active_);
+            const bool front_alignment_active = !front_alignment_complete_;
             diagnostics_.average_shape_ratio = average_shape_ratio;
             diagnostics_.required_shape_ratio = required_shape_ratio;
             diagnostics_.front_alignment_active = front_alignment_active;
@@ -427,7 +419,8 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                 average_shape_ratio < required_shape_ratio;
             if (probe_condition) {
                 shape_probe_speed = shape_probe_direction_ * std::min(
-                    config_.shape_probe_speed_mps, config_.max_lateral_speed_mps);
+                    config_.shape_probe_speed_mps,
+                    config_.max_lateral_speed_mps);
             }
             diagnostics_.shape_probe_active = probe_condition;
             diagnostics_.shape_probe_direction = shape_probe_direction_;
@@ -439,7 +432,6 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                std::chrono::duration<float>(config_.front_stable_seconds))) {
                     front_alignment_complete_ = true;
-                    shape_realign_active_ = false;
                     front_stable_started_ = {};
                 }
             } else if (front_alignment_active) {
@@ -477,12 +469,12 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                 : 0.0f;
             command.vyaw = clamp(command.vyaw + shape_yaw_feedforward,
                                  config_.max_track_yaw_radps);
-            // 灯中心低于图像中心时向下修正；误差较小时延续配置的上升补偿速度。
+            // 根据引导灯垂直误差修正高度，进入容差后停止发送垂直速度。
             if (std::abs(active_target.y_m) > config_.vertical_tolerance_m) {
                 command.vz = clamp(config_.vertical_gain * active_target.y_m,
                                    config_.max_vertical_speed_mps);
             } else {
-                command.vz = -config_.max_vertical_speed_mps;
+                command.vz = 0.0f;
             }
             const bool in_position = std::abs(distance_error) <=
                                          config_.target_distance_tolerance_m &&

@@ -159,7 +159,6 @@ private:
     int ratio_decline_window_count_ = 0;
     int lateral_control_side_ = 0;
     bool front_alignment_complete_ = false;
-    bool shape_realign_active_ = false;
     bool lateral_filter_initialized_ = false;
     bool distance_filter_initialized_ = false;
     float armor_target_y_m_ = 0.0f;
