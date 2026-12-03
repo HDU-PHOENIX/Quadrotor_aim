@@ -10,7 +10,11 @@ send_rate_hz: 20
 # 飞控命令等待确认的超时时间，单位：毫秒                                             
 message_timeout_ms: 5000                                                             
 # 起飞前心跳和光流数据需连续有效的时间，单位：秒                                     
-preflight_stable_seconds: 1                                                          
+preflight_stable_seconds: 1
+# 是否保存带识别框和飞行遥测的 H.264 视频，1 表示启用，0 表示关闭
+record_video: 1
+# 是否在内录画面叠加飞行参数，1 表示启用，0 表示关闭；参数显示在画面底部且采用半透明小字
+record_overlay: 0
                                                                                      
 # 飞行任务参数；高度、距离单位为米，速度单位为米/秒，角速度参数按各自注释使用        
 # 起飞阶段的目标高度                                                                 
@@ -41,7 +45,7 @@ vertical_tolerance_m: 0.05
 # 进入降落稳定计时允许的引导灯上下方向偏差，独立于跟踪控制容差，单位：米             
 landing_vertical_tolerance_m: 0.20                                                   
 # 到达目标位置后需连续稳定的时间，满足后进入降落阶段，单位：秒                       
-target_hold_seconds: 0.15                                                            
+target_hold_seconds: 0.10                                                            
 # 跟踪阶段的最大前后平移速度                                                         
 forward_speed_mps: 0.60                                                              
 # 跟踪阶段的最大左右平移速度                                                         
@@ -60,7 +64,7 @@ track_yaw_gain: 0.15
 # 跟踪阶段偏航角速度上限，单位：弧度/秒                                              
 track_yaw_max_radps: 0.08                                                            
 # 接近引导灯时椭圆长短轴比例的目标下限；比例越接近 1，视角越接近正对                 
-track_min_ellipse_ratio: 0.70                                                        
+track_min_ellipse_ratio: 0.80                                                        
 # 远距离正面观察时椭圆轴比目标下限，接近过程中会逐步提高到 track_min_ellipse_ratio   
 front_observe_far_ellipse_ratio: 0.50                                                
 # 正面观察期间的前进速度上限，单位：米/秒                                            
@@ -99,7 +103,7 @@ armor_forward_offset_m: 0.20
 # Armor 中心相对引导灯中心的向上距离，Armor 位于引导灯上方时填写正值，单位：米       
 armor_upward_offset_m: 0.30                                                          
 # 攻击前保持引导灯位置稳定的时间，单位：秒                                           
-armor_prepare_hold_seconds: 0.20                                                     
+armor_prepare_hold_seconds: 0.10                                                     
 # 进入撞击流程后从引导灯中心高度上升的高度，单位：米                                 
 armor_ascent_height_m: 0.60                                                         
 # 攻击前垂直上升速度，单位：米/秒                                                    

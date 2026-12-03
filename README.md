@@ -228,6 +228,16 @@ TCP 的帧率，更适合和笔记本端的显示效果对照。修改上述常�
 ./main --normal --config-dir /mnt/data/Quadrotor_aim/config
 ```
 
+`fly_config.yaml` 中的 `record_video` 控制飞行内录，`0` 表示关闭，`1` 表示启用。启用后，程序使用 LicheeRV Nano 的 `CVI_VENC` H.264 硬件编码器保存带引导灯检测框的画面。`record_overlay` 控制是否叠加状态、距离、轴比、目标偏差、高度及速度指令，默认关闭；启用后，参数以小字和半透明底色显示在画面底部。编码分辨率为 320×180，帧率为 20 FPS，输出文件固定为程序当前目录下的 `armor_flight.h264`；启动编码器失败时程序会停止启动飞行任务。编码工作由独立线程完成，队列达到上限时会丢弃新帧并在退出日志中报告丢帧数量。正常退出或收到终止信号后，程序会等待编码队列写完并释放 VENC 与 VB 资源。
+
+飞行结束后，将 `armor_flight.h264` 从小电脑复制到电脑。可用 VLC 直接打开 H.264 裸码流；也可使用 FFmpeg 按配置帧率封装成 MP4，便于逐帧查看：
+
+```bash
+ffmpeg -framerate 20 -i armor_flight.h264 -c:v copy armor_flight.mp4
+```
+
+视频没有音频轨道。H.264 裸码流不包含可靠的墙上时钟信息，播放器按 20 FPS 显示；若运行期间发生编码队列丢帧，视频时长会短于实际飞行时间。
+
 搜索阶段优先以飞控相对高度反馈稳高，只有该高度暂不可用时才回退到光流测距值。跟踪阶段同时控制前后速度、左右速度、垂直速度和偏航角速度，使引导灯保持在相机视线中心附近。检测器通过轮廓二阶矩估计椭圆长短轴比例；比例越小，表示目标外观越扁，程序会降低前进速度，并按目标水平视线误差修正偏航。`camera_config.yaml` 中的 `light_max_aspect_ratio_diff` 限制可接受的椭圆程度。短暂丢失目标时会沿用最近一次目标估计继续跟踪，最长时间由 `fly_config.yaml` 的 `target_loss_hold_seconds` 控制；超时后返回搜索。椭圆比例反映引导灯所在平面相对相机的观察角度，水平视线误差用于确定偏航修正方向。
 
 跟踪偏航控制由 `track_yaw_gain` 和 `track_yaw_max_radps` 设置。远距离进入正面观察后，椭圆轴比要求从 `front_observe_far_ellipse_ratio` 随距离逐渐提高到 `track_min_ellipse_ratio`；观察期间前进速度限制在 `front_observe_forward_speed_mps` 以内，横向位置修正、偏航修正和圆弧观察仍同时工作。轴比的时间窗口均值和目标中心误差连续满足对应距离的要求达到 `front_stable_seconds` 后，程序恢复正常接近速度。目标轴比低于当前要求时，程序使用 `shape_probe_speed_mps` 设定圆弧横移速度，并依据目标相对坐标和实际平移速度计算偏航前馈；偏航前馈受 `shape_probe_yaw_radps` 限制。轴比满足要求后停止形状修正。程序使用 `shape_probe_interval_seconds` 对轴比变化进行时间窗口平均，并以 `shape_probe_min_improvement` 作为趋势变化的迟滞量；连续观察到轴比均值下降时反转圆弧方向。近距离首次识别时，如果轴比或目标中心位置未满足要求，也会启动正面观察修正。达到正面观察要求后，若观察质量持续变差，程序重新启动修正。目标位置修正、视线偏航修正、圆弧观察和前进控制可以在同一周期同时输出。横向位置控制使用 `track_lateral_deadband_m` 抑制小误差换向，使用 `track_lateral_reverse_threshold_m` 形成方向滞回，并根据横向误差变化速度施加 `track_lateral_damping_seconds` 阻尼。跟踪阶段根据引导灯垂直误差控制 `vz`；误差进入 `vertical_tolerance_m` 后将 `vz` 设为零。日志中的“椭圆轴比”范围为 0–1，越接近 1 表示目标外观越接近圆形。

@@ -3,6 +3,7 @@
 #include "communicate.hpp"
 #include "light_detector.hpp"
 #include "state_machine.hpp"
+#include "video_recorder.hpp"
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -13,6 +14,8 @@
 #include <cmath>
 #include <csignal>
 #include <iostream>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -38,6 +41,8 @@ struct RuntimeConfig {
     float principal_x_px = 0.0f;
     float principal_y_px = 0.0f;
     float log_interval_seconds = 2.0f;
+    bool record_video = false;
+    bool record_overlay = false;
 };
 
 bool readNumber(const cv::FileStorage& file, const char* key, float& value) {
@@ -62,6 +67,20 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     fly["send_rate_hz"] >> config.communication.send_rate_hz;
     fly["message_timeout_ms"] >> config.communication.command_timeout_ms;
     fly["preflight_stable_seconds"] >> config.preflight_stable_seconds;
+    float record_video = 0.0f;
+    if (!readNumber(fly, "record_video", record_video)) record_video = 0.0f;
+    if (record_video != 0.0f && record_video != 1.0f) {
+        std::cerr << "[配置] record_video 只能填写 0 或 1。\n";
+        return false;
+    }
+    config.record_video = record_video > 0.5f;
+    float record_overlay = 0.0f;
+    if (!readNumber(fly, "record_overlay", record_overlay)) record_overlay = 0.0f;
+    if (record_overlay != 0.0f && record_overlay != 1.0f) {
+        std::cerr << "[配置] record_overlay 只能填写 0 或 1。\n";
+        return false;
+    }
+    config.record_overlay = record_overlay > 0.5f;
 
     bool ok = true;
     ok &= readNumber(fly, "takeoff_height_m", config.flight.takeoff_height_m);
@@ -307,6 +326,76 @@ VisionTarget makeTarget(const LightResult& light, const RuntimeConfig& config) {
     target.valid = std::isfinite(target.x_m) && std::isfinite(target.y_m);
     return target;
 }
+
+cv::Mat makeRecordingFrame(const cv::Mat& source,
+                           const LightResult& light,
+                           const VisionTarget& target,
+                           const FcState& flight,
+                           const FcCommand& command,
+                           const FlightStateMachine& state_machine,
+                           bool draw_overlay) {
+    cv::Mat annotated = source.clone();
+    if (light.found) {
+        cv::rectangle(annotated, light.bounding_box, cv::Scalar(0, 255, 0), 2);
+        cv::drawMarker(annotated, light.center, cv::Scalar(0, 0, 255),
+                       cv::MARKER_CROSS, 13, 2);
+    }
+    if (!draw_overlay) return annotated;
+
+    const float height = flight.height_valid
+                             ? flight.height_m
+                             : (flight.optical_flow_distance_valid
+                                    ? flight.optical_flow_distance_m
+                                    : -1.0f);
+    const StateMachineDiagnostics& diagnostics = state_machine.diagnostics();
+    std::ostringstream text;
+    text << std::fixed << std::setprecision(2);
+    const std::string state_line = std::string("State: ") + state_machine.stateName() +
+                                   (target.valid ? "  LIGHT: FOUND" : "  LIGHT: LOST");
+    text << "Distance: " << (target.valid ? target.z_m : -1.0f)
+         << "m  Axis: " << (target.valid ? target.ellipse_axis_ratio : 0.0f);
+    const std::string target_line = text.str();
+    text.str("");
+    text.clear();
+    text << std::fixed << std::setprecision(2)
+         << "Offset X/Y: " << (target.valid ? target.x_m : 0.0f) << "/"
+         << (target.valid ? target.y_m : 0.0f) << "m  Height: " << height << "m";
+    const std::string position_line = text.str();
+    text.str("");
+    text.clear();
+    text << std::fixed << std::setprecision(2)
+         << "Cmd vx/vy/vz/yaw: " << command.vx << "/" << command.vy << "/"
+         << command.vz << "/" << command.vyaw;
+    const std::string command_line = text.str();
+    text.str("");
+    text.clear();
+    text << std::fixed << std::setprecision(2)
+         << "Shape avg/required: " << diagnostics.average_shape_ratio << "/"
+         << diagnostics.required_shape_ratio;
+    const std::string shape_line = text.str();
+
+    cv::Mat overlay = annotated.clone();
+    constexpr int panel_height = 54;
+    constexpr int line_height = 12;
+    const int panel_top = std::max(0, annotated.rows - panel_height);
+    cv::rectangle(overlay, cv::Point(0, panel_top),
+                  cv::Point(annotated.cols - 1, annotated.rows - 1),
+                  cv::Scalar(0, 0, 0), -1);
+    const int text_y = panel_top + 10;
+    constexpr double font_scale = 0.27;
+    const cv::Scalar white(245, 245, 245);
+    cv::putText(overlay, state_line + "  " + target_line,
+                cv::Point(3, text_y), cv::FONT_HERSHEY_SIMPLEX,
+                font_scale, cv::Scalar(0, 255, 255), 1, cv::LINE_AA);
+    cv::putText(overlay, position_line, cv::Point(3, text_y + line_height),
+                cv::FONT_HERSHEY_SIMPLEX, font_scale, white, 1, cv::LINE_AA);
+    cv::putText(overlay, command_line, cv::Point(3, text_y + line_height * 2),
+                cv::FONT_HERSHEY_SIMPLEX, font_scale, white, 1, cv::LINE_AA);
+    cv::putText(overlay, shape_line, cv::Point(3, text_y + line_height * 3),
+                cv::FONT_HERSHEY_SIMPLEX, font_scale, white, 1, cv::LINE_AA);
+    cv::addWeighted(overlay, 0.62, annotated, 0.38, 0.0, annotated);
+    return annotated;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -381,6 +470,13 @@ int main(int argc, char** argv) {
         std::cerr << "[飞控] 心跳和光流未能连续通过预检。\n";
         fc.sendCommand(FcCommand{}); fc.shutdown(); camera.close(); return 1;
     }
+    VideoRecorder recorder;
+    if (config.record_video && !recorder.start("armor_flight.h264",
+                                               kImageWidth, kImageHeight,
+                                               kTargetLoopHz)) {
+        std::cerr << "[内录] 初始化失败，停止启动飞行任务。\n";
+        fc.sendCommand(FcCommand{}); fc.shutdown(); camera.close(); return 1;
+    }
     if (normal_mode) {
         if (!fc.setOffboard(config.communication.command_timeout_ms) ||
             !fc.arm(config.communication.command_timeout_ms)) {
@@ -426,6 +522,12 @@ int main(int argc, char** argv) {
         ++fps_frame_count;
         const FcCommand command = state_machine.update(flight, target, now);
         fc.sendCommand(command);
+        if (config.record_video) {
+            const cv::Mat annotated = makeRecordingFrame(frame, light, target, flight,
+                                                         command, state_machine,
+                                                         config.record_overlay);
+            recorder.submit(annotated);
+        }
         if (command.land_done && normal_mode && !disarm_attempted) {
             disarm_attempted = true;
             std::cout << "[降落] 达到配置停桨高度，发送 PX4 强制解除武装命令。\n";
@@ -475,6 +577,7 @@ int main(int argc, char** argv) {
         }
         std::this_thread::sleep_until(loop_start + loop_period);
     }
+    recorder.close();
     fc.sendCommand(FcCommand{});
     fc.shutdown();
     camera.close();
