@@ -37,3 +37,20 @@ LightResult detectLight(const cv::Mat& image,
                         const LightDetectorParams& params,
                         float physical_diameter_m = 0.055f,
                         float camera_focal_px = 0.0f);
+
+// 使用上一帧目标框附近的 ROI 做检测；连续丢失后回退全图搜索。
+class LightTracker {
+public:
+    LightResult detect(const cv::Mat& image,
+                       const LightDetectorParams& params,
+                       float physical_diameter_m = 0.055f,
+                       float camera_focal_px = 0.0f);
+    void reset();
+    cv::Rect lastRoi() const { return roi_; }
+
+private:
+    void updateRoi(const LightResult& result, const cv::Size& image_size);
+
+    cv::Rect roi_{};
+    int lost_frames_ = 0;
+};

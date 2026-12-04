@@ -107,6 +107,9 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     ok &= readNumber(fly, "vertical_speed_mps", config.flight.max_vertical_speed_mps);
     ok &= readNumber(fly, "landing_speed_mps", config.flight.landing_speed_mps);
     ok &= readNumber(fly, "landing_stop_height_m", config.flight.landing_height_m);
+    if (!readNumber(fly, "landing_guard_seconds", config.flight.landing_guard_seconds)) {
+        config.flight.landing_guard_seconds = StateMachineConfig{}.landing_guard_seconds;
+    }
     ok &= readNumber(fly, "position_gain", config.flight.position_gain);
     ok &= readNumber(fly, "track_yaw_gain", config.flight.track_yaw_gain);
     ok &= readNumber(fly, "track_yaw_max_radps", config.flight.max_track_yaw_radps);
@@ -248,7 +251,10 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         !positive(config.flight.max_forward_speed_mps) || !positive(config.flight.max_lateral_speed_mps) ||
         config.flight.front_observe_forward_speed_mps > config.flight.max_forward_speed_mps ||
         !positive(config.flight.max_vertical_speed_mps) || !positive(config.flight.landing_speed_mps) ||
-        !positive(config.flight.landing_height_m) || !positive(config.light_diameter_m) ||
+        !positive(config.flight.landing_height_m) ||
+        !std::isfinite(config.flight.landing_guard_seconds) ||
+        config.flight.landing_guard_seconds < 0.0f ||
+        !positive(config.light_diameter_m) ||
         !positive(config.focal_x_px) || !positive(config.focal_y_px) || !positive(config.log_interval_seconds) ||
         config.preflight_stable_seconds <= 0 || config.communication.send_rate_hz < 3 ||
         config.communication.send_rate_hz > 100 || config.communication.command_timeout_ms < 100 ||
@@ -486,6 +492,7 @@ int main(int argc, char** argv) {
     }
 
     FlightStateMachine state_machine(config.flight);
+    LightTracker light_tracker;
     cv::Mat frame, resized;
     auto last_log = std::chrono::steady_clock::now();
     auto fps_window_start = last_log;
@@ -509,8 +516,8 @@ int main(int argc, char** argv) {
         }
         resized = frame;
 
-        const LightResult light = detectLight(resized, config.light, config.light_diameter_m,
-                                              config.focal_x_px);
+        const LightResult light = light_tracker.detect(resized, config.light, config.light_diameter_m,
+                                                       config.focal_x_px);
         const VisionTarget target = makeTarget(light, config);
         const FcState flight = fc.readState();
         if (normal_mode && (!flight.heartbeat_valid || !flight.offboard_mode || !flight.armed)) {

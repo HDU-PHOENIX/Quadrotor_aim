@@ -128,3 +128,61 @@ LightResult detectLight(const cv::Mat& image,
     }
     return result;
 }
+
+void LightTracker::reset() {
+    roi_ = {};
+    lost_frames_ = 0;
+}
+
+void LightTracker::updateRoi(const LightResult& result, const cv::Size& image_size) {
+    if (!result.found || image_size.width <= 0 || image_size.height <= 0) {
+        roi_ = {};
+        return;
+    }
+    const int margin_x = std::max(12, result.bounding_box.width / 2);
+    const int margin_y = std::max(12, result.bounding_box.height / 2);
+    const int width = result.bounding_box.width + 2 * margin_x;
+    const int height = result.bounding_box.height + 2 * margin_y;
+    const int cx = cvRound(result.center.x);
+    const int cy = cvRound(result.center.y);
+    roi_ = cv::Rect(cx - width / 2, cy - height / 2, width, height) &
+           cv::Rect(0, 0, image_size.width, image_size.height);
+    if (roi_.area() >= image_size.area() * 0.8) {
+        roi_ = {};
+    }
+}
+
+LightResult LightTracker::detect(const cv::Mat& image,
+                                 const LightDetectorParams& params,
+                                 float physical_diameter_m,
+                                 float camera_focal_px) {
+    if (image.empty()) return LightResult{};
+
+    const cv::Rect image_rect(0, 0, image.cols, image.rows);
+    const cv::Rect search_roi = roi_ & image_rect;
+    const bool use_roi = search_roi.width >= 24 && search_roi.height >= 24 &&
+                         search_roi.area() < image_rect.area() * 0.8;
+
+    if (use_roi) {
+        const LightResult local = detectLight(image(search_roi), params,
+                                              physical_diameter_m, camera_focal_px);
+        if (local.found) {
+            lost_frames_ = 0;
+            LightResult result = local;
+            result.center.x += static_cast<float>(search_roi.x);
+            result.center.y += static_cast<float>(search_roi.y);
+            result.bounding_box.x += search_roi.x;
+            result.bounding_box.y += search_roi.y;
+            updateRoi(result, image.size());
+            return result;
+        }
+        ++lost_frames_;
+        if (lost_frames_ < 3) return LightResult{};
+    }
+
+    roi_ = {};
+    lost_frames_ = 0;
+    const LightResult result = detectLight(image, params, physical_diameter_m, camera_focal_px);
+    updateRoi(result, image.size());
+    return result;
+}

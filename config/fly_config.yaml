@@ -57,6 +57,8 @@ vertical_speed_mps: 0.10
 landing_speed_mps: 0.10                                                               
 # 光流测得离地高度达到此值时触发强制解除武装（停桨），单位：米                       
 landing_stop_height_m: 0.10                                                          
+# 进入 LAND 后先保持高度的时间，避免撞击后装甲板被误判为地面，单位：秒              
+landing_guard_seconds: 2.0                                                           
 # 跟踪位置误差的控制增益                                                             
 position_gain: 0.55                                                                  
 # 跟踪阶段按引导灯水平视线误差修正机头偏航的增益                                     

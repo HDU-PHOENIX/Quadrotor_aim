@@ -46,6 +46,8 @@ struct StateMachineConfig {
     float target_loss_hold_seconds = 1.5f;
     // 光流/测距高度低于 10 cm 时停止下降并请求停桨。
     float landing_height_m = 0.10f;
+    // 进入 Land 后先保持高度一段时间，避免撞击后装甲板被误判为地面。
+    float landing_guard_seconds = 2.0f;
     float max_forward_speed_mps = 0.12f;
     float max_lateral_speed_mps = 0.10f;
     // 对应 vertical_speed_mps：搜索高度超出容差时的修正速度，

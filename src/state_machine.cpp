@@ -613,6 +613,13 @@ FcCommand FlightStateMachine::update(const FcState& fc,
         }
 
         case FlightState::Land: {
+            // 进入降落后先短暂保持高度，避免撞击后装甲板被光流误判为地面。
+            const float land_elapsed =
+                std::chrono::duration<float>(now - state_started_).count();
+            if (land_elapsed < config_.landing_guard_seconds) {
+                command.vz = 0.0f;
+                break;
+            }
             // 停桨阈值必须使用光流/测距模块的离地距离。GLOBAL_POSITION_INT
             // 在低空时可能有延迟，不能用它替代最后 10 cm 的安全判断。
             const float optical_height = fc.optical_flow_distance_m;
