@@ -1,5 +1,6 @@
 #include "camera.hpp"
 #include "light_detector.hpp"
+#include "armor_detector.hpp"
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -324,13 +325,129 @@ bool loadCameraConfig(int& width, int& height, float& focal_px,
     return true;
 }
 
+bool loadArmorParams(ArmorParams& params) {
+    cv::FileStorage file("config/armor_config.yaml", cv::FileStorage::READ);
+    if (!file.isOpened()) {
+        std::cerr << "[配置] 无法打开 config/armor_config.yaml。\n";
+        return false;
+    }
+    const cv::FileNode color = file["color"];
+    if (color.empty()) return false;
+    color >> params.color;
+    const bool loaded = readInt(file, "red_h1_min", params.red_h1_min) &&
+        readInt(file, "red_h1_max", params.red_h1_max) &&
+        readInt(file, "red_h2_min", params.red_h2_min) &&
+        readInt(file, "red_h2_max", params.red_h2_max) &&
+        readInt(file, "blue_h_min", params.blue_h_min) &&
+        readInt(file, "blue_h_max", params.blue_h_max) &&
+        readInt(file, "saturation_min", params.saturation_min) &&
+        readInt(file, "value_min", params.value_min) &&
+        readInt(file, "min_area", params.min_area) &&
+        readInt(file, "max_area", params.max_area) &&
+        readFloat(file, "min_aspect_ratio", params.min_aspect_ratio) &&
+        readFloat(file, "max_aspect_ratio", params.max_aspect_ratio) &&
+        readFloat(file, "max_bar_angle_deg", params.max_bar_angle_deg) &&
+        readFloat(file, "max_pair_angle_diff_deg", params.max_pair_angle_diff_deg) &&
+        readFloat(file, "max_length_ratio_diff", params.max_length_ratio_diff) &&
+        readFloat(file, "max_vertical_offset_ratio", params.max_vertical_offset_ratio) &&
+        readFloat(file, "min_center_spacing_ratio", params.min_center_spacing_ratio) &&
+        readFloat(file, "max_center_spacing_ratio", params.max_center_spacing_ratio) &&
+        readFloat(file, "light_length_m", params.light_length_m) &&
+        readFloat(file, "light_width_m", params.light_width_m) &&
+        readFloat(file, "outer_spacing_m", params.outer_spacing_m) &&
+        readFloat(file, "max_reprojection_error_px", params.max_reprojection_error_px);
+    const bool valid = loaded && (params.color == "red" || params.color == "blue") &&
+        params.red_h1_min >= 0 && params.red_h1_min <= params.red_h1_max && params.red_h1_max <= 179 &&
+        params.red_h2_min >= 0 && params.red_h2_min <= params.red_h2_max && params.red_h2_max <= 179 &&
+        params.blue_h_min >= 0 && params.blue_h_min <= params.blue_h_max && params.blue_h_max <= 179 &&
+        params.saturation_min >= 0 && params.saturation_min <= 255 &&
+        params.value_min >= 0 && params.value_min <= 255 &&
+        params.min_area > 0 && params.max_area >= params.min_area &&
+        params.min_aspect_ratio > 1.0f && params.max_aspect_ratio > params.min_aspect_ratio &&
+        params.max_bar_angle_deg >= 0.0f && params.max_bar_angle_deg <= 90.0f &&
+        params.max_pair_angle_diff_deg >= 0.0f &&
+        params.max_length_ratio_diff >= 0.0f &&
+        params.max_vertical_offset_ratio >= 0.0f &&
+        params.min_center_spacing_ratio > 0.0f &&
+        params.max_center_spacing_ratio > params.min_center_spacing_ratio &&
+        params.light_length_m > 0.0f && params.light_width_m > 0.0f &&
+        params.outer_spacing_m > params.light_width_m &&
+        params.max_reprojection_error_px > 0.0f;
+    if (!valid) std::cerr << "[配置] armor_config.yaml 中的识别参数缺失或无效。\n";
+    return valid;
+}
+
+bool loadRecordOverlay(bool& enabled) {
+    cv::FileStorage file("config/fly_config.yaml", cv::FileStorage::READ);
+    int value = -1;
+    if (!file.isOpened() || !readInt(file, "record_overlay", value) ||
+        (value != 0 && value != 1)) {
+        std::cerr << "[配置] fly_config.yaml 中的 record_overlay 缺失或无效，只能填写 0 或 1。\n";
+        return false;
+    }
+    enabled = value == 1;
+    return true;
+}
+
+bool loadScaledCameraModel(int width, int height, cv::Mat& camera_matrix, cv::Mat& dist_coeffs) {
+    cv::FileStorage file("config/camera_config.yaml", cv::FileStorage::READ);
+    if (!file.isOpened()) return false;
+    int calibration_width = 0;
+    int calibration_height = 0;
+    file["camera_matrix"] >> camera_matrix;
+    file["dist_coeffs"] >> dist_coeffs;
+    if (!readInt(file, "calibration_image_width", calibration_width) ||
+        !readInt(file, "calibration_image_height", calibration_height) ||
+        camera_matrix.rows != 3 || camera_matrix.cols != 3 ||
+        camera_matrix.type() != CV_64F || dist_coeffs.empty() ||
+        calibration_width <= 0 || calibration_height <= 0) return false;
+    const double scale_x = static_cast<double>(width) / calibration_width;
+    const double scale_y = static_cast<double>(height) / calibration_height;
+    camera_matrix.at<double>(0, 0) *= scale_x;
+    camera_matrix.at<double>(0, 2) *= scale_x;
+    camera_matrix.at<double>(1, 1) *= scale_y;
+    camera_matrix.at<double>(1, 2) *= scale_y;
+    return cv::checkRange(camera_matrix) && cv::checkRange(dist_coeffs);
+}
+
+void drawArmorOverlay(cv::Mat& frame, const ArmorResult& armor,
+                      const ArmorParams& params, bool draw_text) {
+    if (armor.found && armor.corners.size() == 4) {
+        for (std::size_t i = 0; i < armor.corners.size(); ++i) {
+            cv::line(frame, armor.corners[i], armor.corners[(i + 1) % armor.corners.size()],
+                     cv::Scalar(0, 165, 255), 2, cv::LINE_AA);
+            cv::circle(frame, armor.corners[i], 3, cv::Scalar(255, 255, 0), -1, cv::LINE_AA);
+        }
+        cv::drawMarker(frame, armor.pixel_center, cv::Scalar(0, 0, 255), cv::MARKER_CROSS, 12, 2);
+        if (!draw_text) return;
+        char line[128];
+        if (armor.pose_valid) {
+            std::snprintf(line, sizeof(line), "ARMOR %s Z=%.2fm err=%.1fpx",
+                          params.color.c_str(), armor.tvec[2], armor.reproj_err);
+        } else {
+            std::snprintf(line, sizeof(line), "ARMOR %s FOUND PNP INVALID", params.color.c_str());
+        }
+        cv::putText(frame, line, cv::Point(8, frame.rows - 30), cv::FONT_HERSHEY_SIMPLEX,
+                    0.42, cv::Scalar(0, 165, 255), 1, cv::LINE_AA);
+    } else {
+        if (!draw_text) return;
+        char line[64];
+        std::snprintf(line, sizeof(line), "ARMOR %s NOT FOUND", params.color.c_str());
+        cv::putText(frame, line, cv::Point(8, frame.rows - 30), cv::FONT_HERSHEY_SIMPLEX,
+                    0.42, cv::Scalar(0, 165, 255), 1, cv::LINE_AA);
+    }
+}
+
 void drawOverlay(cv::Mat& frame, const LightResult& result, double fps,
-                 const ShapeProbePreview& shape_probe) {
+                 const ShapeProbePreview& shape_probe, bool draw_text) {
     const cv::Point center(frame.cols / 2, frame.rows / 2);
     cv::drawMarker(frame, center, cv::Scalar(255, 255, 0), cv::MARKER_CROSS, 18, 1);
     if (result.found) {
         cv::rectangle(frame, result.bounding_box, cv::Scalar(0, 255, 0), 2);
         cv::drawMarker(frame, result.center, cv::Scalar(0, 0, 255), cv::MARKER_CROSS, 18, 2);
+    }
+    if (!draw_text) return;
+    if (result.found) {
         cv::putText(frame, "GREEN FOUND", cv::Point(8, 24), cv::FONT_HERSHEY_SIMPLEX,
                     0.6, cv::Scalar(0, 255, 0), 2);
         char info[128];
@@ -361,9 +478,18 @@ int main() {
     float focal_px = 0.0f;
     LightDetectorParams params;
     if (!loadCameraConfig(width, height, focal_px, params)) return 2;
+    ArmorParams armor_params;
+    cv::Mat armor_camera_matrix, armor_dist_coeffs;
+    if (!loadArmorParams(armor_params) ||
+        !loadScaledCameraModel(width, height, armor_camera_matrix, armor_dist_coeffs)) {
+        std::cerr << "[配置] 无法加载 Armor 检测参数或相机标定数据。\n";
+        return 2;
+    }
     ShapeProbeConfig shape_config;
     if (!loadShapeProbeConfig(shape_config)) return 2;
     ShapeProbePreview shape_probe(shape_config);
+    bool draw_text_overlay = false;
+    if (!loadRecordOverlay(draw_text_overlay)) return 2;
 
     Camera camera;
     if (!camera.open(0, kSensorWidth, kSensorHeight, kSensorFps, width, height)) {
@@ -387,8 +513,10 @@ int main() {
         camera.close();
         return 1;
     }
-    std::cout << "[测试] 分辨率=" << width << 'x' << height << "，识别参数来自 camera_config.yaml；"
-              << "仅检测并发送预览，不连接飞控。\n";
+    std::cout << "[测试] 分辨率=" << width << 'x' << height
+              << "，引导灯参数来自 camera_config.yaml，Armor 参数来自 armor_config.yaml；"
+              << "文字参数显示=" << (draw_text_overlay ? "开启" : "关闭")
+              << "，识别框始终显示；仅检测并发送预览，不连接飞控。\n";
 
     cv::Mat frame;
     std::vector<std::uint8_t> jpeg;
@@ -408,10 +536,13 @@ int main() {
             continue;
         }
         const LightResult result = detectLight(frame, params, kLightDiameterM, focal_px);
+        const ArmorResult armor_result = detectArmor(
+            frame, armor_params, armor_camera_matrix, armor_dist_coeffs);
         shape_probe.update(result, std::chrono::steady_clock::now());
         const double elapsed = std::chrono::duration<double>(start - last_report).count();
         const double fps = elapsed > 0.0 ? 1.0 / elapsed : 0.0;
-        drawOverlay(frame, result, fps, shape_probe);
+        drawOverlay(frame, result, fps, shape_probe, draw_text_overlay);
+        drawArmorOverlay(frame, armor_result, armor_params, draw_text_overlay);
         last_report = start;
 
         if (!encodeJpeg(frame, jpeg)) {

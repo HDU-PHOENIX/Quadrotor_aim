@@ -43,7 +43,7 @@ height_tolerance_m: 0.03
 # 引导灯上下方向的位置允许误差，单位：米                                             
 vertical_tolerance_m: 0.05                                                           
 # 进入降落稳定计时允许的引导灯上下方向偏差，独立于跟踪控制容差，单位：米             
-landing_vertical_tolerance_m: 0.20                                                   
+landing_vertical_tolerance_m: 0.15                                                   
 # 到达目标位置后需连续稳定的时间，满足后进入降落阶段，单位：秒                       
 target_hold_seconds: 0.10                                                            
 # 跟踪阶段的最大前后平移速度                                                         
