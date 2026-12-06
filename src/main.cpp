@@ -58,7 +58,7 @@ bool readNumber(const cv::FileStorage& file, const char* key, float& value) {
 }
 
 bool loadConfig(const std::string& fly_path, const std::string& camera_path,
-                RuntimeConfig& config) {
+                const std::string& armor_path, RuntimeConfig& config) {
     cv::FileStorage fly(fly_path, cv::FileStorage::READ);
     if (!fly.isOpened()) {
         std::cerr << "[配置] 无法打开飞行配置文件：" << fly_path << '\n';
@@ -275,10 +275,9 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
 
     // 读取灯条装甲板检测配置（仅当启用视觉模式时）
     if (config.armor_vision_mode) {
-        const std::string armor_config_path = "config/armor_config.yaml";
-        cv::FileStorage armor_file(armor_config_path, cv::FileStorage::READ);
+        cv::FileStorage armor_file(armor_path, cv::FileStorage::READ);
         if (!armor_file.isOpened()) {
-            std::cerr << "[配置] 无法打开灯条配置文件：" << armor_config_path << '\n';
+            std::cerr << "[配置] 无法打开灯条配置文件：" << armor_path << '\n';
             return false;
         }
 
@@ -559,9 +558,10 @@ int main(int argc, char** argv) {
     const std::string config_prefix = config_dir.back() == '/' ? config_dir : config_dir + '/';
     if (config_path.empty()) config_path = config_prefix + "fly_config.yaml";
     const std::string camera_config_path = config_prefix + "camera_config.yaml";
+    const std::string armor_config_path = config_prefix + "armor_config.yaml";
 
     RuntimeConfig config;
-    if (!loadConfig(config_path, camera_config_path, config)) return 2;
+    if (!loadConfig(config_path, camera_config_path, armor_config_path, config)) return 2;
     std::signal(SIGINT, handleSignal);
     std::signal(SIGTERM, handleSignal);
     std::cout << "[主程序] " << (normal_mode ? "正常模式" : "测试模式（不切模式、不解锁、不停桨）") << '\n'
