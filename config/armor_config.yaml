@@ -22,14 +22,14 @@ saturation_min: 255
 value_min: 70
 
 # 单个灯条轮廓的最小面积，单位为像素平方。
-min_area: 0
+min_area: 1
 # 单个灯条轮廓的最大面积，单位为像素平方。
 max_area: 5000
 
 # 单个灯条长边与短边长度比的最小值。
-min_aspect_ratio: 1.0
+min_aspect_ratio: 1.1
 # 单个灯条长边与短边长度比的最大值。
-max_aspect_ratio: 30.0
+max_aspect_ratio: 100.0
 # 灯条长轴相对图像竖直方向允许的最大倾斜角度，单位为度；提高此值可兼容斜拍造成的倾斜。
 max_bar_angle_deg: 90.0
 # 一对灯条长轴之间允许的最大角度差，单位为度。
@@ -39,7 +39,7 @@ max_length_ratio_diff: 1.00
 # 一对灯条中心点的最大竖直偏移比例，计算方式为竖直偏移除以平均灯条长度。
 max_vertical_offset_ratio: 5.00
 # 两条灯条中心间距与平均灯条长度之比的最小值。
-min_center_spacing_ratio: 0.00
+min_center_spacing_ratio: 0.01
 # 两条灯条中心间距与平均灯条长度之比的最大值。
 max_center_spacing_ratio: 20.00
 

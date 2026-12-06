@@ -4,6 +4,8 @@
 #include "light_detector.hpp"
 #include "state_machine.hpp"
 #include "video_recorder.hpp"
+#include "armor_detector.hpp"
+#include "aim_armor.hpp"
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -34,6 +36,7 @@ struct RuntimeConfig {
     CommunicateConfig communication;
     StateMachineConfig flight;
     LightDetectorParams light;
+    ArmorParams armor;
     int preflight_stable_seconds = 5;
     float light_diameter_m = 0.055f;
     float focal_x_px = 0.0f;
@@ -43,6 +46,8 @@ struct RuntimeConfig {
     float log_interval_seconds = 2.0f;
     bool record_video = false;
     bool record_overlay = false;
+    bool armor_vision_mode = false;
+    float armor_vision_acquire_timeout_seconds = 2.0f;
 };
 
 bool readNumber(const cv::FileStorage& file, const char* key, float& value) {
@@ -179,6 +184,62 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     ok &= readNumber(fly, "armor_max_yaw_radps", config.flight.armor_max_yaw_radps);
     ok &= readNumber(fly, "light_diameter_m", config.light_diameter_m);
     ok &= readNumber(fly, "log_interval_seconds", config.log_interval_seconds);
+    float armor_vision_mode = 0.0f;
+    if (!readNumber(fly, "armor_vision_mode", armor_vision_mode)) {
+        armor_vision_mode = 0.0f;
+    }
+    if (armor_vision_mode != 0.0f && armor_vision_mode != 1.0f) {
+        std::cerr << "[配置] armor_vision_mode 只能填写 0 或 1。\n";
+        return false;
+    }
+    config.armor_vision_mode = armor_vision_mode > 0.5f;
+    config.flight.armor_vision_mode = config.armor_vision_mode;
+    if (!readNumber(fly, "armor_vision_acquire_timeout_seconds",
+                   config.armor_vision_acquire_timeout_seconds)) {
+        config.armor_vision_acquire_timeout_seconds = 2.0f;
+    }
+    config.flight.armor_vision_acquire_timeout_seconds = config.armor_vision_acquire_timeout_seconds;
+    // 读取视觉修正参数
+    if (!readNumber(fly, "armor_vision_lateral_gain",
+                   config.flight.armor_vision_lateral_gain)) {
+        config.flight.armor_vision_lateral_gain = 1.0f;
+    }
+    if (!readNumber(fly, "armor_vision_vertical_gain",
+                   config.flight.armor_vision_vertical_gain)) {
+        config.flight.armor_vision_vertical_gain = 0.5f;
+    }
+    if (!readNumber(fly, "armor_vision_max_vertical_correction_mps",
+                   config.flight.armor_vision_max_vertical_correction_mps)) {
+        config.flight.armor_vision_max_vertical_correction_mps = 0.10f;
+    }
+    float armor_vision_max_loss_frames_f = 3.0f;
+    if (!readNumber(fly, "armor_vision_max_loss_frames",
+                   armor_vision_max_loss_frames_f)) {
+        armor_vision_max_loss_frames_f = 3.0f;
+    }
+    if (!std::isfinite(armor_vision_max_loss_frames_f) ||
+        armor_vision_max_loss_frames_f < 1.0f ||
+        std::floor(armor_vision_max_loss_frames_f) != armor_vision_max_loss_frames_f) {
+        std::cerr << "[配置] armor_vision_max_loss_frames 必须是正整数。\n";
+        return false;
+    }
+    config.flight.armor_vision_max_loss_frames = static_cast<int>(armor_vision_max_loss_frames_f);
+    if (!readNumber(fly, "armor_vision_error_threshold_m",
+                   config.flight.armor_vision_error_threshold_m)) {
+        config.flight.armor_vision_error_threshold_m = 0.01f;
+    }
+    if (!readNumber(fly, "armor_vision_near_area_px2",
+                   config.flight.armor_vision_near_area_px2)) {
+        config.flight.armor_vision_near_area_px2 = 4500.0f;
+    }
+    if (!readNumber(fly, "armor_vision_near_confirm_seconds",
+                   config.flight.armor_vision_near_confirm_seconds)) {
+        config.flight.armor_vision_near_confirm_seconds = 0.10f;
+    }
+    if (!readNumber(fly, "armor_vision_impact_loss_seconds",
+                   config.flight.armor_vision_impact_loss_seconds)) {
+        config.flight.armor_vision_impact_loss_seconds = 0.15f;
+    }
 
     cv::FileStorage camera(camera_path, cv::FileStorage::READ);
     if (!camera.isOpened()) {
@@ -211,6 +272,42 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     camera["green_saturation_min"] >> config.light.green_saturation_min;
     camera["green_value_min"] >> config.light.green_value_min;
     camera["min_green_ratio"] >> config.light.min_green_ratio;
+
+    // 读取灯条装甲板检测配置（仅当启用视觉模式时）
+    if (config.armor_vision_mode) {
+        const std::string armor_config_path = "config/armor_config.yaml";
+        cv::FileStorage armor_file(armor_config_path, cv::FileStorage::READ);
+        if (!armor_file.isOpened()) {
+            std::cerr << "[配置] 无法打开灯条配置文件：" << armor_config_path << '\n';
+            return false;
+        }
+
+        armor_file["color"] >> config.armor.color;
+        armor_file["red_h1_min"] >> config.armor.red_h1_min;
+        armor_file["red_h1_max"] >> config.armor.red_h1_max;
+        armor_file["red_h2_min"] >> config.armor.red_h2_min;
+        armor_file["red_h2_max"] >> config.armor.red_h2_max;
+        armor_file["blue_h_min"] >> config.armor.blue_h_min;
+        armor_file["blue_h_max"] >> config.armor.blue_h_max;
+        armor_file["saturation_min"] >> config.armor.saturation_min;
+        armor_file["value_min"] >> config.armor.value_min;
+        armor_file["min_area"] >> config.armor.min_area;
+        armor_file["max_area"] >> config.armor.max_area;
+        armor_file["min_aspect_ratio"] >> config.armor.min_aspect_ratio;
+        armor_file["max_aspect_ratio"] >> config.armor.max_aspect_ratio;
+        armor_file["max_bar_angle_deg"] >> config.armor.max_bar_angle_deg;
+        armor_file["max_pair_angle_diff_deg"] >> config.armor.max_pair_angle_diff_deg;
+        armor_file["max_length_ratio_diff"] >> config.armor.max_length_ratio_diff;
+        armor_file["max_vertical_offset_ratio"] >> config.armor.max_vertical_offset_ratio;
+        armor_file["min_center_spacing_ratio"] >> config.armor.min_center_spacing_ratio;
+        armor_file["max_center_spacing_ratio"] >> config.armor.max_center_spacing_ratio;
+        armor_file["light_length_m"] >> config.armor.light_length_m;
+        armor_file["light_width_m"] >> config.armor.light_width_m;
+        armor_file["outer_spacing_m"] >> config.armor.outer_spacing_m;
+        armor_file["max_reprojection_error_px"] >> config.armor.max_reprojection_error_px;
+
+        armor_file.release();
+    }
 
     const auto positive = [](float v) { return std::isfinite(v) && v > 0.0f; };
     if (!ok || !std::isfinite(armor_enabled) ||
@@ -277,6 +374,9 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         !positive(config.flight.armor_attack_speed_mps) ||
         !positive(config.flight.armor_attack_duration_seconds) ||
         !positive(config.flight.armor_attack_timeout_seconds) ||
+        !positive(config.flight.armor_vision_near_area_px2) ||
+        !positive(config.flight.armor_vision_near_confirm_seconds) ||
+        !positive(config.flight.armor_vision_impact_loss_seconds) ||
         !positive(config.flight.armor_retreat_distance_m) ||
         !positive(config.flight.armor_retreat_speed_mps) ||
         !positive(config.flight.armor_max_lateral_speed_mps) ||
@@ -295,6 +395,22 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         config.flight.armor_ascent_timeout_seconds < armor_ascent_required_seconds) {
         std::cerr << "[配置] armor_ascent_timeout_seconds 小于按设定上升速度达到目标高度所需的时间："
                   << armor_ascent_required_seconds << " 秒。\n";
+        return false;
+    }
+    if (config.armor_vision_mode &&
+        (!config.flight.armor_enabled ||
+         !std::isfinite(config.armor_vision_acquire_timeout_seconds) ||
+         config.armor_vision_acquire_timeout_seconds <= 0.0f ||
+         !std::isfinite(config.flight.armor_vision_lateral_gain) ||
+         config.flight.armor_vision_lateral_gain < 0.0f ||
+         !std::isfinite(config.flight.armor_vision_vertical_gain) ||
+         config.flight.armor_vision_vertical_gain < 0.0f ||
+         !std::isfinite(config.flight.armor_vision_max_vertical_correction_mps) ||
+         config.flight.armor_vision_max_vertical_correction_mps < 0.0f ||
+         config.flight.armor_vision_max_loss_frames < 1 ||
+         !std::isfinite(config.flight.armor_vision_error_threshold_m) ||
+         config.flight.armor_vision_error_threshold_m < 0.0f)) {
+        std::cerr << "[配置] 视觉撞击模式配置无效，请检查 Armor 启用状态及视觉参数。\n";
         return false;
     }
     config.communication.enable_motion = true;
@@ -339,12 +455,28 @@ cv::Mat makeRecordingFrame(const cv::Mat& source,
                            const FcState& flight,
                            const FcCommand& command,
                            const FlightStateMachine& state_machine,
-                           bool draw_overlay) {
+                           bool draw_overlay,
+                           const ArmorResult& armor = {},
+                           const AimArmorStatus& armor_status = {}) {
     cv::Mat annotated = source.clone();
     if (light.found) {
         cv::rectangle(annotated, light.bounding_box, cv::Scalar(0, 255, 0), 2);
         cv::drawMarker(annotated, light.center, cv::Scalar(0, 0, 255),
                        cv::MARKER_CROSS, 13, 2);
+    }
+    // 绘制灯条装甲板检测结果
+    if (armor.found && armor.corners.size() == 4) {
+        std::vector<cv::Point> corners_pt;
+        for (const auto& pt : armor.corners) {
+            corners_pt.emplace_back(static_cast<int>(pt.x), static_cast<int>(pt.y));
+        }
+        cv::polylines(annotated, corners_pt, true, cv::Scalar(255, 0, 0), 2);
+        if (armor_status.fresh) {
+            cv::drawMarker(annotated,
+                          cv::Point(static_cast<int>(armor.pixel_center.x),
+                                   static_cast<int>(armor.pixel_center.y)),
+                          cv::Scalar(0, 165, 255), cv::MARKER_CROSS, 15, 2);
+        }
     }
     if (!draw_overlay) return annotated;
 
@@ -445,6 +577,13 @@ int main(int argc, char** argv) {
               << " 秒，计划攻击距离="
               << config.flight.target_distance_m + config.flight.armor_forward_offset_m
               << " 米。\n";
+    if (config.armor_vision_mode) {
+        std::cout << "[灯条] 视觉诊断模式启用，获取超时时间=" << config.armor_vision_acquire_timeout_seconds
+                  << " 秒。\n";
+        std::cout << "[灯条] 视觉修正参数：增益=" << config.flight.armor_vision_lateral_gain
+                  << ", 最大丢失帧数=" << config.flight.armor_vision_max_loss_frames
+                  << ", 误差阈值=" << config.flight.armor_vision_error_threshold_m << " 米。\n";
+    }
 
     Camera camera;
     if (!camera.open(0, kSensorWidth, kSensorHeight, kSensorFps, kImageWidth, kImageHeight)) {
@@ -501,6 +640,25 @@ int main(int argc, char** argv) {
     bool disarm_attempted = false;
     const auto loop_period = std::chrono::milliseconds(1000 / kTargetLoopHz);
 
+    // 灯条检测器与控制器
+    AimArmorConfig armor_controller_config;
+    armor_controller_config.max_loss_frames = config.flight.armor_vision_max_loss_frames;
+    AimArmorController armor_controller(armor_controller_config);
+    cv::Mat armor_camera_matrix, armor_dist_coeffs;
+    if (config.armor_vision_mode) {
+        if (!readScaledCameraMatrix(cv::FileStorage(camera_config_path, cv::FileStorage::READ),
+                                    cv::Size(kImageWidth, kImageHeight), armor_camera_matrix)) {
+            std::cerr << "[灯条] 相机内参读取失败。\n";
+            fc.shutdown(); camera.close(); return 1;
+        }
+        cv::FileStorage camera_file(camera_config_path, cv::FileStorage::READ);
+        camera_file["dist_coeffs"] >> armor_dist_coeffs;
+        camera_file.release();
+        if (armor_dist_coeffs.empty()) {
+            armor_dist_coeffs = cv::Mat::zeros(5, 1, CV_64F);
+        }
+    }
+
     while (g_running.load() && fc.isOpen()) {
         const auto loop_start = std::chrono::steady_clock::now();
         if (!camera.readBgr(frame, 500)) {
@@ -527,12 +685,29 @@ int main(int argc, char** argv) {
         }
         const auto now = std::chrono::steady_clock::now();
         ++fps_frame_count;
-        const FcCommand command = state_machine.update(flight, target, now);
+
+        // 灯条检测（仅在 Armor 状态运行）
+        ArmorResult armor_result{};
+        AimArmorStatus armor_status{};
+        if (config.armor_vision_mode && config.flight.armor_enabled) {
+            const bool in_armor_state = state_machine.state() >= FlightState::ArmorPrepare &&
+                                       state_machine.state() <= FlightState::ArmorAttack;
+            const bool stable_in_front_of_light =
+                state_machine.state() == FlightState::Track &&
+                state_machine.diagnostics().landing_conditions_met;
+            if (in_armor_state || stable_in_front_of_light) {
+                armor_result = detectArmor(resized, config.armor, armor_camera_matrix, armor_dist_coeffs);
+                armor_status = armor_controller.update(armor_result);
+            }
+        }
+
+        const FcCommand command = state_machine.update(flight, target, now, armor_status);
         fc.sendCommand(command);
         if (config.record_video) {
             const cv::Mat annotated = makeRecordingFrame(frame, light, target, flight,
                                                          command, state_machine,
-                                                         config.record_overlay);
+                                                         config.record_overlay,
+                                                         armor_result, armor_status);
             recorder.submit(annotated);
         }
         if (command.land_done && normal_mode && !disarm_attempted) {
@@ -572,6 +747,17 @@ int main(int argc, char** argv) {
                       << " Armor 目标灯高差=" << diagnostics.armor_target_y_m << " 米"
                       << " 攻击时间=" << diagnostics.armor_attack_elapsed_seconds << " 秒"
                       << " 后退保护=" << (diagnostics.armor_retreat_active ? "进行中" : "未进行")
+                      << " 灯条检测=" << (config.armor_vision_mode ? (armor_status.fresh ? "新检测" : (armor_status.trackable ? "跟踪中" : "丢失")) : "禁用")
+                      << " 灯条跟踪=" << (armor_status.trackable ? "是" : "否")
+                      << " 灯条连续确认=" << (armor_status.acquire_ready ? "完成" : "未完成")
+                      << " 灯条连续有效帧=" << armor_status.consecutive_valid_frames
+                      << " 灯条连续丢失帧=" << armor_status.lost_frames
+                      << " 灯条PnP(x/y/z)=" << armor_status.x_m << "/" << armor_status.y_m << "/" << armor_status.z_m << " 米"
+                      << " 灯条面积=" << armor_status.pixel_area_px2 << " 像素平方"
+                      << " 近距离确认=" << (diagnostics.armor_near_confirmed ? "是" : "否")
+                      << " 近距离累计=" << diagnostics.armor_near_elapsed_seconds << " 秒"
+                      << " 撞击丢失累计=" << diagnostics.armor_attack_lost_elapsed_seconds << " 秒"
+                      << " 灯条误差=" << armor_status.reprojection_error_px << " 像素"
                       << " 指令(vx/vy/vz/yaw)=" << command.vx << "/" << command.vy << "/"
                       << command.vz << "/" << command.vyaw << '\n';
             fps_frame_count = 0;

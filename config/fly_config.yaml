@@ -111,7 +111,7 @@ armor_ascent_height_m: 0.60
 # 攻击前垂直上升速度，单位：米/秒                                                    
 armor_ascent_speed_mps: 0.30                                                         
 # 达不到预升高度时结束攻击并进入后退，单位：秒                                       
-armor_ascent_timeout_seconds: 4.0                                                    
+armor_ascent_timeout_seconds: 10.0                                                    
 # 俯冲撞击时的前进速度，下降速度按预升高度、Armor 高度和前进距离计算，单位：米/秒    
 armor_attack_speed_mps: 4.0                                                          
 # 俯冲阶段按设定速度持续前进的时间，由实际飞行测试调整，单位：秒                     
@@ -119,15 +119,35 @@ armor_attack_duration_seconds: 0.50
 # 俯冲阶段允许持续的最长保护时间，超过后立即进入后退阶段，单位：秒                   
 armor_attack_timeout_seconds: 4.0                                                    
 # 攻击超时或目标丢失后向后移动的距离，单位：米                                       
-armor_retreat_distance_m: 0.40                                                       
+armor_retreat_distance_m: 1.00                                                       
 # 攻击超时或目标丢失后的后退速度，单位：米/秒                                        
 armor_retreat_speed_mps: 0.20                                                        
 # Armor 攻击阶段允许的最大左右修正速度，单位：米/秒                                  
 armor_max_lateral_speed_mps: 0.18                                                   
-# Armor 攻击阶段允许的最大偏航速度，单位：弧度/秒                                    
-armor_max_yaw_radps: 0.10                                                            
-                                                                                     
-# 引导灯圆形外径，用于根据成像尺寸估算距离，单位：米（55 毫米）                      
+# Armor 攻击阶段允许的最大偏航速度，单位：弧度/秒
+armor_max_yaw_radps: 0.10
+# 是否启用 Armor 阶段的灯条视觉诊断（1=启用视觉检测与遥测，0=保持盲撞）
+armor_vision_mode: 1
+# Armor 灯条检测获取超时时间，启用视觉模式时有效，单位：秒
+armor_vision_acquire_timeout_seconds: 0.10
+# 灯条视觉修正横向速度增益，用于将像素误差转换为修正速度
+armor_vision_lateral_gain: 1.0
+# 灯条视觉修正纵向速度增益，用于将 PnP 纵向误差转换为垂直速度
+armor_vision_vertical_gain: 0.5
+# 灯条视觉修正允许叠加到俯冲速度上的最大垂直速度，单位：米/秒
+armor_vision_max_vertical_correction_mps: 0.10
+# 灯条视觉允许丢失的最大连续帧数，超过后自动进入后退阶段
+armor_vision_max_loss_frames: 5
+# 灯条视觉修正误差阈值，低于此值时不进行修正以防止抖动，单位：米
+armor_vision_error_threshold_m: 0.01
+# 灯条四角围成的像素面积达到此值时开始累计近距离确认时间，单位：像素平方
+armor_vision_near_area_px2: 4500
+# 灯条四角围成的像素面积连续达到阈值的确认时间，单位：秒
+armor_vision_near_confirm_seconds: 0.10
+# 已确认近距离后灯条持续丢失此时间，进入后退状态，单位：秒
+armor_vision_impact_loss_seconds: 0.15
+
+# 引导灯圆形外径，用于根据成像尺寸估算距离，单位：米（55 毫米）
 light_diameter_m: 0.055                                                              
 # 状态与遥测信息的输出间隔，单位：秒；20 赫兹控制循环下设为 0.05 秒可逐周期输出      
 log_interval_seconds: 0.05 

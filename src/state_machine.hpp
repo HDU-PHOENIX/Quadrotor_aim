@@ -1,6 +1,7 @@
 #pragma once
 
 #include "communicate.hpp"
+#include "aim_armor.hpp"
 
 #include <chrono>
 #include <deque>
@@ -80,6 +81,7 @@ struct StateMachineConfig {
 
     // Armor 攻击流程参数。速度和距离使用正值，状态机根据坐标约定设置方向。
     bool armor_enabled = false;
+    bool armor_vision_mode = false;
     // Armor 相对引导灯的前后距离，Armor 位于引导灯后方时填写正值。
     float armor_forward_offset_m = 0.10f;
     // Armor 相对引导灯的向上距离，Armor 位于引导灯上方时填写正值。
@@ -98,6 +100,16 @@ struct StateMachineConfig {
     float armor_retreat_speed_mps = 0.20f;
     float armor_max_lateral_speed_mps = 0.03f;
     float armor_max_yaw_radps = 0.10f;
+    float armor_vision_acquire_timeout_seconds = 2.0f;
+    // 视觉修正参数
+    float armor_vision_lateral_gain = 1.0f;      // 横向修正增益
+    float armor_vision_vertical_gain = 0.5f;     // 纵向修正增益
+    float armor_vision_max_vertical_correction_mps = 0.10f; // 纵向修正速度上限
+    int armor_vision_max_loss_frames = 3;        // 允许丢失的帧数
+    float armor_vision_error_threshold_m = 0.01f; // 误差阈值
+    float armor_vision_near_area_px2 = 4500.0f;
+    float armor_vision_near_confirm_seconds = 0.10f;
+    float armor_vision_impact_loss_seconds = 0.15f;
 };
 
 struct StateMachineDiagnostics {
@@ -117,6 +129,9 @@ struct StateMachineDiagnostics {
     float armor_ascent_elapsed_seconds = 0.0f;
     float armor_ascent_progress_m = 0.0f;
     float armor_attack_elapsed_seconds = 0.0f;
+    bool armor_near_confirmed = false;
+    float armor_near_elapsed_seconds = 0.0f;
+    float armor_attack_lost_elapsed_seconds = 0.0f;
 };
 
 class FlightStateMachine {
@@ -133,7 +148,8 @@ public:
     // OPTICAL_FLOW_RAD.distance 进行高度保护。
     FcCommand update(const FcState& fc,
                      const VisionTarget& target,
-                     std::chrono::steady_clock::time_point now);
+                     std::chrono::steady_clock::time_point now,
+                     const AimArmorStatus& armor_status = {});
 
 private:
     void changeState(FlightState next, std::chrono::steady_clock::time_point now);
@@ -148,6 +164,9 @@ private:
     std::chrono::steady_clock::time_point last_target_seen_{};
     std::chrono::steady_clock::time_point front_stable_started_{};
     std::chrono::steady_clock::time_point armor_prepare_started_{};
+    std::chrono::steady_clock::time_point armor_vision_wait_started_{};
+    std::chrono::steady_clock::time_point armor_near_started_{};
+    std::chrono::steady_clock::time_point armor_attack_lost_started_{};
     std::chrono::steady_clock::time_point shape_degradation_started_{};
     std::chrono::steady_clock::time_point ratio_window_evaluated_{};
     std::deque<std::pair<std::chrono::steady_clock::time_point, float>> ellipse_ratio_samples_;
@@ -166,6 +185,7 @@ private:
     float armor_target_y_m_ = 0.0f;
     float armor_ascent_start_height_m_ = 0.0f;
     bool armor_ascent_start_height_valid_ = false;
+    bool armor_near_confirmed_ = false;
     VisionTarget last_target_{};
     StateMachineDiagnostics diagnostics_{};
 };

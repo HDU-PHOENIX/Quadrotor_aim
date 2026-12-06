@@ -6,10 +6,24 @@ set(SDK_ROOT "/home/mafei/LicheeRV_Nano_Build/LicheeRV-Nano-Build-20260114" CACH
 set(OPENCV_DIR "" CACHE PATH "Nano OpenCV config")
 set(BOARD_LIBS "${CMAKE_SOURCE_DIR}/build-nano/lib" CACHE PATH "Nano runtime libs")
 if(NOT OPENCV_DIR)
- message(FATAL_ERROR "Set OPENCV_DIR to target OpenCV package")
+ set(OPENCV_DIR "${BOARD_LIBS}")
 endif()
 set(OpenCV_DIR "${OPENCV_DIR}")
-find_package(OpenCV REQUIRED COMPONENTS core imgproc geometry objdetect video)
+
+# Try to find OpenCV from BOARD_LIBS first
+set(CMAKE_PREFIX_PATH "${BOARD_LIBS}/cmake" "${CMAKE_PREFIX_PATH}")
+find_package(OpenCV QUIET COMPONENTS core imgproc geometry objdetect video)
+if(NOT OpenCV_FOUND)
+ # Fallback: manual configuration from build-nano libraries
+ set(OpenCV_INCLUDE_DIRS "${BOARD_LIBS}/../include")
+ set(OpenCV_LIBS
+  "${BOARD_LIBS}/libopencv_core.so"
+  "${BOARD_LIBS}/libopencv_imgproc.so"
+  "${BOARD_LIBS}/libopencv_geometry.so"
+  "${BOARD_LIBS}/libopencv_objdetect.so"
+  "${BOARD_LIBS}/libopencv_video.so")
+endif()
+
 execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -dumpmachine OUTPUT_VARIABLE TRIPLE OUTPUT_STRIP_TRAILING_WHITESPACE)
 if(NOT TRIPLE MATCHES "riscv64")
  message(FATAL_ERROR "Use RISC-V cross compiler, got ${TRIPLE}")
@@ -35,8 +49,8 @@ elseif(EXISTS "${BOARD_LIBS}/libjson-c.so.5.1.0")
 else()
  message(FATAL_ERROR "Missing target libjson-c.so")
 endif()
-add_executable(main src/main.cpp src/video_recorder.cpp src/camera.cpp src/light_detector.cpp src/communicate.cpp src/state_machine.cpp)
-add_executable(aim_light_test test/light_detection_preview.cpp src/camera.cpp src/light_detector.cpp src/armor_detector.cpp)
+add_executable(main src/main.cpp src/video_recorder.cpp src/camera.cpp src/light_detector.cpp src/armor_detector.cpp src/aim_armor.cpp src/communicate.cpp src/state_machine.cpp)
+add_executable(aim_light_test test/light_detection_preview.cpp src/camera.cpp src/light_detector.cpp src/armor_detector.cpp src/aim_armor.cpp)
 add_executable(camera_compressed_stream_test test/camera_compressed_stream.cpp src/camera.cpp)
 add_executable(camera_calibration_stream camera_calibration/camera_calibration_stream.cpp src/camera.cpp)
 set_target_properties(main PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN/lib")

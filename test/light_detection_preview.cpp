@@ -1,11 +1,13 @@
 #include "camera.hpp"
 #include "light_detector.hpp"
 #include "armor_detector.hpp"
+#include "aim_armor.hpp"
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -15,6 +17,7 @@
 #include <cstdio>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <poll.h>
 #include <string>
 #include <thread>
@@ -34,6 +37,7 @@ constexpr int kStreamPort = 5000;
 constexpr int kStreamFps = 20;
 constexpr int kJpegQuality = 75;
 constexpr float kLightDiameterM = 0.055f;
+constexpr int kArmorAcquireFrames = 3;
 std::atomic<bool> g_running{true};
 
 void handleSignal(int) { g_running.store(false); }
@@ -389,6 +393,40 @@ bool loadRecordOverlay(bool& enabled) {
     return true;
 }
 
+struct PreviewConfig {
+    float target_distance_m = 0.0f;
+    float target_distance_tolerance_m = 0.0f;
+    int armor_vision_enabled = 0;
+    int armor_enabled = 0;
+    float armor_vision_acquire_timeout_seconds = 0.0f;
+    int armor_vision_max_loss_frames = 0;
+};
+
+bool loadPreviewConfig(PreviewConfig& config) {
+    cv::FileStorage file("config/fly_config.yaml", cv::FileStorage::READ);
+    if (!file.isOpened()) {
+        std::cerr << "[配置] 无法打开 config/fly_config.yaml。\n";
+        return false;
+    }
+    const bool loaded = readFloat(file, "target_distance_m", config.target_distance_m) &&
+        readFloat(file, "target_distance_tolerance_m", config.target_distance_tolerance_m) &&
+        readInt(file, "armor_vision_mode", config.armor_vision_enabled) &&
+        readInt(file, "armor_enabled", config.armor_enabled) &&
+        readFloat(file, "armor_vision_acquire_timeout_seconds",
+                  config.armor_vision_acquire_timeout_seconds) &&
+        readInt(file, "armor_vision_max_loss_frames", config.armor_vision_max_loss_frames);
+    if (!loaded || config.target_distance_m <= 0.0f ||
+        config.target_distance_tolerance_m < 0.0f ||
+        (config.armor_vision_enabled != 0 && config.armor_vision_enabled != 1) ||
+        (config.armor_enabled != 0 && config.armor_enabled != 1) ||
+        config.armor_vision_acquire_timeout_seconds <= 0.0f ||
+        config.armor_vision_max_loss_frames < 1) {
+        std::cerr << "[配置] fly_config.yaml 中的 Armor 预览参数缺失或无效。\n";
+        return false;
+    }
+    return true;
+}
+
 bool loadScaledCameraModel(int width, int height, cv::Mat& camera_matrix, cv::Mat& dist_coeffs) {
     cv::FileStorage file("config/camera_config.yaml", cv::FileStorage::READ);
     if (!file.isOpened()) return false;
@@ -410,8 +448,23 @@ bool loadScaledCameraModel(int width, int height, cv::Mat& camera_matrix, cv::Ma
     return cv::checkRange(camera_matrix) && cv::checkRange(dist_coeffs);
 }
 
-void drawArmorOverlay(cv::Mat& frame, const ArmorResult& armor,
-                      const ArmorParams& params, bool draw_text) {
+cv::Rect armorBounds(const ArmorResult& armor) {
+    if (!armor.found || armor.corners.empty()) return {};
+    float min_x = armor.corners.front().x;
+    float max_x = min_x;
+    float min_y = armor.corners.front().y;
+    float max_y = min_y;
+    for (const cv::Point2f& corner : armor.corners) {
+        min_x = std::min(min_x, corner.x);
+        max_x = std::max(max_x, corner.x);
+        min_y = std::min(min_y, corner.y);
+        max_y = std::max(max_y, corner.y);
+    }
+    return {cvFloor(min_x), cvFloor(min_y), cvCeil(max_x) - cvFloor(min_x) + 1,
+            cvCeil(max_y) - cvFloor(min_y) + 1};
+}
+
+void drawArmorOverlay(cv::Mat& frame, const ArmorResult& armor) {
     if (armor.found && armor.corners.size() == 4) {
         for (std::size_t i = 0; i < armor.corners.size(); ++i) {
             cv::line(frame, armor.corners[i], armor.corners[(i + 1) % armor.corners.size()],
@@ -419,54 +472,97 @@ void drawArmorOverlay(cv::Mat& frame, const ArmorResult& armor,
             cv::circle(frame, armor.corners[i], 3, cv::Scalar(255, 255, 0), -1, cv::LINE_AA);
         }
         cv::drawMarker(frame, armor.pixel_center, cv::Scalar(0, 0, 255), cv::MARKER_CROSS, 12, 2);
-        if (!draw_text) return;
-        char line[128];
-        if (armor.pose_valid) {
-            std::snprintf(line, sizeof(line), "ARMOR %s Z=%.2fm err=%.1fpx",
-                          params.color.c_str(), armor.tvec[2], armor.reproj_err);
-        } else {
-            std::snprintf(line, sizeof(line), "ARMOR %s FOUND PNP INVALID", params.color.c_str());
-        }
-        cv::putText(frame, line, cv::Point(8, frame.rows - 30), cv::FONT_HERSHEY_SIMPLEX,
-                    0.42, cv::Scalar(0, 165, 255), 1, cv::LINE_AA);
-    } else {
-        if (!draw_text) return;
-        char line[64];
-        std::snprintf(line, sizeof(line), "ARMOR %s NOT FOUND", params.color.c_str());
-        cv::putText(frame, line, cv::Point(8, frame.rows - 30), cv::FONT_HERSHEY_SIMPLEX,
-                    0.42, cv::Scalar(0, 165, 255), 1, cv::LINE_AA);
     }
 }
 
 void drawOverlay(cv::Mat& frame, const LightResult& result, double fps,
-                 const ShapeProbePreview& shape_probe, bool draw_text) {
+                 const ShapeProbePreview& shape_probe, const ArmorResult& armor,
+                 const ArmorParams& armor_params, const AimArmorStatus& armor_status,
+                 const PreviewConfig& config, bool draw_text) {
     const cv::Point center(frame.cols / 2, frame.rows / 2);
     cv::drawMarker(frame, center, cv::Scalar(255, 255, 0), cv::MARKER_CROSS, 18, 1);
     if (result.found) {
         cv::rectangle(frame, result.bounding_box, cv::Scalar(0, 255, 0), 2);
         cv::drawMarker(frame, result.center, cv::Scalar(0, 0, 255), cv::MARKER_CROSS, 18, 2);
     }
+    drawArmorOverlay(frame, armor);
     if (!draw_text) return;
+
+    char light_line[112];
     if (result.found) {
-        cv::putText(frame, "GREEN FOUND", cv::Point(8, 24), cv::FONT_HERSHEY_SIMPLEX,
-                    0.6, cv::Scalar(0, 255, 0), 2);
-        char info[128];
-        std::snprintf(info, sizeof(info), "ratio=%.3f / %.3f  center=(%.0f,%.0f)",
-                      result.ellipse_axis_ratio, shape_probe.preferredRatio(),
-                      result.center.x, result.center.y);
-        cv::putText(frame, info, cv::Point(8, 48), cv::FONT_HERSHEY_SIMPLEX,
-                    0.48, cv::Scalar(255, 255, 0), 1);
+        const float dx = result.center.x - frame.cols * 0.5f;
+        const float dy = result.center.y - frame.rows * 0.5f;
+        std::snprintf(light_line, sizeof(light_line),
+                      "LIGHT d %.2f/%.2f+-%0.2f r %.2f/%.2f px %+0.0f,%+0.0f",
+                      result.estimated_distance, config.target_distance_m,
+                      config.target_distance_tolerance_m, result.ellipse_axis_ratio,
+                      shape_probe.preferredRatio(), dx, dy);
     } else {
-        cv::putText(frame, "GREEN NOT FOUND", cv::Point(8, 24), cv::FONT_HERSHEY_SIMPLEX,
-                    0.6, cv::Scalar(0, 0, 255), 2);
+        std::snprintf(light_line, sizeof(light_line), "LIGHT NOT FOUND");
     }
-    const std::string direction = "SHAPE: " + shape_probe.direction(result, frame.cols);
-    cv::putText(frame, direction, cv::Point(8, 72), cv::FONT_HERSHEY_SIMPLEX,
-                0.36, cv::Scalar(255, 255, 0), 1);
-    char fps_text[48];
-    std::snprintf(fps_text, sizeof(fps_text), "FPS %.1f", fps);
-    cv::putText(frame, fps_text, cv::Point(8, frame.rows - 10), cv::FONT_HERSHEY_SIMPLEX,
-                0.5, cv::Scalar(255, 255, 0), 1);
+
+    const std::string direction = shape_probe.direction(result, frame.cols);
+    const char* armor_mode = config.armor_enabled == 0 ? "OFF" :
+        (config.armor_vision_enabled != 0 ? "VISION" : "BLIND");
+    char armor_line[112];
+    if (armor_status.fresh) {
+        std::snprintf(armor_line, sizeof(armor_line),
+                      "ARMOR %s z %.2fm A %.0f px2 %d/%d%s",
+                      armor_params.color.c_str(), armor_status.z_m,
+                      armor_status.pixel_area_px2,
+                      armor_status.consecutive_valid_frames, kArmorAcquireFrames,
+                      armor_status.acquire_ready ? " READY" : "");
+    } else {
+        std::snprintf(armor_line, sizeof(armor_line),
+                      "ARMOR %s LOST acquire %d/%d", armor_params.color.c_str(),
+                      armor_status.consecutive_valid_frames, kArmorAcquireFrames);
+    }
+
+    char status_line[112];
+    const bool distance_in_band = result.found &&
+        std::abs(result.estimated_distance - config.target_distance_m) <=
+            config.target_distance_tolerance_m;
+    std::snprintf(status_line, sizeof(status_line),
+                  "PREVIEW %s | dist %s | TO %.2fs | FPS %.1f",
+                  armor_mode, distance_in_band ? "IN RANGE" : "OUT RANGE",
+                  config.armor_vision_acquire_timeout_seconds, fps);
+    const std::string lines[] = {light_line, direction, armor_line, status_line};
+
+    const int panel_width = std::min(286, frame.cols - 10);
+    const int panel_height = 48;
+    const int margin = 5;
+    const cv::Rect candidates[] = {
+        {margin, margin, panel_width, panel_height},
+        {frame.cols - panel_width - margin, margin, panel_width, panel_height},
+        {margin, frame.rows - panel_height - margin, panel_width, panel_height},
+        {frame.cols - panel_width - margin, frame.rows - panel_height - margin,
+         panel_width, panel_height}};
+    const cv::Rect targets[] = {result.found ? result.bounding_box : cv::Rect{},
+                                armorBounds(armor)};
+    int selected = 0;
+    long long least_overlap = std::numeric_limits<long long>::max();
+    for (int i = 0; i < 4; ++i) {
+        long long overlap = 0;
+        for (const cv::Rect& target : targets) {
+            const cv::Rect intersection = candidates[i] & target;
+            overlap += static_cast<long long>(intersection.area());
+        }
+        if (overlap < least_overlap) {
+            least_overlap = overlap;
+            selected = i;
+        }
+    }
+
+    cv::Mat panel = frame(candidates[selected]);
+    cv::Mat shade(panel.size(), panel.type(), cv::Scalar(0, 0, 0));
+    cv::addWeighted(shade, 0.48, panel, 0.52, 0.0, panel);
+    const cv::Scalar text_color(225, 245, 255);
+    for (int i = 0; i < 4; ++i) {
+        cv::putText(frame, lines[i],
+                    cv::Point(candidates[selected].x + 4,
+                              candidates[selected].y + 11 + i * 11),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.27, text_color, 1, cv::LINE_AA);
+    }
 }
 }  // namespace
 
@@ -488,6 +584,11 @@ int main() {
     ShapeProbeConfig shape_config;
     if (!loadShapeProbeConfig(shape_config)) return 2;
     ShapeProbePreview shape_probe(shape_config);
+    PreviewConfig preview_config;
+    if (!loadPreviewConfig(preview_config)) return 2;
+    AimArmorConfig armor_controller_config;
+    armor_controller_config.max_loss_frames = preview_config.armor_vision_max_loss_frames;
+    AimArmorController armor_controller(armor_controller_config);
     bool draw_text_overlay = false;
     if (!loadRecordOverlay(draw_text_overlay)) return 2;
 
@@ -516,7 +617,8 @@ int main() {
     std::cout << "[测试] 分辨率=" << width << 'x' << height
               << "，引导灯参数来自 camera_config.yaml，Armor 参数来自 armor_config.yaml；"
               << "文字参数显示=" << (draw_text_overlay ? "开启" : "关闭")
-              << "，识别框始终显示；仅检测并发送预览，不连接飞控。\n";
+              << "，识别框始终显示；视觉获取需连续有效 " << kArmorAcquireFrames
+              << " 帧；仅检测并发送预览，不连接飞控。\n";
 
     cv::Mat frame;
     std::vector<std::uint8_t> jpeg;
@@ -538,11 +640,12 @@ int main() {
         const LightResult result = detectLight(frame, params, kLightDiameterM, focal_px);
         const ArmorResult armor_result = detectArmor(
             frame, armor_params, armor_camera_matrix, armor_dist_coeffs);
+        const AimArmorStatus armor_status = armor_controller.update(armor_result);
         shape_probe.update(result, std::chrono::steady_clock::now());
         const double elapsed = std::chrono::duration<double>(start - last_report).count();
         const double fps = elapsed > 0.0 ? 1.0 / elapsed : 0.0;
-        drawOverlay(frame, result, fps, shape_probe, draw_text_overlay);
-        drawArmorOverlay(frame, armor_result, armor_params, draw_text_overlay);
+        drawOverlay(frame, result, fps, shape_probe, armor_result, armor_params,
+                    armor_status, preview_config, draw_text_overlay);
         last_report = start;
 
         if (!encodeJpeg(frame, jpeg)) {

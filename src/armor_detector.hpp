@@ -45,6 +45,7 @@ struct ArmorResult {
     bool pose_valid = false;
     std::vector<cv::Point2f> corners;
     cv::Point2f pixel_center{0.0f, 0.0f};
+    float pixel_area_px2 = 0.0f;
     cv::Vec3d tvec{0.0, 0.0, 0.0};
     double reproj_err = 0.0;
 };

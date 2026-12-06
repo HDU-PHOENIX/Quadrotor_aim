@@ -135,6 +135,7 @@ ArmorResult detectArmor(const cv::Mat& image,
 
     result.found = true;
     result.corners = best_corners;
+    result.pixel_area_px2 = static_cast<float>(std::abs(cv::contourArea(result.corners)));
     for (const auto& point : result.corners) result.pixel_center += point * 0.25f;
     if (!validCameraModel(camera_matrix, dist_coeffs)) return result;
 
