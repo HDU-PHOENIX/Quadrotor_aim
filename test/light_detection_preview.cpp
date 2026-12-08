@@ -398,7 +398,6 @@ struct PreviewConfig {
     float target_distance_tolerance_m = 0.0f;
     int armor_vision_enabled = 0;
     int armor_enabled = 0;
-    float armor_vision_acquire_timeout_seconds = 0.0f;
     int armor_vision_max_loss_frames = 0;
 };
 
@@ -412,14 +411,11 @@ bool loadPreviewConfig(PreviewConfig& config) {
         readFloat(file, "target_distance_tolerance_m", config.target_distance_tolerance_m) &&
         readInt(file, "armor_vision_mode", config.armor_vision_enabled) &&
         readInt(file, "armor_enabled", config.armor_enabled) &&
-        readFloat(file, "armor_vision_acquire_timeout_seconds",
-                  config.armor_vision_acquire_timeout_seconds) &&
         readInt(file, "armor_vision_max_loss_frames", config.armor_vision_max_loss_frames);
     if (!loaded || config.target_distance_m <= 0.0f ||
         config.target_distance_tolerance_m < 0.0f ||
         (config.armor_vision_enabled != 0 && config.armor_vision_enabled != 1) ||
         (config.armor_enabled != 0 && config.armor_enabled != 1) ||
-        config.armor_vision_acquire_timeout_seconds <= 0.0f ||
         config.armor_vision_max_loss_frames < 1) {
         std::cerr << "[配置] fly_config.yaml 中的 Armor 预览参数缺失或无效。\n";
         return false;
@@ -523,9 +519,8 @@ void drawOverlay(cv::Mat& frame, const LightResult& result, double fps,
         std::abs(result.estimated_distance - config.target_distance_m) <=
             config.target_distance_tolerance_m;
     std::snprintf(status_line, sizeof(status_line),
-                  "PREVIEW %s | dist %s | TO %.2fs | FPS %.1f",
-                  armor_mode, distance_in_band ? "IN RANGE" : "OUT RANGE",
-                  config.armor_vision_acquire_timeout_seconds, fps);
+                  "PREVIEW %s | dist %s | FPS %.1f",
+                  armor_mode, distance_in_band ? "IN RANGE" : "OUT RANGE", fps);
     const std::string lines[] = {light_line, direction, armor_line, status_line};
 
     const int panel_width = std::min(286, frame.cols - 10);

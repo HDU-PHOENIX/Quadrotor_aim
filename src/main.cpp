@@ -47,7 +47,6 @@ struct RuntimeConfig {
     bool record_video = false;
     bool record_overlay = false;
     bool armor_vision_mode = false;
-    float armor_vision_acquire_timeout_seconds = 2.0f;
 };
 
 bool readNumber(const cv::FileStorage& file, const char* key, float& value) {
@@ -194,11 +193,6 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     }
     config.armor_vision_mode = armor_vision_mode > 0.5f;
     config.flight.armor_vision_mode = config.armor_vision_mode;
-    if (!readNumber(fly, "armor_vision_acquire_timeout_seconds",
-                   config.armor_vision_acquire_timeout_seconds)) {
-        config.armor_vision_acquire_timeout_seconds = 2.0f;
-    }
-    config.flight.armor_vision_acquire_timeout_seconds = config.armor_vision_acquire_timeout_seconds;
     // 读取视觉修正参数
     if (!readNumber(fly, "armor_vision_lateral_gain",
                    config.flight.armor_vision_lateral_gain)) {
@@ -398,8 +392,6 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     }
     if (config.armor_vision_mode &&
         (!config.flight.armor_enabled ||
-         !std::isfinite(config.armor_vision_acquire_timeout_seconds) ||
-         config.armor_vision_acquire_timeout_seconds <= 0.0f ||
          !std::isfinite(config.flight.armor_vision_lateral_gain) ||
          config.flight.armor_vision_lateral_gain < 0.0f ||
          !std::isfinite(config.flight.armor_vision_vertical_gain) ||
@@ -578,8 +570,7 @@ int main(int argc, char** argv) {
               << config.flight.target_distance_m + config.flight.armor_forward_offset_m
               << " 米。\n";
     if (config.armor_vision_mode) {
-        std::cout << "[灯条] 视觉诊断模式启用，获取超时时间=" << config.armor_vision_acquire_timeout_seconds
-                  << " 秒。\n";
+        std::cout << "[灯条] 视觉撞击模式启用，仅在 ARMOR_ATTACK 状态检测灯条。\n";
         std::cout << "[灯条] 视觉修正参数：增益=" << config.flight.armor_vision_lateral_gain
                   << ", 最大丢失帧数=" << config.flight.armor_vision_max_loss_frames
                   << ", 误差阈值=" << config.flight.armor_vision_error_threshold_m << " 米。\n";
@@ -686,19 +677,14 @@ int main(int argc, char** argv) {
         const auto now = std::chrono::steady_clock::now();
         ++fps_frame_count;
 
-        // 灯条检测（仅在 Armor 状态运行）
+        // 灯条检测只在实际撞击状态运行，其他阶段只使用引导灯。
         ArmorResult armor_result{};
         AimArmorStatus armor_status{};
-        if (config.armor_vision_mode && config.flight.armor_enabled) {
-            const bool in_armor_state = state_machine.state() >= FlightState::ArmorPrepare &&
-                                       state_machine.state() <= FlightState::ArmorAttack;
-            const bool stable_in_front_of_light =
-                state_machine.state() == FlightState::Track &&
-                state_machine.diagnostics().landing_conditions_met;
-            if (in_armor_state || stable_in_front_of_light) {
-                armor_result = detectArmor(resized, config.armor, armor_camera_matrix, armor_dist_coeffs);
-                armor_status = armor_controller.update(armor_result);
-            }
+        const bool armor_attack_active = state_machine.state() == FlightState::ArmorAttack;
+        if (config.armor_vision_mode && config.flight.armor_enabled && armor_attack_active) {
+            armor_result = detectArmor(resized, config.armor,
+                                       armor_camera_matrix, armor_dist_coeffs);
+            armor_status = armor_controller.update(armor_result);
         }
 
         const FcCommand command = state_machine.update(flight, target, now, armor_status);
@@ -747,7 +733,10 @@ int main(int argc, char** argv) {
                       << " Armor 目标灯高差=" << diagnostics.armor_target_y_m << " 米"
                       << " 攻击时间=" << diagnostics.armor_attack_elapsed_seconds << " 秒"
                       << " 后退保护=" << (diagnostics.armor_retreat_active ? "进行中" : "未进行")
-                      << " 灯条检测=" << (config.armor_vision_mode ? (armor_status.fresh ? "新检测" : (armor_status.trackable ? "跟踪中" : "丢失")) : "禁用")
+                      << " 灯条检测=" << (!config.armor_vision_mode ? "禁用" :
+                                             (!armor_attack_active ? "等待撞击" :
+                                              (armor_status.fresh ? "新检测" :
+                                               (armor_status.trackable ? "跟踪中" : "丢失"))))
                       << " 灯条跟踪=" << (armor_status.trackable ? "是" : "否")
                       << " 灯条连续确认=" << (armor_status.acquire_ready ? "完成" : "未完成")
                       << " 灯条连续有效帧=" << armor_status.consecutive_valid_frames

@@ -128,8 +128,6 @@ armor_max_lateral_speed_mps: 0.18
 armor_max_yaw_radps: 0.10
 # 是否启用 Armor 阶段的灯条视觉诊断（1=启用视觉检测与遥测，0=保持盲撞）
 armor_vision_mode: 1
-# Armor 灯条检测获取超时时间，启用视觉模式时有效，单位：秒
-armor_vision_acquire_timeout_seconds: 0.10
 # 灯条视觉修正横向速度增益，用于将像素误差转换为修正速度
 armor_vision_lateral_gain: 1.0
 # 灯条视觉修正纵向速度增益，用于将 PnP 纵向误差转换为垂直速度

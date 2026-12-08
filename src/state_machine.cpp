@@ -19,7 +19,6 @@ void FlightStateMachine::reset() {
     last_target_seen_ = {};
     front_stable_started_ = {};
     armor_prepare_started_ = {};
-    armor_vision_wait_started_ = {};
     armor_near_started_ = {};
     armor_attack_lost_started_ = {};
     shape_degradation_started_ = {};
@@ -71,7 +70,6 @@ void FlightStateMachine::changeState(FlightState next,
     state_started_ = now;
     target_hold_started_ = {};
     armor_prepare_started_ = {};
-    armor_vision_wait_started_ = {};
     if (next == FlightState::ArmorAttack) {
         armor_near_started_ = {};
         armor_attack_lost_started_ = {};
@@ -509,43 +507,21 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                                std::chrono::duration<float>(config_.hold_seconds))) {
                     diagnostics_.target_stable_elapsed_seconds =
                         std::chrono::duration<float>(now - target_hold_started_).count();
-                    if (!config_.armor_enabled || !config_.armor_vision_mode ||
-                        armor_status.acquire_ready) {
-                        changeState(config_.armor_enabled ? FlightState::ArmorPrepare
-                                                         : FlightState::Land,
-                                    now);
-                        break;
-                    }
-                    if (armor_vision_wait_started_ ==
-                        std::chrono::steady_clock::time_point{}) {
-                        armor_vision_wait_started_ = now;
-                    } else if (now - armor_vision_wait_started_ >=
-                               std::chrono::duration_cast<
-                                   std::chrono::steady_clock::duration>(
-                                   std::chrono::duration<float>(
-                                       config_.armor_vision_acquire_timeout_seconds))) {
-                        changeState(FlightState::ArmorRetreat, now);
-                        break;
-                    }
+                    changeState(config_.armor_enabled ? FlightState::ArmorPrepare
+                                                     : FlightState::Land,
+                                now);
+                    break;
                 }
                 diagnostics_.target_stable_elapsed_seconds =
                     std::chrono::duration<float>(now - target_hold_started_).count();
             } else {
                 // 位置稳定计时只接受实时识别，丢帧期间不累计稳定时间。
                 target_hold_started_ = {};
-                armor_vision_wait_started_ = {};
             }
             break;
         }
 
         case FlightState::ArmorPrepare: {
-            if (config_.armor_vision_mode &&
-                std::chrono::duration<float>(now - state_started_).count() >=
-                    config_.armor_vision_acquire_timeout_seconds &&
-                !armor_status.acquire_ready) {
-                changeState(FlightState::ArmorRetreat, now);
-                break;
-            }
             const auto loss_hold = std::chrono::duration_cast<
                 std::chrono::steady_clock::duration>(
                 std::chrono::duration<float>(config_.target_loss_hold_seconds));
@@ -572,7 +548,6 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                                                 std::max(active_target.z_m, 0.01f)),
                                  config_.armor_max_yaw_radps);
             const bool stable = target.valid &&
-                (!config_.armor_vision_mode || armor_status.acquire_ready) &&
                 std::abs(distance_error) <= config_.target_distance_tolerance_m &&
                 std::abs(active_target.x_m) <= config_.lateral_tolerance_m &&
                 std::abs(active_target.y_m) <= config_.vertical_tolerance_m;
@@ -593,10 +568,6 @@ FcCommand FlightStateMachine::update(const FcState& fc,
         }
 
         case FlightState::ArmorAscent: {
-            if (config_.armor_vision_mode && !armor_status.trackable) {
-                changeState(FlightState::ArmorRetreat, now);
-                break;
-            }
             const float elapsed = std::chrono::duration<float>(now - state_started_).count();
             diagnostics_.armor_ascent_elapsed_seconds = elapsed;
             if (!armor_ascent_start_height_valid_) {
@@ -612,10 +583,6 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             }
             if (elapsed >= config_.armor_ascent_timeout_seconds) {
                 changeState(FlightState::ArmorRetreat, now);
-                break;
-            }
-            if (config_.armor_vision_mode && !armor_status.fresh) {
-                // 灯条暂时丢失时发送零速度，等待新图像或由丢失帧保护触发后退。
                 break;
             }
             // 按预设速度垂直上升到攻击高度；此阶段不使用倾斜状态下的光流高度反馈。

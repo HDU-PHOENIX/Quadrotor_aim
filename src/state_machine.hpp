@@ -100,7 +100,6 @@ struct StateMachineConfig {
     float armor_retreat_speed_mps = 0.20f;
     float armor_max_lateral_speed_mps = 0.03f;
     float armor_max_yaw_radps = 0.10f;
-    float armor_vision_acquire_timeout_seconds = 2.0f;
     // 视觉修正参数
     float armor_vision_lateral_gain = 1.0f;      // 横向修正增益
     float armor_vision_vertical_gain = 0.5f;     // 纵向修正增益
@@ -164,7 +163,6 @@ private:
     std::chrono::steady_clock::time_point last_target_seen_{};
     std::chrono::steady_clock::time_point front_stable_started_{};
     std::chrono::steady_clock::time_point armor_prepare_started_{};
-    std::chrono::steady_clock::time_point armor_vision_wait_started_{};
     std::chrono::steady_clock::time_point armor_near_started_{};
     std::chrono::steady_clock::time_point armor_attack_lost_started_{};
     std::chrono::steady_clock::time_point shape_degradation_started_{};
