@@ -326,53 +326,7 @@ bool loadCameraConfig(int& width, int& height, float& focal_px,
 }
 
 bool loadArmorParams(ArmorParams& params) {
-    cv::FileStorage file("config/armor_config.yaml", cv::FileStorage::READ);
-    if (!file.isOpened()) {
-        std::cerr << "[配置] 无法打开 config/armor_config.yaml。\n";
-        return false;
-    }
-    const cv::FileNode color = file["color"];
-    if (color.empty()) return false;
-    color >> params.color;
-    const bool loaded = readInt(file, "red_h1_min", params.red_h1_min) &&
-        readInt(file, "red_h1_max", params.red_h1_max) &&
-        readInt(file, "red_h2_min", params.red_h2_min) &&
-        readInt(file, "red_h2_max", params.red_h2_max) &&
-        readInt(file, "blue_h_min", params.blue_h_min) &&
-        readInt(file, "blue_h_max", params.blue_h_max) &&
-        readInt(file, "saturation_min", params.saturation_min) &&
-        readInt(file, "value_min", params.value_min) &&
-        readInt(file, "min_area", params.min_area) &&
-        readInt(file, "max_area", params.max_area) &&
-        readFloat(file, "min_aspect_ratio", params.min_aspect_ratio) &&
-        readFloat(file, "max_aspect_ratio", params.max_aspect_ratio) &&
-        readFloat(file, "max_bar_angle_deg", params.max_bar_angle_deg) &&
-        readFloat(file, "max_pair_angle_diff_deg", params.max_pair_angle_diff_deg) &&
-        readFloat(file, "max_length_ratio_diff", params.max_length_ratio_diff) &&
-        readFloat(file, "max_vertical_offset_ratio", params.max_vertical_offset_ratio) &&
-        readFloat(file, "min_center_spacing_ratio", params.min_center_spacing_ratio) &&
-        readFloat(file, "max_center_spacing_ratio", params.max_center_spacing_ratio) &&
-        readFloat(file, "light_length_m", params.light_length_m) &&
-        readFloat(file, "light_width_m", params.light_width_m) &&
-        readFloat(file, "outer_spacing_m", params.outer_spacing_m) &&
-        readFloat(file, "max_reprojection_error_px", params.max_reprojection_error_px);
-    const bool valid = loaded && (params.color == "red" || params.color == "blue") &&
-        params.red_h1_min >= 0 && params.red_h1_min <= params.red_h1_max && params.red_h1_max <= 179 &&
-        params.red_h2_min >= 0 && params.red_h2_min <= params.red_h2_max && params.red_h2_max <= 179 &&
-        params.blue_h_min >= 0 && params.blue_h_min <= params.blue_h_max && params.blue_h_max <= 179 &&
-        params.saturation_min >= 0 && params.saturation_min <= 255 &&
-        params.value_min >= 0 && params.value_min <= 255 &&
-        params.min_area > 0 && params.max_area >= params.min_area &&
-        params.min_aspect_ratio > 1.0f && params.max_aspect_ratio > params.min_aspect_ratio &&
-        params.max_bar_angle_deg >= 0.0f && params.max_bar_angle_deg <= 90.0f &&
-        params.max_pair_angle_diff_deg >= 0.0f &&
-        params.max_length_ratio_diff >= 0.0f &&
-        params.max_vertical_offset_ratio >= 0.0f &&
-        params.min_center_spacing_ratio > 0.0f &&
-        params.max_center_spacing_ratio > params.min_center_spacing_ratio &&
-        params.light_length_m > 0.0f && params.light_width_m > 0.0f &&
-        params.outer_spacing_m > params.light_width_m &&
-        params.max_reprojection_error_px > 0.0f;
+    const bool valid = ::loadArmorParams("config/armor_config.yaml", params);
     if (!valid) std::cerr << "[配置] armor_config.yaml 中的识别参数缺失或无效。\n";
     return valid;
 }

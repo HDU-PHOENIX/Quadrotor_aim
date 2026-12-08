@@ -1,6 +1,7 @@
 #pragma once
 
 #include "communicate.hpp"
+#include "aim_armor.hpp"
 
 #include <chrono>
 #include <deque>
@@ -13,10 +14,8 @@ enum class FlightState {
     Takeoff,
     Search,
     Track,
-    ArmorPrepare,
-    ArmorAscent,
-    ArmorAttack,
-    ArmorRetreat,
+    ArmorAlign,
+    ArmorReady,
     Land,
     Finished,
     Failsafe,
@@ -46,7 +45,7 @@ struct StateMachineConfig {
     float target_loss_hold_seconds = 1.5f;
     // 光流/测距高度低于 10 cm 时停止下降并请求停桨。
     float landing_height_m = 0.10f;
-    // 进入 Land 后先保持高度一段时间，避免撞击后装甲板被误判为地面。
+    // 进入 Land 后先保持高度一段时间，再开始依赖光流距离判断停桨高度。
     float landing_guard_seconds = 2.0f;
     float max_forward_speed_mps = 0.12f;
     float max_lateral_speed_mps = 0.10f;
@@ -78,26 +77,7 @@ struct StateMachineConfig {
     float position_gain = 0.25f;
     float vertical_gain = 0.25f;
 
-    // Armor 攻击流程参数。速度和距离使用正值，状态机根据坐标约定设置方向。
-    bool armor_enabled = false;
-    // Armor 相对引导灯的前后距离，Armor 位于引导灯后方时填写正值。
-    float armor_forward_offset_m = 0.10f;
-    // Armor 相对引导灯的向上距离，Armor 位于引导灯上方时填写正值。
-    float armor_upward_offset_m = 0.07f;
-    // 攻击前保持稳定的时间。
-    float armor_prepare_hold_seconds = 0.50f;
-    // 攻击前从引导灯中心高度上升的高度和速度。
-    float armor_ascent_height_m = 0.25f;
-    float armor_ascent_speed_mps = 0.12f;
-    float armor_ascent_timeout_seconds = 4.5f;
-    // 俯冲撞击时的前进速度，下降速度根据起始高度和Armor高度偏移计算。
-    float armor_attack_speed_mps = 0.15f;
-    float armor_attack_duration_seconds = 0.30f;
-    float armor_attack_timeout_seconds = 4.5f;
-    float armor_retreat_distance_m = 0.40f;
-    float armor_retreat_speed_mps = 0.20f;
-    float armor_max_lateral_speed_mps = 0.03f;
-    float armor_max_yaw_radps = 0.10f;
+    ArmorAimConfig armor;
 };
 
 struct StateMachineDiagnostics {
@@ -110,13 +90,7 @@ struct StateMachineDiagnostics {
     bool shape_probe_active = false;
     bool landing_conditions_met = false;
     int shape_probe_direction = 1;
-    bool armor_active = false;
-    bool armor_ascent_active = false;
-    bool armor_retreat_active = false;
-    float armor_target_y_m = 0.0f;
-    float armor_ascent_elapsed_seconds = 0.0f;
-    float armor_ascent_progress_m = 0.0f;
-    float armor_attack_elapsed_seconds = 0.0f;
+    ArmorAimDiagnostics armor;
 };
 
 class FlightStateMachine {
@@ -133,7 +107,8 @@ public:
     // OPTICAL_FLOW_RAD.distance 进行高度保护。
     FcCommand update(const FcState& fc,
                      const VisionTarget& target,
-                     std::chrono::steady_clock::time_point now);
+                     std::chrono::steady_clock::time_point now,
+                     const ArmorTarget& armor = {});
 
 private:
     void changeState(FlightState next, std::chrono::steady_clock::time_point now);
@@ -142,12 +117,12 @@ private:
     FcCommand zeroCommand() const;
 
     StateMachineConfig config_;
+    ArmorAiming armor_aiming_;
     FlightState state_ = FlightState::Takeoff;
     std::chrono::steady_clock::time_point state_started_{};
     std::chrono::steady_clock::time_point target_hold_started_{};
     std::chrono::steady_clock::time_point last_target_seen_{};
     std::chrono::steady_clock::time_point front_stable_started_{};
-    std::chrono::steady_clock::time_point armor_prepare_started_{};
     std::chrono::steady_clock::time_point shape_degradation_started_{};
     std::chrono::steady_clock::time_point ratio_window_evaluated_{};
     std::deque<std::pair<std::chrono::steady_clock::time_point, float>> ellipse_ratio_samples_;
@@ -163,9 +138,6 @@ private:
     bool front_alignment_complete_ = false;
     bool lateral_filter_initialized_ = false;
     bool distance_filter_initialized_ = false;
-    float armor_target_y_m_ = 0.0f;
-    float armor_ascent_start_height_m_ = 0.0f;
-    bool armor_ascent_start_height_valid_ = false;
     VisionTarget last_target_{};
     StateMachineDiagnostics diagnostics_{};
 };

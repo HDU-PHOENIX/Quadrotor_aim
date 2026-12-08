@@ -28,6 +28,8 @@ constexpr int kOutputHeight = 180;
 struct TestConfig {
     StateMachineConfig flight;
     LightDetectorParams light;
+    ArmorParams armor;
+    cv::Mat dist_coeffs;
     float light_diameter_m = 0.055f;
     float focal_x_px = 0.0f;
     float focal_y_px = 0.0f;
@@ -99,22 +101,8 @@ bool loadConfig(TestConfig& config, cv::Mat& camera_matrix) {
     fly["track_hold_integral_gain"] >> config.flight.track_hold_integral_gain;
     fly["track_hold_integral_limit_mps"] >> config.flight.track_hold_integral_limit_mps;
     fly["vertical_gain"] >> config.flight.vertical_gain;
-    float armor_enabled = 0.0f;
-    fly["armor_enabled"] >> armor_enabled;
-    config.flight.armor_enabled = armor_enabled > 0.5f;
-    fly["armor_forward_offset_m"] >> config.flight.armor_forward_offset_m;
-    fly["armor_upward_offset_m"] >> config.flight.armor_upward_offset_m;
-    fly["armor_prepare_hold_seconds"] >> config.flight.armor_prepare_hold_seconds;
-    fly["armor_ascent_height_m"] >> config.flight.armor_ascent_height_m;
-    fly["armor_ascent_speed_mps"] >> config.flight.armor_ascent_speed_mps;
-    fly["armor_ascent_timeout_seconds"] >> config.flight.armor_ascent_timeout_seconds;
-    fly["armor_attack_speed_mps"] >> config.flight.armor_attack_speed_mps;
-    fly["armor_attack_duration_seconds"] >> config.flight.armor_attack_duration_seconds;
-    fly["armor_attack_timeout_seconds"] >> config.flight.armor_attack_timeout_seconds;
-    fly["armor_retreat_distance_m"] >> config.flight.armor_retreat_distance_m;
-    fly["armor_retreat_speed_mps"] >> config.flight.armor_retreat_speed_mps;
-    fly["armor_max_lateral_speed_mps"] >> config.flight.armor_max_lateral_speed_mps;
-    fly["armor_max_yaw_radps"] >> config.flight.armor_max_yaw_radps;
+    if (!loadArmorAimConfig(fly, config.flight.armor) ||
+        !loadArmorParams("config/armor_config.yaml", config.armor)) return false;
     fly["light_diameter_m"] >> config.light_diameter_m;
     camera["green_hue_min"] >> config.light.green_hue_min;
     camera["green_hue_max"] >> config.light.green_hue_max;
@@ -125,9 +113,7 @@ bool loadConfig(TestConfig& config, cv::Mat& camera_matrix) {
     camera["light_max_area"] >> config.light.max_area;
     camera["light_min_circularity"] >> config.light.min_circularity;
     camera["light_max_aspect_ratio_diff"] >> config.light.max_aspect_ratio_diff;
-    cv::Mat dist_coeffs;
-    camera["dist_coeffs"] >> dist_coeffs;
-    if (dist_coeffs.empty()) return false;
+    if (!readDistortionCoefficients(camera, config.dist_coeffs)) return false;
     if (!readScaledCameraMatrix(camera, cv::Size(kOutputWidth, kOutputHeight), camera_matrix)) return false;
     config.focal_x_px = static_cast<float>(camera_matrix.at<double>(0, 0));
     config.focal_y_px = static_cast<float>(camera_matrix.at<double>(1, 1));
@@ -283,9 +269,21 @@ int main(int argc, char** argv) {
             fc.sendCommand(FcCommand{});
             break;
         }
-        const LightResult detection = detectLight(frame, config.light, config.light_diameter_m,
-                                                  config.focal_x_px);
+        LightResult detection;
+        if (state_machine.state() == FlightState::Takeoff ||
+            state_machine.state() == FlightState::Search ||
+            state_machine.state() == FlightState::Track) {
+            detection = detectLight(frame, config.light, config.light_diameter_m,
+                                    config.focal_x_px);
+        }
         const VisionTarget target = makeTarget(detection, config);
+        ArmorTarget armor_target;
+        if (state_machine.state() == FlightState::ArmorAlign ||
+            state_machine.state() == FlightState::ArmorReady) {
+            armor_target = makeArmorTarget(
+                detectArmor(frame, config.armor, camera_matrix, config.dist_coeffs),
+                frame.size(), camera_matrix);
+        }
 
         const FcState flight_state = fc.readState();
         if (normal_mode && (!flight_state.heartbeat_valid ||
@@ -297,7 +295,7 @@ int main(int argc, char** argv) {
             fc.sendCommand(FcCommand{});
             break;
         }
-        const FcCommand command = state_machine.update(flight_state, target, now);
+        const FcCommand command = state_machine.update(flight_state, target, now, armor_target);
         fc.sendCommand(command);
         ++fps_frames;
 
@@ -329,16 +327,11 @@ int main(int argc, char** argv) {
                       << " 视觉FPS=" << fps
                       << " 灯识别=" << target.valid
                       << " 轴比=" << (target.valid ? target.ellipse_axis_ratio : 0.0f)
-                      << " Armor 攻击=" << (state_machine.diagnostics().armor_active ? "进行中" : "未进行")
-                      << " 预升=" << (state_machine.diagnostics().armor_ascent_active ? "进行中" : "未进行")
-                      << " 预升时间=" << state_machine.diagnostics().armor_ascent_elapsed_seconds
-                      << " 秒"
-                      << " 已升高度=" << state_machine.diagnostics().armor_ascent_progress_m
-                      << " 米"
-                      << " 攻击时间=" << state_machine.diagnostics().armor_attack_elapsed_seconds
-                      << " 秒"
-                      << " 后退保护="
-                      << (state_machine.diagnostics().armor_retreat_active ? "进行中" : "未进行")
+                      << " Armor识别=" << armor_target.valid
+                      << " Armor中心偏差(px)=" << armor_target.error_x_px << "/" << armor_target.error_y_px
+                      << " Armor稳定时间=" << state_machine.diagnostics().armor.stable_seconds
+                      << " Armor调整时间=" << state_machine.diagnostics().armor.elapsed_seconds
+                      << " Armor丢失时间=" << state_machine.diagnostics().armor.loss_seconds
                       << " 绿色占比=" << detection.green_ratio
                       << " 圆度=" << detection.circularity
                       << " 外接框=" << detection.bounding_box.width << "x" << detection.bounding_box.height

@@ -34,6 +34,9 @@ struct RuntimeConfig {
     CommunicateConfig communication;
     StateMachineConfig flight;
     LightDetectorParams light;
+    ArmorParams armor;
+    cv::Mat camera_matrix;
+    cv::Mat dist_coeffs;
     int preflight_stable_seconds = 5;
     float light_diameter_m = 0.055f;
     float focal_x_px = 0.0f;
@@ -53,6 +56,7 @@ bool readNumber(const cv::FileStorage& file, const char* key, float& value) {
 }
 
 bool loadConfig(const std::string& fly_path, const std::string& camera_path,
+                const std::string& armor_path,
                 RuntimeConfig& config) {
     cv::FileStorage fly(fly_path, cv::FileStorage::READ);
     if (!fly.isOpened()) {
@@ -149,34 +153,11 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         config.flight.track_hold_integral_limit_mps = StateMachineConfig{}.track_hold_integral_limit_mps;
     }
     ok &= readNumber(fly, "vertical_gain", config.flight.vertical_gain);
-    float armor_enabled = 0.0f;
-    if (!readNumber(fly, "armor_enabled", armor_enabled)) {
-        armor_enabled = config.flight.armor_enabled ? 1.0f : 0.0f;
+    if (!loadArmorAimConfig(fly, config.flight.armor) ||
+        !loadArmorParams(armor_path, config.armor)) {
+        std::cerr << "[配置] Armor 中心调整参数或灯条检测参数无效。\n";
+        return false;
     }
-    config.flight.armor_enabled = armor_enabled > 0.5f;
-    ok &= readNumber(fly, "armor_forward_offset_m", config.flight.armor_forward_offset_m);
-    ok &= readNumber(fly, "armor_upward_offset_m", config.flight.armor_upward_offset_m);
-    ok &= readNumber(fly, "armor_prepare_hold_seconds",
-                     config.flight.armor_prepare_hold_seconds);
-    ok &= readNumber(fly, "armor_ascent_height_m",
-                     config.flight.armor_ascent_height_m);
-    ok &= readNumber(fly, "armor_ascent_speed_mps",
-                     config.flight.armor_ascent_speed_mps);
-    ok &= readNumber(fly, "armor_ascent_timeout_seconds",
-                     config.flight.armor_ascent_timeout_seconds);
-    ok &= readNumber(fly, "armor_attack_speed_mps",
-                     config.flight.armor_attack_speed_mps);
-    ok &= readNumber(fly, "armor_attack_duration_seconds",
-                     config.flight.armor_attack_duration_seconds);
-    ok &= readNumber(fly, "armor_attack_timeout_seconds",
-                     config.flight.armor_attack_timeout_seconds);
-    ok &= readNumber(fly, "armor_retreat_distance_m",
-                     config.flight.armor_retreat_distance_m);
-    ok &= readNumber(fly, "armor_retreat_speed_mps",
-                     config.flight.armor_retreat_speed_mps);
-    ok &= readNumber(fly, "armor_max_lateral_speed_mps",
-                     config.flight.armor_max_lateral_speed_mps);
-    ok &= readNumber(fly, "armor_max_yaw_radps", config.flight.armor_max_yaw_radps);
     ok &= readNumber(fly, "light_diameter_m", config.light_diameter_m);
     ok &= readNumber(fly, "log_interval_seconds", config.log_interval_seconds);
 
@@ -188,6 +169,11 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     cv::Mat matrix;
     if (!readScaledCameraMatrix(camera, cv::Size(kImageWidth, kImageHeight), matrix)) {
         std::cerr << "[配置] 相机内参或其对应的标定分辨率无效。\n";
+        return false;
+    }
+    config.camera_matrix = matrix;
+    if (!readDistortionCoefficients(camera, config.dist_coeffs)) {
+        std::cerr << "[配置] 相机畸变系数无效。\n";
         return false;
     }
     config.focal_x_px = static_cast<float>(matrix.at<double>(0, 0));
@@ -213,8 +199,7 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     camera["min_green_ratio"] >> config.light.min_green_ratio;
 
     const auto positive = [](float v) { return std::isfinite(v) && v > 0.0f; };
-    if (!ok || !std::isfinite(armor_enabled) ||
-        (armor_enabled != 0.0f && armor_enabled != 1.0f) ||
+    if (!ok ||
         !positive(config.flight.takeoff_height_m) ||
         !positive(config.flight.takeoff_speed_mps) || !positive(config.flight.search_height_m) ||
         !positive(config.flight.search_timeout_seconds) ||
@@ -268,35 +253,6 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         std::cerr << "[配置] 飞行参数缺失或超出有效范围，请检查 fly_config.yaml。\n";
         return false;
     }
-    if (!positive(config.flight.armor_forward_offset_m) ||
-        !positive(config.flight.armor_upward_offset_m) ||
-        !positive(config.flight.armor_prepare_hold_seconds) ||
-        !positive(config.flight.armor_ascent_height_m) ||
-        !positive(config.flight.armor_ascent_speed_mps) ||
-        !positive(config.flight.armor_ascent_timeout_seconds) ||
-        !positive(config.flight.armor_attack_speed_mps) ||
-        !positive(config.flight.armor_attack_duration_seconds) ||
-        !positive(config.flight.armor_attack_timeout_seconds) ||
-        !positive(config.flight.armor_retreat_distance_m) ||
-        !positive(config.flight.armor_retreat_speed_mps) ||
-        !positive(config.flight.armor_max_lateral_speed_mps) ||
-        !positive(config.flight.armor_max_yaw_radps)) {
-        std::cerr << "[配置] Armor 攻击参数缺失或超出有效范围，请检查 fly_config.yaml。\n";
-        return false;
-    }
-    if (config.flight.armor_enabled &&
-        config.flight.armor_ascent_height_m <= config.flight.armor_upward_offset_m) {
-        std::cerr << "[配置] armor_ascent_height_m 必须大于 armor_upward_offset_m，确保撞击轨迹向下。\n";
-        return false;
-    }
-    const float armor_ascent_required_seconds = config.flight.armor_ascent_height_m /
-                                                config.flight.armor_ascent_speed_mps;
-    if (config.flight.armor_enabled &&
-        config.flight.armor_ascent_timeout_seconds < armor_ascent_required_seconds) {
-        std::cerr << "[配置] armor_ascent_timeout_seconds 小于按设定上升速度达到目标高度所需的时间："
-                  << armor_ascent_required_seconds << " 秒。\n";
-        return false;
-    }
     config.communication.enable_motion = true;
     return true;
 }
@@ -335,6 +291,7 @@ VisionTarget makeTarget(const LightResult& light, const RuntimeConfig& config) {
 
 cv::Mat makeRecordingFrame(const cv::Mat& source,
                            const LightResult& light,
+                           const ArmorResult& armor,
                            const VisionTarget& target,
                            const FcState& flight,
                            const FcCommand& command,
@@ -346,6 +303,16 @@ cv::Mat makeRecordingFrame(const cv::Mat& source,
         cv::drawMarker(annotated, light.center, cv::Scalar(0, 0, 255),
                        cv::MARKER_CROSS, 13, 2);
     }
+    if (armor.found && armor.corners.size() == 4) {
+        for (std::size_t i = 0; i < armor.corners.size(); ++i) {
+            cv::line(annotated, armor.corners[i], armor.corners[(i + 1) % 4],
+                     cv::Scalar(255, 255, 0), 1, cv::LINE_AA);
+        }
+        cv::drawMarker(annotated, armor.pixel_center, cv::Scalar(0, 0, 255),
+                       cv::MARKER_CROSS, 9, 1);
+        cv::drawMarker(annotated, cv::Point(annotated.cols / 2, annotated.rows / 2),
+                       cv::Scalar(255, 255, 255), cv::MARKER_CROSS, 7, 1);
+    }
     if (!draw_overlay) return annotated;
 
     const float height = flight.height_valid
@@ -356,16 +323,28 @@ cv::Mat makeRecordingFrame(const cv::Mat& source,
     const StateMachineDiagnostics& diagnostics = state_machine.diagnostics();
     std::ostringstream text;
     text << std::fixed << std::setprecision(2);
+    const bool armor_stage = state_machine.state() == FlightState::ArmorAlign ||
+                             state_machine.state() == FlightState::ArmorReady;
     const std::string state_line = std::string("State: ") + state_machine.stateName() +
-                                   (target.valid ? "  LIGHT: FOUND" : "  LIGHT: LOST");
-    text << "Distance: " << (target.valid ? target.z_m : -1.0f)
-         << "m  Axis: " << (target.valid ? target.ellipse_axis_ratio : 0.0f);
+        (armor_stage ? (armor.pose_valid ? " ARMOR: FOUND" : " ARMOR: LOST")
+                     : (target.valid ? " LIGHT: FOUND" : " LIGHT: LOST"));
+    if (armor_stage) {
+        text << "Z: " << (armor.pose_valid ? armor.tvec[2] : -1.0) << "m";
+    } else {
+        text << "Distance: " << (target.valid ? target.z_m : -1.0f)
+             << "m Axis: " << (target.valid ? target.ellipse_axis_ratio : 0.0f);
+    }
     const std::string target_line = text.str();
     text.str("");
     text.clear();
-    text << std::fixed << std::setprecision(2)
-         << "Offset X/Y: " << (target.valid ? target.x_m : 0.0f) << "/"
-         << (target.valid ? target.y_m : 0.0f) << "m  Height: " << height << "m";
+    if (armor_stage) {
+        text << "Offset: " << (armor.found ? armor.pixel_center.x - source.cols * 0.5f : 0.0f)
+             << "/" << (armor.found ? armor.pixel_center.y - source.rows * 0.5f : 0.0f)
+             << "px Height: " << height << "m";
+    } else {
+        text << "Offset X/Y: " << (target.valid ? target.x_m : 0.0f) << "/"
+             << (target.valid ? target.y_m : 0.0f) << "m Height: " << height << "m";
+    }
     const std::string position_line = text.str();
     text.str("");
     text.clear();
@@ -378,6 +357,13 @@ cv::Mat makeRecordingFrame(const cv::Mat& source,
     text << std::fixed << std::setprecision(2)
          << "Shape avg/required: " << diagnostics.average_shape_ratio << "/"
          << diagnostics.required_shape_ratio;
+    if (armor_stage) {
+        text.str("");
+        text.clear();
+        text << "Armor dx/dy: " << diagnostics.armor.filtered_x_px << "/"
+             << diagnostics.armor.filtered_y_px << "px Hold: "
+             << diagnostics.armor.stable_seconds << "s";
+    }
     const std::string shape_line = text.str();
 
     cv::Mat overlay = annotated.clone();
@@ -423,28 +409,24 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 两个配置文件共用指定目录；保留 --config 单独覆盖飞行配置的旧用法。
+    // 所有配置文件共用指定目录；--config 可以单独指定飞行配置。
     const std::string config_prefix = config_dir.back() == '/' ? config_dir : config_dir + '/';
     if (config_path.empty()) config_path = config_prefix + "fly_config.yaml";
     const std::string camera_config_path = config_prefix + "camera_config.yaml";
+    const std::string armor_config_path = config_prefix + "armor_config.yaml";
 
     RuntimeConfig config;
-    if (!loadConfig(config_path, camera_config_path, config)) return 2;
+    if (!loadConfig(config_path, camera_config_path, armor_config_path, config)) return 2;
     std::signal(SIGINT, handleSignal);
     std::signal(SIGTERM, handleSignal);
     std::cout << "[主程序] " << (normal_mode ? "正常模式" : "测试模式（不切模式、不解锁、不停桨）") << '\n'
               << "[主程序] 目标距离=" << config.flight.target_distance_m << " 米，灯外径="
               << config.light_diameter_m << " 米，停桨高度=" << config.flight.landing_height_m << " 米。\n";
-    std::cout << "[主程序] Armor 攻击流程=" << (config.flight.armor_enabled ? "启用" : "关闭")
-              << "，预升高度=" << config.flight.armor_ascent_height_m
-              << " 米，预升速度=" << config.flight.armor_ascent_speed_mps
-              << " 米/秒，俯冲速度=" << config.flight.armor_attack_speed_mps
-              << " 米/秒，攻击持续时间="
-              << config.flight.armor_attack_duration_seconds
-              << " 秒，最长保护时间=" << config.flight.armor_attack_timeout_seconds
-              << " 秒，计划攻击距离="
-              << config.flight.target_distance_m + config.flight.armor_forward_offset_m
-              << " 米。\n";
+    std::cout << "[主程序] 引导灯到位后识别 Armor，中心容差="
+              << config.flight.armor.center_tolerance_px << " 像素，稳定时间="
+              << config.flight.armor.hold_seconds << " 秒，调整超时="
+              << config.flight.armor.timeout_seconds << " 秒，完成后进入 ARMOR_READY。\n"
+              << "[配置] 灯条配置=" << armor_config_path << "\n";
 
     Camera camera;
     if (!camera.open(0, kSensorWidth, kSensorHeight, kSensorFps, kImageWidth, kImageHeight)) {
@@ -516,9 +498,21 @@ int main(int argc, char** argv) {
         }
         resized = frame;
 
-        const LightResult light = light_tracker.detect(resized, config.light, config.light_diameter_m,
-                                                       config.focal_x_px);
+        LightResult light;
+        if (state_machine.state() == FlightState::Takeoff ||
+            state_machine.state() == FlightState::Search ||
+            state_machine.state() == FlightState::Track) {
+            light = light_tracker.detect(resized, config.light, config.light_diameter_m,
+                                         config.focal_x_px);
+        }
         const VisionTarget target = makeTarget(light, config);
+        ArmorResult armor_result;
+        ArmorTarget armor_target;
+        if (state_machine.state() == FlightState::ArmorAlign ||
+            state_machine.state() == FlightState::ArmorReady) {
+            armor_result = detectArmor(frame, config.armor, config.camera_matrix, config.dist_coeffs);
+            armor_target = makeArmorTarget(armor_result, frame.size(), config.camera_matrix);
+        }
         const FcState flight = fc.readState();
         if (normal_mode && (!flight.heartbeat_valid || !flight.offboard_mode || !flight.armed)) {
             std::cerr << "[飞控] 心跳、Offboard 或解锁状态异常，立即发送零速度。\n";
@@ -527,10 +521,10 @@ int main(int argc, char** argv) {
         }
         const auto now = std::chrono::steady_clock::now();
         ++fps_frame_count;
-        const FcCommand command = state_machine.update(flight, target, now);
+        const FcCommand command = state_machine.update(flight, target, now, armor_target);
         fc.sendCommand(command);
         if (config.record_video) {
-            const cv::Mat annotated = makeRecordingFrame(frame, light, target, flight,
+            const cv::Mat annotated = makeRecordingFrame(frame, light, armor_result, target, flight,
                                                          command, state_machine,
                                                          config.record_overlay);
             recorder.submit(annotated);
@@ -564,14 +558,24 @@ int main(int argc, char** argv) {
                       << " 正面观察=" << (diagnostics.front_alignment_active ? "进行中" : "未进行")
                       << " 正面完成=" << (diagnostics.front_alignment_complete ? "是" : "否")
                       << " 正面稳定=" << diagnostics.front_stable_elapsed_seconds << " 秒"
-                      << " 降落条件=" << (diagnostics.landing_conditions_met ? "满足" : "不满足")
-                      << " 降落稳定=" << diagnostics.target_stable_elapsed_seconds << " 秒"
+                      << " 到位条件=" << (diagnostics.landing_conditions_met ? "满足" : "不满足")
+                      << " 到位稳定=" << diagnostics.target_stable_elapsed_seconds << " 秒"
                       << " 圆弧探测=" << (diagnostics.shape_probe_active ? "进行中" : "未进行")
                       << " 圆弧方向=" << (diagnostics.shape_probe_direction > 0 ? "左" : "右")
-                      << " Armor 攻击=" << (diagnostics.armor_active ? "进行中" : "未进行")
-                      << " Armor 目标灯高差=" << diagnostics.armor_target_y_m << " 米"
-                      << " 攻击时间=" << diagnostics.armor_attack_elapsed_seconds << " 秒"
-                      << " 后退保护=" << (diagnostics.armor_retreat_active ? "进行中" : "未进行")
+                      << " Armor灯条=" << (armor_result.found ? "已识别" : "未识别")
+                      << " ArmorPnP=" << (armor_target.valid ? "有效" : "无效")
+                      << " Armor距离=" << (armor_target.valid ? armor_target.distance_m : -1.0f)
+                      << " Armor重投影误差=" << (armor_result.found ? armor_result.reproj_err : -1.0)
+                      << " Armor中心偏差(px)=" << armor_target.error_x_px << "/" << armor_target.error_y_px
+                      << " Armor滤波偏差(px)=" << diagnostics.armor.filtered_x_px << "/"
+                      << diagnostics.armor.filtered_y_px
+                      << " Armor中心满足=" << diagnostics.armor.centered
+                      << " Armor稳定时间=" << diagnostics.armor.stable_seconds
+                      << " Armor调整时间=" << diagnostics.armor.elapsed_seconds
+                      << " Armor丢失时间=" << diagnostics.armor.loss_seconds
+                      << " Armor调整超时=" << diagnostics.armor.timed_out
+                      << " Armor丢失超时=" << diagnostics.armor.target_lost
+                      << " Armor准备完成=" << (state_machine.state() == FlightState::ArmorReady)
                       << " 指令(vx/vy/vz/yaw)=" << command.vx << "/" << command.vy << "/"
                       << command.vz << "/" << command.vyaw << '\n';
             fps_frame_count = 0;

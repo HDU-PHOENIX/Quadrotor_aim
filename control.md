@@ -148,13 +148,13 @@ track_yaw_max_radps: 0.25
 
 圆弧探测期间前进速度仍按距离误差持续计算，状态机没有把前进运动与横向探测拆成两个串行阶段。实际偏航前馈由目标的横向/前向相对坐标以及 `vx`、`vy` 计算，所以仅提高 `shape_probe_yaw_radps` 不保证整段轨迹的横向位移或绕行角速度按相同比例增长。横向速度和偏航速度都提高后，飞行器的横向加速度、偏航响应延迟、目标检测波动和速度限幅也会共同影响实际轨迹。
 
-## 正面观察、稳定与降落条件
+## 正面观察与引导灯到位条件
 
 当目标距离大于等于 `front_observe_distance_m` 时进入远距离正面观察范围。正面观察要求的椭圆轴比会随距离逐步从 `front_observe_far_ellipse_ratio` 提升到 `track_min_ellipse_ratio`。正面观察期间，`vx` 受 `front_observe_forward_speed_mps` 限制；若椭圆轴比不足且圆弧探测条件满足，状态机会同时输出前进、横向探测和偏航指令。
 
 满足椭圆轴比要求并且目标中心误差处于 `lateral_tolerance_m`、`vertical_tolerance_m` 范围内后，连续保持 `front_stable_seconds`，正面观察阶段完成。完成后若椭圆轴比或目标中心误差持续恶化，状态机会重新开始调整。
 
-进入降落稳定计时需要同时满足：
+进入引导灯到位稳定计时需要同时满足：
 
 - 距离误差在 `target_distance_tolerance_m` 范围内。
 - 横向误差在 `lateral_tolerance_m` 范围内。
@@ -163,80 +163,42 @@ track_yaw_max_radps: 0.25
 - 正面观察阶段已经完成。
 - 目标持续有效，并保持以上条件达到 `target_hold_seconds`。
 
-稳定计时期间只要条件不满足或目标识别失效，计时就会清零。达到稳定时间后进入 `LAND`，下降到 `landing_stop_height_m` 后由主程序发送强制停桨指令。
+稳定计时期间只要条件不满足或目标识别失效，计时就会清零。达到稳定时间后进入 `ARMOR_ALIGN`，切换当帧四个速度分量均设为零。
 
-## Armor 攻击流程
-
-当 `armor_enabled` 为 `1` 时，`TRACK` 到达目标距离并连续稳定 `hold_seconds` 后进入 Armor 攻击流程：
+## Armor 中心调整
 
 ```mermaid
 flowchart LR
-    TRACK --> ARMOR_PREPARE --> ARMOR_ASCENT --> ARMOR_ATTACK --> ARMOR_RETREAT --> LAND
+    TRACK -->|引导灯到位并稳定| ARMOR_ALIGN
+    ARMOR_ALIGN -->|中心重合并稳定| ARMOR_READY
+    ARMOR_ALIGN -->|丢失超时或调整超时| LAND
 ```
 
-状态机使用相机坐标约定：`x_m` 向右、`y_m` 向下、`z_m` 向前；速度指令中 `vx < 0` 表示向前，`vy < 0` 表示向右，`vz > 0` 表示向下。
+### 检测阶段
 
-### `ARMOR_PREPARE`
+`TRACK` 仅运行引导灯检测。`ARMOR_ALIGN` 和 `ARMOR_READY` 仅运行 Armor 灯条检测，读取 `armor_config.yaml` 的颜色、轮廓、灯条配对和 PnP 参数。
 
-状态机继续保持引导灯的目标距离、横向位置和垂直位置，并修正偏航方向。位置条件连续满足
-`armor_prepare_hold_seconds` 后进入 `ARMOR_ASCENT`。目标丢失超过
-`target_loss_hold_seconds` 后进入 `ARMOR_RETREAT`。
+PnP 模型采用两条灯条的中心线端点，外侧间距减去单条宽度得到中心线间距。模型原点投影后的像素作为 Armor 中心。目标像素使用相机画面的几何中心，当前处理尺寸 `320x180` 时为 `(160, 90)`。
 
-稳定保持完成后，状态机进入 `ARMOR_ASCENT`，从引导灯中心高度按
-`armor_ascent_speed_mps` 上升；使用水平状态下的光流高度增量确认上升
-`armor_ascent_height_m` 后开始俯冲。超过 `armor_ascent_timeout_seconds` 仍未达到高度时，状态机立即进入后退阶段。
-
-### `ARMOR_ASCENT`
-
-预升阶段只发送垂直上升速度，并使用尚未倾斜时的光流高度增量确认爬升距离。
-
-### `ARMOR_ATTACK`
-
-Armor 位于引导灯后方和上方时，配置目标偏移：
+### 修正速度
 
 ```text
-armor_target_y_m = armor_upward_offset_m
+error_x_px = armor_center_x - image_width / 2
+error_y_px = armor_center_y - image_height / 2
+error_x_m = error_x_px * pnp_depth_m / fx
+error_y_m = error_y_px * pnp_depth_m / fy
+vy = -armor_center_gain * error_x_m
+vz = armor_center_gain * error_y_m
+vx = 0
+vyaw = 0
 ```
 
-预升后相对 Armor 中心需要下降的距离为：
+像素偏差使用时间常数为 `armor_center_filter_seconds` 的 EMA 滤波。修正幅度同时受当前与滤波偏差限制，跨过中心后立即采用当前偏差方向。左右和垂直速度分别受 `armor_lateral_speed_mps` 和 `armor_vertical_speed_mps` 限制。
 
-```text
-descent_distance_m = armor_ascent_height_m - armor_upward_offset_m
-```
+原始水平偏差进入 `armor_center_tolerance_px` 后，横向速度立即为零；原始垂直偏差进入容差后，垂直速度立即为零。原始和滤波偏差均满足两个方向的容差时，连续累计 `armor_center_hold_seconds` 后进入 `ARMOR_READY`。
 
-攻击从引导灯前方 `target_distance_m` 处开始，计划前进距离为
-`target_distance_m + armor_forward_offset_m`。状态机按
-`armor_attack_duration_seconds` 控制攻击持续时间；达到该时间后进入
-`ARMOR_RETREAT`。`armor_attack_timeout_seconds` 作为最长时间保护，防止攻击
-阶段持续过久。程序没有传感器反馈确认实际撞击结果。
+### 丢失与完成状态
 
-俯冲阶段同时发送前进和下降速度：
+灯条识别或 PnP 无效时，当帧四个速度分量为零，稳定计时清空。重新获得有效目标后重新计时。连续丢失达到 `armor_loss_timeout_seconds`，或调整累计时间达到 `armor_align_timeout_seconds`，进入原有 `LAND` 保护流程。
 
-```text
-attack_distance_m = target_distance_m + armor_forward_offset_m
-vx = -armor_attack_speed_mps
-vz = armor_attack_speed_mps * descent_distance_m / attack_distance_m
-```
-
-因此，速度倾角由预升后至 Armor 的垂直距离与水平距离共同决定。配置必须满足
-`armor_ascent_height_m > armor_upward_offset_m`。攻击阶段不根据光流高度或视觉误差改变速度，也不计算框体倾角或执行到达 Armor 后的继续前进动作。
-
-### `ARMOR_RETREAT`
-
-状态机发送正方向 `vx = armor_retreat_speed_mps`，向后移动
-`armor_retreat_distance_m` 后进入 `LAND`。`LAND` 使用光流距离判断最后高度，达到
-`landing_stop_height_m` 后由正常模式发送强制停桨命令。
-
-### 配置参数
-
-- `armor_enabled`：是否启用 Armor 攻击流程。
-- `armor_forward_offset_m`：Armor 中心相对引导灯中心的前后距离，并参与计算攻击所需前进距离。
-- `armor_upward_offset_m`：Armor 中心相对引导灯中心的向上距离。
-- `armor_prepare_hold_seconds`：攻击前稳定保持时间。
-- `armor_ascent_height_m`、`armor_ascent_speed_mps`：预升高度和上升速度。
-- `armor_ascent_timeout_seconds`：未达到预升高度时的最长等待时间，超时后进入后退阶段。
-- `armor_attack_speed_mps`：俯冲撞击时的前进速度；下降速度按几何距离比例计算。
-- `armor_attack_duration_seconds`：俯冲阶段的设定持续时间，由用户依据实际飞行情况配置。
-- `armor_attack_timeout_seconds`：俯冲阶段的最长保护时间，达到后进入后退阶段。
-- `armor_retreat_distance_m`、`armor_retreat_speed_mps`：攻击结束后的后退距离和速度。
-- `armor_max_lateral_speed_mps`、`armor_max_yaw_radps`：攻击准备阶段的左右修正速度和偏航速度上限。
+`ARMOR_READY` 为后续预留状态，持续发送零速度，正常飞行情况下保持该状态。飞控心跳或光流有效性检查持续执行，失效时进入 `FAILSAFE`。零速度指令的实际悬停效果依赖飞控的位置保持能力。

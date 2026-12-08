@@ -49,6 +49,8 @@ struct ArmorResult {
     double reproj_err = 0.0;
 };
 
+bool loadArmorParams(const std::string& path, ArmorParams& params);
+
 ArmorResult detectArmor(const cv::Mat& image,
                         const ArmorParams& params,
                         const cv::Mat& camera_matrix,

@@ -42,7 +42,7 @@ lateral_tolerance_m: 0.03
 height_tolerance_m: 0.03                                                             
 # 引导灯上下方向的位置允许误差，单位：米                                             
 vertical_tolerance_m: 0.05                                                           
-# 进入降落稳定计时允许的引导灯上下方向偏差，独立于跟踪控制容差，单位：米             
+# 引导灯到位稳定计时允许的上下方向偏差，独立于跟踪控制容差，单位：米
 landing_vertical_tolerance_m: 0.15                                                   
 # 到达目标位置后需连续稳定的时间，满足后进入降落阶段，单位：秒                       
 target_hold_seconds: 0.10                                                            
@@ -98,34 +98,22 @@ track_hold_integral_limit_mps: 0.04
 # 跟踪垂直误差的控制增益                                                             
 vertical_gain: 0.35
 
-# 是否启用识别引导灯后的 Armor 攻击流程，1 表示启用，0 表示稳定后直接降落            
-armor_enabled: 1                                                                     
-# Armor 中心相对引导灯中心的前后距离，Armor 位于引导灯后方时填写正值，单位：米       
-armor_forward_offset_m: 0.20                                                         
-# Armor 中心相对引导灯中心的向上距离，Armor 位于引导灯上方时填写正值，单位：米       
-armor_upward_offset_m: 0.30                                                          
-# 攻击前保持引导灯位置稳定的时间，单位：秒                                           
-armor_prepare_hold_seconds: 0.10                                                     
-# 进入撞击流程后从引导灯中心高度上升的高度，单位：米                                 
-armor_ascent_height_m: 0.60                                                         
-# 攻击前垂直上升速度，单位：米/秒                                                    
-armor_ascent_speed_mps: 0.30                                                         
-# 达不到预升高度时结束攻击并进入后退，单位：秒                                       
-armor_ascent_timeout_seconds: 4.0                                                    
-# 俯冲撞击时的前进速度，下降速度按预升高度、Armor 高度和前进距离计算，单位：米/秒    
-armor_attack_speed_mps: 4.0                                                          
-# 俯冲阶段按设定速度持续前进的时间，由实际飞行测试调整，单位：秒                     
-armor_attack_duration_seconds: 0.50                                                  
-# 俯冲阶段允许持续的最长保护时间，超过后立即进入后退阶段，单位：秒                   
-armor_attack_timeout_seconds: 4.0                                                    
-# 攻击超时或目标丢失后向后移动的距离，单位：米                                       
-armor_retreat_distance_m: 0.40                                                       
-# 攻击超时或目标丢失后的后退速度，单位：米/秒                                        
-armor_retreat_speed_mps: 0.20                                                        
-# Armor 攻击阶段允许的最大左右修正速度，单位：米/秒                                  
-armor_max_lateral_speed_mps: 0.18                                                   
-# Armor 攻击阶段允许的最大偏航速度，单位：弧度/秒                                    
-armor_max_yaw_radps: 0.10                                                            
+# Armor 中心相对画面中心的水平、垂直允许偏差，单位：像素，按 320x180 图像计算
+armor_center_tolerance_px: 5.0
+# 当前偏差和滤波偏差都满足容差后，连续保持的时间；满足后进入 ARMOR_READY，单位：秒
+armor_center_hold_seconds: 0.50
+# 从进入 ARMOR_ALIGN 起允许的最长时间，超时进入降落，单位：秒
+armor_align_timeout_seconds: 12.0
+# 进入调整状态后等待识别或连续丢失有效灯条位姿的最长时间，超时进入降落，单位：秒
+armor_loss_timeout_seconds: 2.0
+# 中心偏差的 EMA 时间常数，越小响应越快，单位：秒
+armor_center_filter_seconds: 0.10
+# 根据中心偏差换算左右、垂直速度的比例增益，单位：每秒
+armor_center_gain: 0.50
+# Armor 中心调整阶段的最大左右速度，单位：米/秒
+armor_lateral_speed_mps: 0.05
+# Armor 中心调整阶段的最大上下速度，单位：米/秒
+armor_vertical_speed_mps: 0.10
                                                                                      
 # 引导灯圆形外径，用于根据成像尺寸估算距离，单位：米（55 毫米）                      
 light_diameter_m: 0.055                                                              
