@@ -128,7 +128,6 @@ int main() {
 
     StateMachineConfig config;
     config.front_stable_seconds = 0.10f;
-    config.hold_seconds = 0.10f;
     config.armor = aiming_config;
     FcState fc;
     fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;

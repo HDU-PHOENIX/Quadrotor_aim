@@ -11,7 +11,6 @@ struct ArmorAimConfig {
     float timeout_seconds = 12.0f;
     float loss_timeout_seconds = 2.0f;
     float filter_seconds = 0.10f;
-    float position_gain = 0.5f;
     float max_lateral_speed_mps = 0.05f;
     float max_vertical_speed_mps = 0.10f;
 };

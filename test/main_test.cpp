@@ -52,9 +52,8 @@ bool loadConfig(TestConfig& config, cv::Mat& camera_matrix) {
     fly["send_rate_hz"] >> config.send_rate_hz;
     fly["message_timeout_ms"] >> config.command_timeout_ms;
     fly["preflight_stable_seconds"] >> config.preflight_seconds;
-    fly["takeoff_height_m"] >> config.flight.takeoff_height_m;
+    fly["flight_height_m"] >> config.flight.flight_height_m;
     fly["takeoff_speed_mps"] >> config.flight.takeoff_speed_mps;
-    fly["search_height_m"] >> config.flight.search_height_m;
     fly["height_tolerance_m"] >> config.flight.height_tolerance_m;
     fly["search_timeout_seconds"] >> config.flight.search_timeout_seconds;
     fly["target_loss_hold_seconds"] >> config.flight.target_loss_hold_seconds;
@@ -62,18 +61,11 @@ bool loadConfig(TestConfig& config, cv::Mat& camera_matrix) {
     fly["search_yaw_speed_deg_s"] >> yaw_deg_s;
     config.flight.max_search_yaw_radps = yaw_deg_s * static_cast<float>(CV_PI / 180.0);
     fly["target_distance_m"] >> config.flight.target_distance_m;
-    fly["target_distance_tolerance_m"] >> config.flight.target_distance_tolerance_m;
-    fly["lateral_tolerance_m"] >> config.flight.lateral_tolerance_m;
-    fly["vertical_tolerance_m"] >> config.flight.vertical_tolerance_m;
-    fly["landing_vertical_tolerance_m"] >> config.flight.landing_vertical_tolerance_m;
-    fly["target_hold_seconds"] >> config.flight.hold_seconds;
     fly["forward_speed_mps"] >> config.flight.max_forward_speed_mps;
     fly["lateral_speed_mps"] >> config.flight.max_lateral_speed_mps;
     fly["vertical_speed_mps"] >> config.flight.max_vertical_speed_mps;
     fly["landing_speed_mps"] >> config.flight.landing_speed_mps;
     fly["landing_stop_height_m"] >> config.flight.landing_height_m;
-    fly["position_gain"] >> config.flight.position_gain;
-    fly["track_yaw_gain"] >> config.flight.track_yaw_gain;
     fly["track_yaw_max_radps"] >> config.flight.max_track_yaw_radps;
     fly["track_min_ellipse_ratio"] >> config.flight.preferred_ellipse_axis_ratio;
     if (!fly["front_observe_far_ellipse_ratio"].empty()) {
@@ -94,13 +86,6 @@ bool loadConfig(TestConfig& config, cv::Mat& camera_matrix) {
     fly["shape_probe_yaw_radps"] >> config.flight.shape_probe_yaw_radps;
     fly["shape_probe_interval_seconds"] >> config.flight.shape_probe_interval_seconds;
     fly["shape_probe_min_improvement"] >> config.flight.shape_probe_min_improvement;
-    fly["track_lateral_deadband_m"] >> config.flight.track_lateral_deadband_m;
-    fly["track_lateral_reverse_threshold_m"] >> config.flight.track_lateral_reverse_threshold_m;
-    fly["track_lateral_damping_seconds"] >> config.flight.track_lateral_damping_seconds;
-    fly["track_forward_damping_seconds"] >> config.flight.track_forward_damping_seconds;
-    fly["track_hold_integral_gain"] >> config.flight.track_hold_integral_gain;
-    fly["track_hold_integral_limit_mps"] >> config.flight.track_hold_integral_limit_mps;
-    fly["vertical_gain"] >> config.flight.vertical_gain;
     if (!loadArmorAimConfig(fly, config.flight.armor) ||
         !loadArmorParams("config/armor_config.yaml", config.armor)) return false;
     fly["light_diameter_m"] >> config.light_diameter_m;

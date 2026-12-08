@@ -6,12 +6,15 @@
 #include <utility>
 
 namespace {
+// Armor 中心位置控制的固定比例增益，单位：每秒。
+constexpr float kPositionGain = 0.50f;
+
 bool positive(float value) { return std::isfinite(value) && value > 0.0f; }
 
 bool validConfig(const ArmorAimConfig& config) {
     return positive(config.center_tolerance_px) && positive(config.hold_seconds) &&
            positive(config.timeout_seconds) && positive(config.loss_timeout_seconds) &&
-           positive(config.filter_seconds) && positive(config.position_gain) &&
+           positive(config.filter_seconds) &&
            positive(config.max_lateral_speed_mps) && positive(config.max_vertical_speed_mps) &&
            config.timeout_seconds > config.hold_seconds &&
            config.timeout_seconds >= config.loss_timeout_seconds;
@@ -35,7 +38,6 @@ bool loadArmorAimConfig(const cv::FileStorage& file, ArmorAimConfig& config) {
         {"armor_align_timeout_seconds", &config.timeout_seconds},
         {"armor_loss_timeout_seconds", &config.loss_timeout_seconds},
         {"armor_center_filter_seconds", &config.filter_seconds},
-        {"armor_center_gain", &config.position_gain},
         {"armor_lateral_speed_mps", &config.max_lateral_speed_mps},
         {"armor_vertical_speed_mps", &config.max_vertical_speed_mps},
     };
@@ -126,10 +128,10 @@ FcCommand ArmorAiming::update(const ArmorTarget& target,
     }
     stable_started_ = {};
     command.vy = -correction(target.error_x_px, filtered_x_px_, target.error_x_m,
-                            config_.center_tolerance_px, config_.position_gain,
+                            config_.center_tolerance_px, kPositionGain,
                             config_.max_lateral_speed_mps);
     command.vz = correction(target.error_y_px, filtered_y_px_, target.error_y_m,
-                           config_.center_tolerance_px, config_.position_gain,
+                           config_.center_tolerance_px, kPositionGain,
                            config_.max_vertical_speed_mps);
     return command;
 }

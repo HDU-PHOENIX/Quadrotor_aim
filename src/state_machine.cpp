@@ -3,6 +3,22 @@
 #include <algorithm>
 #include <cmath>
 
+namespace {
+// TRACK 阶段的位置控制增益、阻尼和误差阈值固定在程序中。
+constexpr float kTrackPositionGain = 0.55f;
+constexpr float kTrackVerticalGain = 0.35f;
+constexpr float kTrackYawGain = 0.15f;
+constexpr float kTrackLateralDeadbandM = 0.005f;
+constexpr float kTrackLateralReverseThresholdM = 0.02f;
+constexpr float kTrackLateralDampingSeconds = 0.05f;
+constexpr float kTrackForwardDampingSeconds = 0.35f;
+constexpr float kTrackHoldIntegralGain = 0.08f;
+constexpr float kTrackHoldIntegralLimitMps = 0.04f;
+constexpr float kTrackLateralToleranceM = 0.03f;
+constexpr float kTrackVerticalToleranceM = 0.05f;
+constexpr float kTrackHoldDistanceWindowM = 0.10f;
+}  // namespace
+
 FlightStateMachine::FlightStateMachine(StateMachineConfig config)
     : config_(config), armor_aiming_(config.armor) {
     reset();
@@ -11,7 +27,6 @@ FlightStateMachine::FlightStateMachine(StateMachineConfig config)
 void FlightStateMachine::reset() {
     state_ = FlightState::Takeoff;
     state_started_ = std::chrono::steady_clock::now();
-    target_hold_started_ = {};
     last_target_seen_ = {};
     front_stable_started_ = {};
     armor_aiming_.reset(state_started_);
@@ -57,7 +72,6 @@ void FlightStateMachine::changeState(FlightState next,
     if (state_ == next) return;
     state_ = next;
     state_started_ = now;
-    target_hold_started_ = {};
     if (next == FlightState::ArmorAlign) armor_aiming_.reset(now);
     if (next == FlightState::Search) {
         last_target_seen_ = {};
@@ -122,7 +136,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                 changeState(FlightState::Failsafe, now);
                 break;
             }
-            if (height + 0.05f < config_.takeoff_height_m) {
+            if (height + 0.05f < config_.flight_height_m) {
                 // 应用层约定 vz > 0 为下降，所以起飞必须是负值。
                 command.vz = -config_.takeoff_speed_mps;
             } else {
@@ -151,7 +165,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                 changeState(FlightState::Failsafe, now);
                 break;
             }
-            const float height_error = config_.search_height_m - height;
+            const float height_error = config_.flight_height_m - height;
             // 仅在高度超出容差时用 vertical_speed_mps 大小进行升降修正；
             // 容差内保持 vz 为 0，不发送垂直补偿速度。
             if (std::abs(height_error) > config_.height_tolerance_m) {
@@ -165,6 +179,14 @@ FcCommand FlightStateMachine::update(const FcState& fc,
         }
 
         case FlightState::Track: {
+            diagnostics_.armor_switch_distance_m = config_.target_distance_m;
+            // 当前有效观测进入接近范围后立即切换，距离已经过近时也执行 Armor 调整。
+            if (target.valid && std::isfinite(target.z_m) && target.z_m > 0.0f &&
+                target.z_m <= diagnostics_.armor_switch_distance_m) {
+                diagnostics_.armor_switch_distance_reached = true;
+                changeState(FlightState::ArmorAlign, now);
+                break;
+            }
             const auto previous_target_time = last_target_seen_;
             if (target.valid) {
                 const float previous_filtered_error = filtered_lateral_error_m_;
@@ -267,8 +289,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                 trend_windows_ready = recent_count >= 2 && previous_count >= 2;
             }
 
-            const float alignment_near_distance = config_.target_distance_m +
-                                                  config_.target_distance_tolerance_m;
+            const float alignment_near_distance = config_.target_distance_m;
             const float alignment_span = config_.front_observe_distance_m -
                                          alignment_near_distance;
             const float alignment_progress = std::max(
@@ -278,9 +299,9 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                 alignment_progress * (config_.preferred_ellipse_axis_ratio -
                                       config_.front_observe_far_ellipse_ratio);
             const bool center_is_stable = std::abs(active_target.x_m) <=
-                                              config_.lateral_tolerance_m &&
+                                              kTrackLateralToleranceM &&
                                           std::abs(active_target.y_m) <=
-                                              config_.vertical_tolerance_m;
+                                              kTrackVerticalToleranceM;
             if (trend_windows_ready &&
                 (ratio_window_evaluated_ == std::chrono::steady_clock::time_point{} ||
                  now - ratio_window_evaluated_ >= trend_window)) {
@@ -323,65 +344,65 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             diagnostics_.front_alignment_active = front_alignment_active;
             const float shape_scale = std::max(
                 0.25f, std::min(1.0f, average_shape_ratio / required_shape_ratio));
-            command.vx = clamp(-config_.position_gain * distance_error * shape_scale -
-                                   config_.track_forward_damping_seconds * filtered_distance_rate_mps_,
+            command.vx = clamp(-kTrackPositionGain * distance_error * shape_scale -
+                                   kTrackForwardDampingSeconds * filtered_distance_rate_mps_,
                                config_.max_forward_speed_mps);
             const float bearing_rad = std::atan2(active_target.x_m, active_target.z_m);
-            command.vyaw = clamp(-config_.track_yaw_gain * bearing_rad,
+            command.vyaw = clamp(-kTrackYawGain * bearing_rad,
                                  config_.max_track_yaw_radps);
 
             if (lateral_control_side_ == 0) {
-                if (filtered_lateral_error_m_ > config_.track_lateral_deadband_m) {
+                if (filtered_lateral_error_m_ > kTrackLateralDeadbandM) {
                     lateral_control_side_ = 1;
-                } else if (filtered_lateral_error_m_ < -config_.track_lateral_deadband_m) {
+                } else if (filtered_lateral_error_m_ < -kTrackLateralDeadbandM) {
                     lateral_control_side_ = -1;
                 }
             } else if (lateral_control_side_ > 0 &&
-                       filtered_lateral_error_m_ < -config_.track_lateral_reverse_threshold_m) {
+                       filtered_lateral_error_m_ < -kTrackLateralReverseThresholdM) {
                 lateral_control_side_ = -1;
             } else if (lateral_control_side_ < 0 &&
-                       filtered_lateral_error_m_ > config_.track_lateral_reverse_threshold_m) {
+                       filtered_lateral_error_m_ > kTrackLateralReverseThresholdM) {
                 lateral_control_side_ = 1;
             }
 
             float lateral_position_speed = 0.0f;
             if (lateral_control_side_ > 0 &&
-                filtered_lateral_error_m_ > config_.track_lateral_deadband_m) {
-                lateral_position_speed = -config_.position_gain *
-                    (filtered_lateral_error_m_ - config_.track_lateral_deadband_m);
+                filtered_lateral_error_m_ > kTrackLateralDeadbandM) {
+                lateral_position_speed = -kTrackPositionGain *
+                    (filtered_lateral_error_m_ - kTrackLateralDeadbandM);
             } else if (lateral_control_side_ < 0 &&
-                       filtered_lateral_error_m_ < -config_.track_lateral_deadband_m) {
-                lateral_position_speed = -config_.position_gain *
-                    (filtered_lateral_error_m_ + config_.track_lateral_deadband_m);
+                       filtered_lateral_error_m_ < -kTrackLateralDeadbandM) {
+                lateral_position_speed = -kTrackPositionGain *
+                    (filtered_lateral_error_m_ + kTrackLateralDeadbandM);
             }
-            const float lateral_damping_speed = -config_.track_lateral_damping_seconds *
+            const float lateral_damping_speed = -kTrackLateralDampingSeconds *
                                                 filtered_lateral_rate_mps_;
             const bool hold_region = target.valid &&
-                std::abs(distance_error) <= 2.0f * config_.target_distance_tolerance_m &&
-                std::abs(target.x_m) <= 2.0f * config_.lateral_tolerance_m &&
-                std::abs(target.y_m) <= 2.0f * config_.vertical_tolerance_m;
+                std::abs(distance_error) <= kTrackHoldDistanceWindowM &&
+                std::abs(target.x_m) <= 2.0f * kTrackLateralToleranceM &&
+                std::abs(target.y_m) <= 2.0f * kTrackVerticalToleranceM;
             if (hold_region) {
                 const float dt = std::chrono::duration<float>(now - previous_target_time).count();
                 if (dt > 0.0f && dt <= 0.5f) {
                     hold_integral_forward_ = clamp(
                         hold_integral_forward_ + distance_error * dt,
-                        config_.track_hold_integral_limit_mps / config_.track_hold_integral_gain);
+                        kTrackHoldIntegralLimitMps / kTrackHoldIntegralGain);
                     hold_integral_lateral_ = clamp(
                         hold_integral_lateral_ + filtered_lateral_error_m_ * dt,
-                        config_.track_hold_integral_limit_mps / config_.track_hold_integral_gain);
+                        kTrackHoldIntegralLimitMps / kTrackHoldIntegralGain);
                 }
             } else if (target.valid) {
                 hold_integral_forward_ = 0.0f;
                 hold_integral_lateral_ = 0.0f;
             }
-            command.vx = clamp(command.vx - config_.track_hold_integral_gain * hold_integral_forward_,
+            command.vx = clamp(command.vx - kTrackHoldIntegralGain * hold_integral_forward_,
                                config_.max_forward_speed_mps);
             // 以配置的目标距离作为前后移动的分界点。距离小于目标值时，禁止继续向前，
             // 允许输出零速度或向后速度，避免距离阻尼和积分项抵消距离误差修正。
             if (active_target.z_m < config_.target_distance_m) {
                 command.vx = std::max(0.0f, command.vx);
             }
-            const float lateral_integral_speed = -config_.track_hold_integral_gain * hold_integral_lateral_;
+            const float lateral_integral_speed = -kTrackHoldIntegralGain * hold_integral_lateral_;
             float shape_probe_speed = 0.0f;
             const bool probe_condition = target.valid && front_alignment_active &&
                 average_shape_ratio < required_shape_ratio;
@@ -438,37 +459,11 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             command.vyaw = clamp(command.vyaw + shape_yaw_feedforward,
                                  config_.max_track_yaw_radps);
             // 根据引导灯垂直误差修正高度，进入容差后停止发送垂直速度。
-            if (std::abs(active_target.y_m) > config_.vertical_tolerance_m) {
-                command.vz = clamp(config_.vertical_gain * active_target.y_m,
+            if (std::abs(active_target.y_m) > kTrackVerticalToleranceM) {
+                command.vz = clamp(kTrackVerticalGain * active_target.y_m,
                                    config_.max_vertical_speed_mps);
             } else {
                 command.vz = 0.0f;
-            }
-            const bool in_position = std::abs(distance_error) <=
-                                         config_.target_distance_tolerance_m &&
-                                     std::abs(active_target.x_m) <= config_.lateral_tolerance_m &&
-                                     std::abs(active_target.y_m) <=
-                                         config_.landing_vertical_tolerance_m &&
-                                     average_shape_ratio >= required_shape_ratio &&
-                                     front_alignment_complete_;
-            diagnostics_.landing_conditions_met = target.valid && in_position;
-            if (target.valid && in_position) {
-                if (target_hold_started_ == std::chrono::steady_clock::time_point{}) {
-                    target_hold_started_ = now;
-                } else if (now - target_hold_started_ >=
-                           std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                               std::chrono::duration<float>(config_.hold_seconds))) {
-                    diagnostics_.target_stable_elapsed_seconds =
-                        std::chrono::duration<float>(now - target_hold_started_).count();
-                    changeState(FlightState::ArmorAlign, now);
-                    command = zeroCommand();
-                    break;
-                }
-                diagnostics_.target_stable_elapsed_seconds =
-                    std::chrono::duration<float>(now - target_hold_started_).count();
-            } else {
-                // 位置稳定计时只接受实时识别，丢帧期间不累计稳定时间。
-                target_hold_started_ = {};
             }
             break;
         }

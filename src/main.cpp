@@ -87,9 +87,8 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     config.record_overlay = record_overlay > 0.5f;
 
     bool ok = true;
-    ok &= readNumber(fly, "takeoff_height_m", config.flight.takeoff_height_m);
+    ok &= readNumber(fly, "flight_height_m", config.flight.flight_height_m);
     ok &= readNumber(fly, "takeoff_speed_mps", config.flight.takeoff_speed_mps);
-    ok &= readNumber(fly, "search_height_m", config.flight.search_height_m);
     ok &= readNumber(fly, "height_tolerance_m", config.flight.height_tolerance_m);
     ok &= readNumber(fly, "search_timeout_seconds", config.flight.search_timeout_seconds);
     // 新增参数兼容旧配置：未配置时使用状态机默认值。
@@ -100,12 +99,6 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     ok &= readNumber(fly, "search_yaw_speed_deg_s", yaw_deg_s);
     config.flight.max_search_yaw_radps = yaw_deg_s * static_cast<float>(CV_PI / 180.0);
     ok &= readNumber(fly, "target_distance_m", config.flight.target_distance_m);
-    ok &= readNumber(fly, "target_distance_tolerance_m", config.flight.target_distance_tolerance_m);
-    ok &= readNumber(fly, "lateral_tolerance_m", config.flight.lateral_tolerance_m);
-    ok &= readNumber(fly, "vertical_tolerance_m", config.flight.vertical_tolerance_m);
-    ok &= readNumber(fly, "landing_vertical_tolerance_m",
-                     config.flight.landing_vertical_tolerance_m);
-    ok &= readNumber(fly, "target_hold_seconds", config.flight.hold_seconds);
     ok &= readNumber(fly, "forward_speed_mps", config.flight.max_forward_speed_mps);
     ok &= readNumber(fly, "lateral_speed_mps", config.flight.max_lateral_speed_mps);
     ok &= readNumber(fly, "vertical_speed_mps", config.flight.max_vertical_speed_mps);
@@ -114,8 +107,6 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     if (!readNumber(fly, "landing_guard_seconds", config.flight.landing_guard_seconds)) {
         config.flight.landing_guard_seconds = StateMachineConfig{}.landing_guard_seconds;
     }
-    ok &= readNumber(fly, "position_gain", config.flight.position_gain);
-    ok &= readNumber(fly, "track_yaw_gain", config.flight.track_yaw_gain);
     ok &= readNumber(fly, "track_yaw_max_radps", config.flight.max_track_yaw_radps);
     ok &= readNumber(fly, "track_min_ellipse_ratio", config.flight.preferred_ellipse_axis_ratio);
     if (!readNumber(fly, "front_observe_far_ellipse_ratio",
@@ -140,19 +131,6 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
     }
     ok &= readNumber(fly, "shape_probe_interval_seconds", config.flight.shape_probe_interval_seconds);
     ok &= readNumber(fly, "shape_probe_min_improvement", config.flight.shape_probe_min_improvement);
-    ok &= readNumber(fly, "track_lateral_deadband_m", config.flight.track_lateral_deadband_m);
-    ok &= readNumber(fly, "track_lateral_reverse_threshold_m", config.flight.track_lateral_reverse_threshold_m);
-    ok &= readNumber(fly, "track_lateral_damping_seconds", config.flight.track_lateral_damping_seconds);
-    if (!readNumber(fly, "track_forward_damping_seconds", config.flight.track_forward_damping_seconds)) {
-        config.flight.track_forward_damping_seconds = StateMachineConfig{}.track_forward_damping_seconds;
-    }
-    if (!readNumber(fly, "track_hold_integral_gain", config.flight.track_hold_integral_gain)) {
-        config.flight.track_hold_integral_gain = StateMachineConfig{}.track_hold_integral_gain;
-    }
-    if (!readNumber(fly, "track_hold_integral_limit_mps", config.flight.track_hold_integral_limit_mps)) {
-        config.flight.track_hold_integral_limit_mps = StateMachineConfig{}.track_hold_integral_limit_mps;
-    }
-    ok &= readNumber(fly, "vertical_gain", config.flight.vertical_gain);
     if (!loadArmorAimConfig(fly, config.flight.armor) ||
         !loadArmorParams(armor_path, config.armor)) {
         std::cerr << "[配置] Armor 中心调整参数或灯条检测参数无效。\n";
@@ -200,14 +178,13 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
 
     const auto positive = [](float v) { return std::isfinite(v) && v > 0.0f; };
     if (!ok ||
-        !positive(config.flight.takeoff_height_m) ||
-        !positive(config.flight.takeoff_speed_mps) || !positive(config.flight.search_height_m) ||
+        !positive(config.flight.flight_height_m) ||
+        !positive(config.flight.takeoff_speed_mps) ||
         !positive(config.flight.search_timeout_seconds) ||
         !std::isfinite(config.flight.target_loss_hold_seconds) ||
         config.flight.target_loss_hold_seconds < 0.0f || config.flight.target_loss_hold_seconds > 10.0f ||
         !positive(config.flight.max_search_yaw_radps) ||
         !positive(config.flight.max_track_yaw_radps) ||
-        !std::isfinite(config.flight.track_yaw_gain) || config.flight.track_yaw_gain <= 0.0f ||
         !std::isfinite(config.flight.preferred_ellipse_axis_ratio) ||
         config.flight.preferred_ellipse_axis_ratio <= 0.0f ||
         config.flight.preferred_ellipse_axis_ratio > 1.0f ||
@@ -218,21 +195,14 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         !positive(config.flight.front_observe_distance_m) ||
         !positive(config.flight.front_stable_seconds) ||
         config.flight.front_observe_distance_m <=
-            config.flight.target_distance_m + config.flight.target_distance_tolerance_m ||
+            config.flight.target_distance_m ||
         !positive(config.flight.shape_probe_speed_mps) ||
         !positive(config.flight.shape_probe_yaw_radps) ||
         !positive(config.flight.shape_probe_interval_seconds) ||
         !std::isfinite(config.flight.shape_probe_min_improvement) ||
         config.flight.shape_probe_min_improvement <= 0.0f ||
         config.flight.shape_probe_min_improvement > 1.0f ||
-        !positive(config.flight.track_lateral_deadband_m) ||
-        !positive(config.flight.track_lateral_reverse_threshold_m) ||
-        config.flight.track_lateral_reverse_threshold_m <= config.flight.track_lateral_deadband_m ||
-        !positive(config.flight.track_lateral_damping_seconds) ||
-        !positive(config.flight.track_forward_damping_seconds) ||
-        !positive(config.flight.track_hold_integral_gain) ||
-        !positive(config.flight.track_hold_integral_limit_mps) ||
-        !positive(config.flight.target_distance_m) || !positive(config.flight.hold_seconds) ||
+        !positive(config.flight.target_distance_m) ||
         !positive(config.flight.max_forward_speed_mps) || !positive(config.flight.max_lateral_speed_mps) ||
         config.flight.front_observe_forward_speed_mps > config.flight.max_forward_speed_mps ||
         !positive(config.flight.max_vertical_speed_mps) || !positive(config.flight.landing_speed_mps) ||
@@ -244,12 +214,7 @@ bool loadConfig(const std::string& fly_path, const std::string& camera_path,
         config.preflight_stable_seconds <= 0 || config.communication.send_rate_hz < 3 ||
         config.communication.send_rate_hz > 100 || config.communication.command_timeout_ms < 100 ||
         config.communication.command_timeout_ms > 5000 ||
-        config.flight.target_distance_tolerance_m < 0.0f || config.flight.lateral_tolerance_m < 0.0f ||
-        config.flight.height_tolerance_m < 0.0f ||
-        config.flight.vertical_tolerance_m < 0.0f ||
-        !positive(config.flight.landing_vertical_tolerance_m) ||
-        !std::isfinite(config.flight.position_gain) || config.flight.position_gain <= 0.0f ||
-        !std::isfinite(config.flight.vertical_gain) || config.flight.vertical_gain <= 0.0f) {
+        config.flight.height_tolerance_m < 0.0f) {
         std::cerr << "[配置] 飞行参数缺失或超出有效范围，请检查 fly_config.yaml。\n";
         return false;
     }
@@ -558,8 +523,8 @@ int main(int argc, char** argv) {
                       << " 正面观察=" << (diagnostics.front_alignment_active ? "进行中" : "未进行")
                       << " 正面完成=" << (diagnostics.front_alignment_complete ? "是" : "否")
                       << " 正面稳定=" << diagnostics.front_stable_elapsed_seconds << " 秒"
-                      << " 到位条件=" << (diagnostics.landing_conditions_met ? "满足" : "不满足")
-                      << " 到位稳定=" << diagnostics.target_stable_elapsed_seconds << " 秒"
+                      << " Armor切换距离=" << diagnostics.armor_switch_distance_m << " 米"
+                      << " Armor切换条件=" << (diagnostics.armor_switch_distance_reached ? "满足" : "未满足")
                       << " 圆弧探测=" << (diagnostics.shape_probe_active ? "进行中" : "未进行")
                       << " 圆弧方向=" << (diagnostics.shape_probe_direction > 0 ? "左" : "右")
                       << " Armor灯条=" << (armor_result.found ? "已识别" : "未识别")

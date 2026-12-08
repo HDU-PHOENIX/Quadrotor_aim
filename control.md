@@ -21,7 +21,7 @@
 
 ### 起飞 `TAKEOFF`
 
-若识别到目标，状态机直接进入 `TRACK`。否则使用有效高度信息比较 `takeoff_height_m`：低于目标高度时发送 `vz = -takeoff_speed_mps`，达到目标高度后进入 `SEARCH`。起飞阶段的 `vx`、`vy` 和 `vyaw` 为零。
+若识别到目标，状态机直接进入 `TRACK`。否则使用有效高度信息比较 `flight_height_m`：低于目标高度时发送 `vz = -takeoff_speed_mps`，达到目标高度后进入 `SEARCH`。起飞阶段的 `vx`、`vy` 和 `vyaw` 为零。
 
 ### 搜索 `SEARCH`
 
@@ -47,24 +47,24 @@
 distance_error = 目标当前距离 - target_distance_m
 ```
 
-基础控制由距离误差和距离变化阻尼组成：
+基础控制由距离误差和距离变化阻尼组成，控制增益和阻尼系数固定在程序中：
 
 ```text
 vx = clamp(
-    -position_gain * distance_error * shape_scale
-    - track_forward_damping_seconds * filtered_distance_rate,
+    -0.55 * distance_error * shape_scale
+    - 0.35 * filtered_distance_rate,
     max_forward_speed_mps)
 ```
 
 `clamp(value, limit)` 将结果限制在 `-limit` 到 `+limit`。当前方向约定下，目标距离大于设定距离时误差为正，第一项通常令 `vx` 为负，推动无人机前进；距离接近目标且误差缩小时，前进速度随之降低。距离变化阻尼根据距离近期变化率提前减速，减轻速度指令延迟造成的越过目标。
 
-`shape_scale` 根据椭圆轴比的平均值与当前要求值计算，范围为 0.25 到 1。椭圆轴比明显低于要求时，前进控制会减弱。到位保持积分项也会修正 `vx`，限制由 `track_hold_integral_limit_mps` 和 `track_hold_integral_gain` 共同决定。
+`shape_scale` 根据椭圆轴比的平均值与当前要求值计算，范围为 0.25 到 1。椭圆轴比明显低于要求时，前进控制会减弱。到位保持积分项也会修正 `vx`，积分增益和限幅固定在程序中。
 
 当正面观察或重新调整阶段激活时，最终 `vx` 还会被限制在 `front_observe_forward_speed_mps` 以内。当前配置为 `0.30 m/s`；普通跟踪的最大前进速度为 `0.60 m/s`。
 
 ### 左右速度 `vy`
 
-横向位置控制使用目标横向误差的滤波值。误差在 `track_lateral_deadband_m` 内时，不因位置误差产生横向修正；误差方向跨过 `track_lateral_reverse_threshold_m` 后，控制器才切换修正方向，以减少识别抖动造成的左右反复。横向误差变化率会通过 `track_lateral_damping_seconds` 形成阻尼，接近目标横向位置时减小速度。进入到位保持区域后，横向积分项会继续修正长期残余偏差。
+横向位置控制使用目标横向误差的滤波值。死区、方向滞回、误差变化阻尼和到位保持积分项的参数固定在程序中，减少识别抖动造成的左右反复，并修正长期残余偏差。
 
 最终位置修正速度会受 `lateral_speed_mps` 限制。圆弧探测启用时，还会叠加探测速度：
 
@@ -82,15 +82,15 @@ vy = clamp(shape_probe_speed + bounded_lateral_correction,
 跟踪阶段根据引导灯上下位置误差控制垂直速度：
 
 ```text
-若 abs(target.y_m) > vertical_tolerance_m：
-    vz = clamp(vertical_gain * target.y_m, vertical_speed_mps)
+若 abs(target.y_m) > 0.05 米：
+    vz = clamp(0.35 * target.y_m, vertical_speed_mps)
 否则：
-    vz = -vertical_speed_mps
+    vz = 0
 ```
 
-`target.y_m` 是相机坐标系中向下为正的误差。状态机根据该误差的正负决定上升或下降修正；误差进入 `vertical_tolerance_m` 后，仍持续发送配置的上升补偿速度，因为飞行测试显示 `vz = 0` 时无人机会缓慢下降。`vertical_speed_mps` 同时限定跟踪阶段视觉垂直修正的最大速度。
+`target.y_m` 是相机坐标系中向下为正的误差。状态机根据该误差的正负决定上升或下降修正；误差进入程序内部固定的 0.05 米阈值后将 `vz` 设置为零。`vertical_speed_mps` 同时限定跟踪阶段视觉垂直修正的最大速度。
 
-进入降落稳定计时时，垂直误差采用独立的 `landing_vertical_tolerance_m`。该参数只影响是否开始累计降落稳定时间，不改变上面的跟踪垂直速度控制范围 `vertical_tolerance_m`。
+引导灯垂直误差用于接近过程中的高度修正。进入 Armor 调整的距离范围后，状态机直接切换阶段。
 
 ### 偏航速度 `vyaw`
 
@@ -98,7 +98,7 @@ vy = clamp(shape_probe_speed + bounded_lateral_correction,
 
 ```text
 bearing_rad = atan2(target.x_m, target.z_m)
-vyaw = clamp(-track_yaw_gain * bearing_rad,
+vyaw = clamp(-0.15 * bearing_rad,
              track_yaw_max_radps)
 ```
 
@@ -148,28 +148,21 @@ track_yaw_max_radps: 0.25
 
 圆弧探测期间前进速度仍按距离误差持续计算，状态机没有把前进运动与横向探测拆成两个串行阶段。实际偏航前馈由目标的横向/前向相对坐标以及 `vx`、`vy` 计算，所以仅提高 `shape_probe_yaw_radps` 不保证整段轨迹的横向位移或绕行角速度按相同比例增长。横向速度和偏航速度都提高后，飞行器的横向加速度、偏航响应延迟、目标检测波动和速度限幅也会共同影响实际轨迹。
 
-## 正面观察与引导灯到位条件
+## 正面观察与 Armor 切换条件
 
 当目标距离大于等于 `front_observe_distance_m` 时进入远距离正面观察范围。正面观察要求的椭圆轴比会随距离逐步从 `front_observe_far_ellipse_ratio` 提升到 `track_min_ellipse_ratio`。正面观察期间，`vx` 受 `front_observe_forward_speed_mps` 限制；若椭圆轴比不足且圆弧探测条件满足，状态机会同时输出前进、横向探测和偏航指令。
 
-满足椭圆轴比要求并且目标中心误差处于 `lateral_tolerance_m`、`vertical_tolerance_m` 范围内后，连续保持 `front_stable_seconds`，正面观察阶段完成。完成后若椭圆轴比或目标中心误差持续恶化，状态机会重新开始调整。
+满足椭圆轴比要求并且目标中心误差处于程序内部固定的位置阈值后，连续保持 `front_stable_seconds`，正面观察阶段完成。完成后若椭圆轴比或目标中心误差持续恶化，状态机会重新开始调整。
 
-进入引导灯到位稳定计时需要同时满足：
+当前识别到的引导灯距离为有限正值，且小于等于 `target_distance_m` 时，立即进入 `ARMOR_ALIGN`，切换当帧四个速度分量均设为零。已经进入更近距离时同样执行切换。切换不等待引导灯轴比、横向误差、垂直误差及正面观察稳定时间。短暂丢失期间保留的历史距离不触发切换。
 
-- 距离误差在 `target_distance_tolerance_m` 范围内。
-- 横向误差在 `lateral_tolerance_m` 范围内。
-- 垂直误差在 `landing_vertical_tolerance_m` 范围内。
-- 平均椭圆轴比达到当前距离对应的要求。
-- 正面观察阶段已经完成。
-- 目标持续有效，并保持以上条件达到 `target_hold_seconds`。
-
-稳定计时期间只要条件不满足或目标识别失效，计时就会清零。达到稳定时间后进入 `ARMOR_ALIGN`，切换当帧四个速度分量均设为零。
+遥测中的 `Armor切换距离` 显示上述距离阈值，`Armor切换条件` 显示当帧是否满足切换要求。
 
 ## Armor 中心调整
 
 ```mermaid
 flowchart LR
-    TRACK -->|引导灯到位并稳定| ARMOR_ALIGN
+    TRACK -->|引导灯进入接近距离| ARMOR_ALIGN
     ARMOR_ALIGN -->|中心重合并稳定| ARMOR_READY
     ARMOR_ALIGN -->|丢失超时或调整超时| LAND
 ```
@@ -187,8 +180,8 @@ error_x_px = armor_center_x - image_width / 2
 error_y_px = armor_center_y - image_height / 2
 error_x_m = error_x_px * pnp_depth_m / fx
 error_y_m = error_y_px * pnp_depth_m / fy
-vy = -armor_center_gain * error_x_m
-vz = armor_center_gain * error_y_m
+vy = -kPositionGain * error_x_m
+vz = kPositionGain * error_y_m
 vx = 0
 vyaw = 0
 ```

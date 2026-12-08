@@ -238,27 +238,26 @@ ffmpeg -framerate 20 -i armor_flight.h264 -c:v copy armor_flight.mp4
 
 搜索阶段优先以飞控相对高度反馈稳高，只有该高度暂不可用时才回退到光流测距值。跟踪阶段同时控制前后速度、左右速度、垂直速度和偏航角速度，使引导灯保持在相机视线中心附近。检测器通过轮廓二阶矩估计椭圆长短轴比例；比例越小，表示目标外观越扁，程序会降低前进速度，并按目标水平视线误差修正偏航。`camera_config.yaml` 中的 `light_max_aspect_ratio_diff` 限制可接受的椭圆程度。短暂丢失目标时会沿用最近一次目标估计继续跟踪，最长时间由 `fly_config.yaml` 的 `target_loss_hold_seconds` 控制；超时后返回搜索。椭圆比例反映引导灯所在平面相对相机的观察角度，水平视线误差用于确定偏航修正方向。
 
-跟踪偏航控制由 `track_yaw_gain` 和 `track_yaw_max_radps` 设置。远距离进入正面观察后，椭圆轴比要求从 `front_observe_far_ellipse_ratio` 随距离逐渐提高到 `track_min_ellipse_ratio`；观察期间前进速度限制在 `front_observe_forward_speed_mps` 以内，横向位置修正、偏航修正和圆弧观察仍同时工作。轴比的时间窗口均值和目标中心误差连续满足对应距离的要求达到 `front_stable_seconds` 后，程序恢复正常接近速度。目标轴比低于当前要求时，程序使用 `shape_probe_speed_mps` 设定圆弧横移速度，并依据目标相对坐标和实际平移速度计算偏航前馈；偏航前馈受 `shape_probe_yaw_radps` 限制。轴比满足要求后停止形状修正。程序使用 `shape_probe_interval_seconds` 对轴比变化进行时间窗口平均，并以 `shape_probe_min_improvement` 作为趋势变化的迟滞量；连续观察到轴比均值下降时反转圆弧方向。近距离首次识别时，如果轴比或目标中心位置未满足要求，也会启动正面观察修正。达到正面观察要求后，若观察质量持续变差，程序重新启动修正。目标位置修正、视线偏航修正、圆弧观察和前进控制可以在同一周期同时输出。横向位置控制使用 `track_lateral_deadband_m` 抑制小误差换向，使用 `track_lateral_reverse_threshold_m` 形成方向滞回，并根据横向误差变化速度施加 `track_lateral_damping_seconds` 阻尼。跟踪阶段根据引导灯垂直误差控制 `vz`；误差进入 `vertical_tolerance_m` 后将 `vz` 设为零。日志中的“椭圆轴比”范围为 0–1，越接近 1 表示目标外观越接近圆形。
+跟踪阶段的位置增益、阻尼和引导灯误差阈值固定在程序中。远距离进入正面观察后，椭圆轴比要求从 `front_observe_far_ellipse_ratio` 随距离逐渐提高到 `track_min_ellipse_ratio`；观察期间前进速度限制在 `front_observe_forward_speed_mps` 以内，横向位置修正、偏航修正和圆弧观察仍同时工作。轴比的时间窗口均值和目标中心误差连续满足对应距离的要求达到 `front_stable_seconds` 后，程序恢复正常接近速度。目标轴比低于当前要求时，程序使用 `shape_probe_speed_mps` 设定圆弧横移速度，并依据目标相对坐标和实际平移速度计算偏航前馈；偏航前馈受 `shape_probe_yaw_radps` 限制。轴比满足要求后停止形状修正。程序使用 `shape_probe_interval_seconds` 对轴比变化进行时间窗口平均，并以 `shape_probe_min_improvement` 作为趋势变化的迟滞量；连续观察到轴比均值下降时反转圆弧方向。目标位置修正、视线偏航修正、圆弧观察和前进控制可以在同一周期同时输出。跟踪阶段根据引导灯垂直误差控制 `vz`；误差进入程序内部固定的垂直阈值后将 `vz` 设为零。日志中的“椭圆轴比”范围为 0–1，越接近 1 表示目标外观越接近圆形。
 
 默认 `--test` 模式只发送速度设定值，不切换 Offboard、不解锁，也不发送停桨命令；只有明确使用
 `--normal` 才执行切换 Offboard、解锁，并在光流高度达到 `landing_stop_height_m` 时发送强制解除武装命令。建议先用测试模式核对识别方向与设定值，正常模式必须由具备遥控器接管能力的人员在空旷场地测试。
 
-高度控制使用两个速度参数（均填写正值，单位米/秒）和一个高度阈值：起飞发送 `-takeoff_speed_mps`；搜索高度处于 `search_height_m ± height_tolerance_m` 容差内时，垂直速度设为 `0`；低于容差下限时发送 `-vertical_speed_mps`，高于容差上限时发送 `+vertical_speed_mps`。`height_tolerance_m` 控制搜索阶段高度阈值，`vertical_tolerance_m` 控制引导灯上下位置误差。跟踪阶段根据引导灯垂直误差和 `vertical_gain` 输出垂直速度，误差进入 `vertical_tolerance_m` 后发送 `vz=0`。垂直速度为 `0` 时无人机可能因自身动力状态缓慢下降，需依据飞控实测状态调整高度阈值并在受控环境验证。
+起飞和搜索阶段共同使用 `flight_height_m` 作为目标高度。起飞发送 `-takeoff_speed_mps`；搜索高度处于 `flight_height_m ± height_tolerance_m` 容差内时，垂直速度设为 `0`；低于容差下限时发送 `-vertical_speed_mps`，高于容差上限时发送 `+vertical_speed_mps`。`height_tolerance_m` 只控制搜索阶段高度阈值。跟踪阶段根据引导灯垂直误差和程序内部固定增益输出垂直速度，误差进入程序内部固定阈值后发送 `vz=0`。垂直速度为 `0` 时无人机可能因自身动力状态缓慢下降，需依据飞控实测状态调整高度阈值并在受控环境验证。
 
 注意：强制解除武装会绕过飞控部分检查，阈值过高可能造成空中停桨和坠落。必须根据实测离地距离校准 `landing_stop_height_m`，先拆桨验证通信，再在极低高度受控测试。测试模式不会执行停桨。搜索超时后状态机按既有逻辑转入降落；若任务场景不允许盲目降落，应先调整状态机策略。
 
 ### Armor 中心调整
 
-`TRACK` 沿用引导灯的距离、水平偏差、垂直进入阈值、平均轴比和正面观察完成条件，连续满足 `target_hold_seconds` 后进入 `ARMOR_ALIGN`，切换当帧发送零速度。`TRACK` 期间仅检测引导灯，Armor 阶段仅检测灯条。
+`TRACK` 在当前识别到的引导灯距离小于等于 `target_distance_m` 时，立即进入 `ARMOR_ALIGN`，切换当帧发送零速度。切换仅检查当前有效的正距离，不等待引导灯轴比、中心位置或稳定时间。接近范围之外继续执行引导灯距离、左右、高度和圆弧修正控制。`TRACK` 期间仅检测引导灯，Armor 阶段仅检测灯条。
 
 `ARMOR_ALIGN` 使用灯条四个端点求解 PnP，将模型中心投影到图像中。目标像素为画面几何中心，当前 `320x180` 图像对应 `(160, 90)`。像素偏差按 PnP 深度和焦距换算为左右、垂直修正速度；目标在画面上方时上升，在右侧时向右移动。整个阶段保持 `vx=0`、`vyaw=0`。
 
-配置在 `fly_config.yaml` 中：
+Armor 中心控制增益固定写入程序，当前为 `0.50` 每秒。其余 Armor 调整参数配置在 `fly_config.yaml` 中：
 
 - `armor_center_tolerance_px`：两个方向的像素容差；当前默认 `5.0` 像素。
 - `armor_center_hold_seconds`：原始偏差和 EMA 滤波偏差均满足容差后，连续稳定的时间；当前默认 `0.50` 秒。
 - `armor_center_filter_seconds`：中心像素偏差的 EMA 时间常数；当前默认 `0.10` 秒。
-- `armor_center_gain`：米制偏差的速度增益；当前默认 `0.50` 每秒。
 - `armor_lateral_speed_mps`、`armor_vertical_speed_mps`：左右、上下速度上限；当前默认 `0.05`、`0.10` 米/秒。
 - `armor_loss_timeout_seconds`：等待有效灯条及 PnP、连续丢失有效观测的最长时间；当前默认 `2.0` 秒。
 - `armor_align_timeout_seconds`：整个调整阶段的最长时间；当前默认 `12.0` 秒。

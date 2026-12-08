@@ -17,12 +17,10 @@ record_video: 1
 record_overlay: 0
                                                                                      
 # 飞行任务参数；高度、距离单位为米，速度单位为米/秒，角速度参数按各自注释使用        
-# 起飞阶段的目标高度                                                                 
-takeoff_height_m: 1.0                                                                
+# 起飞和搜索阶段共同使用的目标高度，单位：米
+flight_height_m: 1.0
 # 起飞阶段的垂直上升速度                                                             
 takeoff_speed_mps: 0.8                                                               
-# 搜索阶段需要维持的目标高度                                                         
-search_height_m: 1.0                                                                 
 # 搜索目标的最长持续时间，超时后进入降落阶段，单位：秒                               
 search_timeout_seconds: 20.0                                                         
 # 目标短时丢失后继续使用最近一次识别位置的最长时间，单位：秒                         
@@ -30,22 +28,11 @@ search_timeout_seconds: 20.0
 target_loss_hold_seconds: 0.50                                                       
 # 搜索阶段的偏航旋转速度                                                             
 search_yaw_speed_deg_s: 60.0                                                         
-# 无人机到引导灯的目标距离，到达后开始稳定计时，单位：米                             
+# 无人机到引导灯的目标距离，达到该距离后进入 Armor 中心调整，单位：米
 target_distance_m: 0.40                                                              
-# 目标距离允许误差，单位：米                                                         
-target_distance_tolerance_m: 0.15                                                    
-# 引导灯左右方向的位置允许误差，单位：米                                             
-lateral_tolerance_m: 0.03                                                       
-# 搜索阶段目标高度的上下允许误差，单位：米                                           
-# 超出 search_height_m ± height_tolerance_m 时，使用 vertical_speed_mps 的速度大小修正
+# 超出 flight_height_m ± height_tolerance_m 时，使用 vertical_speed_mps 的速度大小修正
 # 在误差范围内不发送垂直速度（vz 为 0）                                              
 height_tolerance_m: 0.03                                                             
-# 引导灯上下方向的位置允许误差，单位：米                                             
-vertical_tolerance_m: 0.05                                                           
-# 引导灯到位稳定计时允许的上下方向偏差，独立于跟踪控制容差，单位：米
-landing_vertical_tolerance_m: 0.15                                                   
-# 到达目标位置后需连续稳定的时间，满足后进入降落阶段，单位：秒                       
-target_hold_seconds: 0.10                                                            
 # 跟踪阶段的最大前后平移速度                                                         
 forward_speed_mps: 0.60                                                              
 # 跟踪阶段的最大左右平移速度                                                         
@@ -59,10 +46,6 @@ landing_speed_mps: 0.10
 landing_stop_height_m: 0.10                                                          
 # 进入 LAND 后先保持高度的时间，避免撞击后装甲板被误判为地面，单位：秒              
 landing_guard_seconds: 2.0                                                           
-# 跟踪位置误差的控制增益                                                             
-position_gain: 0.55                                                                  
-# 跟踪阶段按引导灯水平视线误差修正机头偏航的增益                                     
-track_yaw_gain: 0.15                                                                 
 # 跟踪阶段偏航角速度上限，单位：弧度/秒                                              
 track_yaw_max_radps: 0.08                                                            
 # 接近引导灯时椭圆长短轴比例的目标下限；比例越接近 1，视角越接近正对                 
@@ -83,20 +66,6 @@ shape_probe_yaw_radps: 0.001
 shape_probe_interval_seconds: 0.5                                                    
 # 滤波轴比相对峰值下降此数值并连续确认后，反转圆弧方向                               
 shape_probe_min_improvement: 0.02                                                    
-# 跟踪阶段横向误差死区，误差绝对值小于此数值时不根据位置误差横向移动，单位：米       
-track_lateral_deadband_m: 0.005                                                      
-# 跟踪阶段允许改变横向控制方向的误差阈值，单位：米                                   
-track_lateral_reverse_threshold_m: 0.02                                              
-# 跟踪阶段根据横向误差变化速度施加的阻尼时间，单位：秒                               
-track_lateral_damping_seconds: 0.05                                                  
-# 跟踪阶段根据目标距离变化速度提前减速的时间系数，单位：秒                           
-track_forward_damping_seconds: 0.35                                                  
-# 接近目标并进入保持范围后，持续修正残余位置偏差的积分增益                           
-track_hold_integral_gain: 0.08                                                       
-# 到位保持时积分修正速度的最大值，单位：米/秒                                        
-track_hold_integral_limit_mps: 0.04                                                  
-# 跟踪垂直误差的控制增益                                                             
-vertical_gain: 0.35
 
 # Armor 中心相对画面中心的水平、垂直允许偏差，单位：像素，按 320x180 图像计算
 armor_center_tolerance_px: 5.0
@@ -109,7 +78,6 @@ armor_loss_timeout_seconds: 2.0
 # 中心偏差的 EMA 时间常数，越小响应越快，单位：秒
 armor_center_filter_seconds: 0.10
 # 根据中心偏差换算左右、垂直速度的比例增益，单位：每秒
-armor_center_gain: 0.50
 # Armor 中心调整阶段的最大左右速度，单位：米/秒
 armor_lateral_speed_mps: 0.05
 # Armor 中心调整阶段的最大上下速度，单位：米/秒

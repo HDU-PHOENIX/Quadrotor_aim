@@ -13,11 +13,8 @@ void check(bool condition, const char* message) {
 
 int main() {
     StateMachineConfig config;
-    config.takeoff_height_m = 0.1f;
+    config.flight_height_m = 0.1f;
     config.target_distance_m = 0.5f;
-    config.target_distance_tolerance_m = 0.1f;
-    config.lateral_tolerance_m = 0.1f;
-    config.vertical_tolerance_m = 0.1f;
 
     FcState fc;
     fc.heartbeat_valid = true;
@@ -38,11 +35,11 @@ int main() {
     const FcCommand approach = braking.update(fc, target, time(0.1));
     target.z_m = 0.7f;
     const FcCommand braking_command = braking.update(fc, target, time(0.2));
-    check(approach.vx < 0.0f && braking_command.vx > 0.0f,
+    check(approach.vx < 0.0f && braking_command.vx > approach.vx && braking_command.vx < 0.0f,
           "距离仍大于目标时，接近速度应触发提前制动");
 
     FlightStateMachine holding(config);
-    target = VisionTarget{true, 0.02f, 0.0f, config.target_distance_m};
+    target = VisionTarget{true, 0.02f, 0.0f, config.target_distance_m + 0.20f};
     holding.update(fc, target, time(1.0));
     holding.update(fc, target, time(1.1));
     FcCommand hold_command{};
@@ -55,6 +52,7 @@ int main() {
           "引导灯垂直误差处于容差内时应发送零垂直速度");
 
     StateMachineConfig shape_config = config;
+    shape_config.target_distance_m = 0.2f;
     shape_config.preferred_ellipse_axis_ratio = 0.9f;
     shape_config.front_observe_distance_m = 1.2f;
     shape_config.front_stable_seconds = 0.8f;
@@ -162,23 +160,14 @@ int main() {
     check(shape_tracking.state() == FlightState::Track,
           "椭圆轴比不足时不能累计到位稳定时间");
 
-    FlightStateMachine near_recovery(shape_config);
-    target = VisionTarget{true, 0.0f, 0.0f, 0.35f, 0.96f};
-    near_recovery.update(fc, target, time(9.0));
-    for (int i = 1; i <= 8; ++i) {
-        near_recovery.update(fc, target, time(9.0 + i * 0.1));
-    }
-    target.ellipse_axis_ratio = 0.6f;
-    FcCommand near_command{};
-    for (int i = 1; i <= 12; ++i) {
-        near_command = near_recovery.update(fc, target, time(9.8 + i * 0.1));
-    }
-    check(near_command.vx > 0.0f && std::abs(near_command.vy) > 0.0f &&
-              std::abs(near_command.vyaw) > 0.0f,
-          "目标距离小于设定距离时仍应通过圆弧运动修正观察角度");
-
-    check(std::abs(near_command.vyaw) <= shape_config.shape_probe_yaw_radps + 1e-5f,
-          "近距离圆弧偏航速度应受配置上限约束");
+    FlightStateMachine reached_distance(shape_config);
+    target = VisionTarget{true, 0.0f, 0.0f, shape_config.target_distance_m - 0.05f, 0.96f};
+    reached_distance.update(fc, target, time(9.0));
+    const FcCommand reached_command = reached_distance.update(fc, target, time(9.1));
+    check(reached_distance.state() == FlightState::ArmorAlign &&
+              reached_command.vx == 0.0f && reached_command.vy == 0.0f &&
+              reached_command.vz == 0.0f && reached_command.vyaw == 0.0f,
+          "距离已小于设定值时立即停止 TRACK 并进入 Armor 调整");
 
     std::cout << "PASS: 距离制动、视觉位置保持与椭圆轴比圆弧修正\n";
     return 0;

@@ -156,7 +156,6 @@ bool readFloat(const cv::FileStorage& file, const char* key, float& value) {
 
 struct ShapeProbeConfig {
     float target_distance_m = 0.0f;
-    float target_distance_tolerance_m = 0.0f;
     float preferred_ratio = 0.0f;
     float lateral_speed_mps = 0.0f;
     float yaw_speed_radps = 0.0f;
@@ -165,7 +164,6 @@ struct ShapeProbeConfig {
     float max_lateral_speed_mps = 0.0f;
     float max_yaw_speed_radps = 0.0f;
     float max_forward_speed_mps = 0.0f;
-    float position_gain = 0.0f;
 };
 
 bool loadShapeProbeConfig(ShapeProbeConfig& config) {
@@ -175,7 +173,6 @@ bool loadShapeProbeConfig(ShapeProbeConfig& config) {
         return false;
     }
     const bool ok = readFloat(file, "target_distance_m", config.target_distance_m) &&
-        readFloat(file, "target_distance_tolerance_m", config.target_distance_tolerance_m) &&
         readFloat(file, "track_min_ellipse_ratio", config.preferred_ratio) &&
         readFloat(file, "shape_probe_speed_mps", config.lateral_speed_mps) &&
         readFloat(file, "shape_probe_yaw_radps", config.yaw_speed_radps) &&
@@ -183,15 +180,13 @@ bool loadShapeProbeConfig(ShapeProbeConfig& config) {
         readFloat(file, "shape_probe_min_improvement", config.min_improvement) &&
         readFloat(file, "lateral_speed_mps", config.max_lateral_speed_mps) &&
         readFloat(file, "track_yaw_max_radps", config.max_yaw_speed_radps) &&
-        readFloat(file, "forward_speed_mps", config.max_forward_speed_mps) &&
-        readFloat(file, "position_gain", config.position_gain);
+        readFloat(file, "forward_speed_mps", config.max_forward_speed_mps);
     if (!ok || config.target_distance_m <= 0.0f ||
-        config.target_distance_tolerance_m < 0.0f || config.preferred_ratio <= 0.0f ||
+        config.preferred_ratio <= 0.0f ||
         config.preferred_ratio > 1.0f || config.lateral_speed_mps < 0.0f ||
         config.yaw_speed_radps < 0.0f || config.interval_seconds <= 0.0f ||
         config.min_improvement < 0.0f || config.max_lateral_speed_mps <= 0.0f ||
-        config.max_yaw_speed_radps <= 0.0f || config.max_forward_speed_mps <= 0.0f ||
-        config.position_gain <= 0.0f) {
+        config.max_yaw_speed_radps <= 0.0f || config.max_forward_speed_mps <= 0.0f) {
         std::cerr << "[配置] fly_config.yaml 中形状探测参数缺失或无效。\n";
         return false;
     }
@@ -204,8 +199,7 @@ public:
 
     void update(const LightResult& result, std::chrono::steady_clock::time_point now) {
         const bool eligible = result.found && result.estimated_distance > 0.0f &&
-            result.estimated_distance > config_.target_distance_m -
-                                       config_.target_distance_tolerance_m;
+            result.estimated_distance > config_.target_distance_m;
         const float ratio = result.ellipse_axis_ratio;
         if (!eligible) {
             initialized_ = false;
@@ -243,8 +237,7 @@ public:
             return "RATIO OK: no orbit correction";
         }
         if (!result.found || !initialized_ || !active_ ||
-            result.estimated_distance <= config_.target_distance_m -
-                                         config_.target_distance_tolerance_m) {
+            result.estimated_distance <= config_.target_distance_m) {
             return "WAIT: target outside probe range";
         }
         const float vy = orbit_direction_ * std::min(
@@ -261,7 +254,8 @@ public:
         const float distance_error = result.estimated_distance - config_.target_distance_m;
         const float shape_scale = std::max(0.25f, std::min(
             1.0f, result.ellipse_axis_ratio / config_.preferred_ratio));
-        const float forward_command = -config_.position_gain * distance_error;
+        constexpr float kPositionGain = 0.55f;
+        const float forward_command = -kPositionGain * distance_error;
         const float vx = std::max(-config_.max_forward_speed_mps,
             std::min(config_.max_forward_speed_mps, forward_command)) * shape_scale;
         char text[160];

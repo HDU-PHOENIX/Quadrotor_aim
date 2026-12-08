@@ -31,16 +31,11 @@ struct VisionTarget {
 };
 
 struct StateMachineConfig {
-    float takeoff_height_m = 1.0f;
-    float search_height_m = 1.0f;
+    // 起飞与搜索共同使用的目标高度，单位米。
+    float flight_height_m = 1.0f;
     // 搜索阶段目标高度的上下允许误差，单位米。
     float height_tolerance_m = 0.06f;
     float target_distance_m = 0.50f;
-    float target_distance_tolerance_m = 0.06f;
-    float lateral_tolerance_m = 0.06f;
-    float vertical_tolerance_m = 0.06f;
-    float landing_vertical_tolerance_m = 0.15f;
-    float hold_seconds = 5.0f;
     float search_timeout_seconds = 30.0f;
     float target_loss_hold_seconds = 1.5f;
     // 光流/测距高度低于 10 cm 时停止下降并请求停桨。
@@ -56,7 +51,6 @@ struct StateMachineConfig {
     float takeoff_speed_mps = 0.08f;
     float landing_speed_mps = 0.04f;
     float max_search_yaw_radps = 0.15f;
-    float track_yaw_gain = 0.8f;
     float max_track_yaw_radps = 0.25f;
     float preferred_ellipse_axis_ratio = 0.85f;
     float front_observe_far_ellipse_ratio = 0.65f;
@@ -67,15 +61,6 @@ struct StateMachineConfig {
     float shape_probe_yaw_radps = 0.08f;
     float shape_probe_interval_seconds = 1.0f;
     float shape_probe_min_improvement = 0.02f;
-    float track_lateral_deadband_m = 0.025f;
-    float track_lateral_reverse_threshold_m = 0.05f;
-    float track_lateral_damping_seconds = 0.15f;
-    // 跟踪阶段距离变化阻尼时间，以及到位后的低速积分补偿参数。
-    float track_forward_damping_seconds = 0.35f;
-    float track_hold_integral_gain = 0.08f;
-    float track_hold_integral_limit_mps = 0.04f;
-    float position_gain = 0.25f;
-    float vertical_gain = 0.25f;
 
     ArmorAimConfig armor;
 };
@@ -84,11 +69,11 @@ struct StateMachineDiagnostics {
     float average_shape_ratio = 0.0f;
     float required_shape_ratio = 0.0f;
     float front_stable_elapsed_seconds = 0.0f;
-    float target_stable_elapsed_seconds = 0.0f;
+    float armor_switch_distance_m = 0.0f;
     bool front_alignment_active = false;
     bool front_alignment_complete = false;
     bool shape_probe_active = false;
-    bool landing_conditions_met = false;
+    bool armor_switch_distance_reached = false;
     int shape_probe_direction = 1;
     ArmorAimDiagnostics armor;
 };
@@ -120,7 +105,6 @@ private:
     ArmorAiming armor_aiming_;
     FlightState state_ = FlightState::Takeoff;
     std::chrono::steady_clock::time_point state_started_{};
-    std::chrono::steady_clock::time_point target_hold_started_{};
     std::chrono::steady_clock::time_point last_target_seen_{};
     std::chrono::steady_clock::time_point front_stable_started_{};
     std::chrono::steady_clock::time_point shape_degradation_started_{};
