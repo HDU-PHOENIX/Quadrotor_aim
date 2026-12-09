@@ -1,45 +1,48 @@
 #include "aim_armor.hpp"
 
+#if CV_VERSION_MAJOR >= 5
+#include <opencv2/geometry.hpp>
+#else
+#include <opencv2/calib3d.hpp>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
 
 namespace {
-// Armor 中心位置控制的固定比例增益，单位：每秒。
-constexpr float kPositionGain = 0.50f;
+constexpr float kYawGain = 0.80f;
+// 垂直角度误差换算为升降速度，单位米/秒/弧度。
+constexpr float kVerticalGain = 0.60f;
 
 bool positive(float value) { return std::isfinite(value) && value > 0.0f; }
 
 bool validConfig(const ArmorAimConfig& config) {
-    return positive(config.center_tolerance_px) && positive(config.hold_seconds) &&
+    return positive(config.center_tolerance_px) &&
            positive(config.timeout_seconds) && positive(config.loss_timeout_seconds) &&
            positive(config.filter_seconds) &&
-           positive(config.max_lateral_speed_mps) && positive(config.max_vertical_speed_mps) &&
-           config.timeout_seconds > config.hold_seconds &&
+           positive(config.max_vertical_speed_mps) && positive(config.max_yaw_radps) &&
+           positive(config.max_sample_gap_seconds) &&
            config.timeout_seconds >= config.loss_timeout_seconds;
 }
 
-float correction(float raw_px, float filtered_px, float error_m,
-                 float tolerance_px, float gain, float limit) {
-    if (std::abs(raw_px) <= tolerance_px) return 0.0f;
-    // 越过中心时立即采用当前方向，避免滤波残留造成反向修正。
-    const float effective_px = raw_px * filtered_px > 0.0f
-                                  ? std::min(std::abs(raw_px), std::abs(filtered_px))
-                                  : std::abs(raw_px);
-    return std::clamp(gain * error_m * effective_px / std::abs(raw_px), -limit, limit);
+float correction(float raw_error, float filtered_error, float angular_error,
+                 float tolerance, float gain, float limit) {
+    if (std::abs(raw_error) <= tolerance) return 0.0f;
+    // 误差变号后立即采用当前方向，避免滤波残留造成反向修正。
+    const float effective_error = raw_error * filtered_error > 0.0f
+        ? std::min(std::abs(raw_error), std::abs(filtered_error)) : std::abs(raw_error);
+    return std::clamp(gain * angular_error * effective_error / std::abs(raw_error), -limit, limit);
 }
 }  // namespace
 
 bool loadArmorAimConfig(const cv::FileStorage& file, ArmorAimConfig& config) {
     const std::pair<const char*, float*> fields[] = {
-        {"armor_center_tolerance_px", &config.center_tolerance_px},
-        {"armor_center_hold_seconds", &config.hold_seconds},
+        {"center_tolerance_px", &config.center_tolerance_px},
         {"armor_align_timeout_seconds", &config.timeout_seconds},
         {"armor_loss_timeout_seconds", &config.loss_timeout_seconds},
         {"armor_center_filter_seconds", &config.filter_seconds},
-        {"armor_lateral_speed_mps", &config.max_lateral_speed_mps},
-        {"armor_vertical_speed_mps", &config.max_vertical_speed_mps},
     };
     for (const auto& field : fields) {
         const cv::FileNode node = file[field.first];
@@ -50,35 +53,37 @@ bool loadArmorAimConfig(const cv::FileStorage& file, ArmorAimConfig& config) {
 }
 
 ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
-                           const cv::Mat& camera_matrix) {
+                           const cv::Mat& camera_matrix, const cv::Mat& dist_coeffs) {
     ArmorTarget target;
-    if (!result.found || !result.pose_valid || image_size.width <= 0 || image_size.height <= 0 ||
+    if (!result.found || image_size.width <= 0 || image_size.height <= 0 ||
         camera_matrix.rows != 3 || camera_matrix.cols != 3 || camera_matrix.type() != CV_64F ||
-        !cv::checkRange(camera_matrix)) return target;
+        !cv::checkRange(camera_matrix) ||
+        (!dist_coeffs.empty() && !cv::checkRange(dist_coeffs))) return target;
     const double fx = camera_matrix.at<double>(0, 0);
     const double fy = camera_matrix.at<double>(1, 1);
-    if (fx <= 0.0 || fy <= 0.0 || !std::isfinite(result.tvec[2]) || result.tvec[2] <= 0.0 ||
+    if (fx <= 0.0 || fy <= 0.0 ||
         !std::isfinite(result.pixel_center.x) || !std::isfinite(result.pixel_center.y) ||
         result.pixel_center.x < 0.0f || result.pixel_center.x >= image_size.width ||
         result.pixel_center.y < 0.0f || result.pixel_center.y >= image_size.height) return target;
-    // 以画面的几何中心作为目标像素，PnP 深度只用于换算修正速度的尺度。
+    // 画面中心与检测中心同时去畸变，角度偏差用于 yaw 和高度控制。
     target.error_x_px = result.pixel_center.x - image_size.width * 0.5f;
     target.error_y_px = result.pixel_center.y - image_size.height * 0.5f;
-    target.distance_m = static_cast<float>(result.tvec[2]);
-    target.error_x_m = static_cast<float>(target.error_x_px * result.tvec[2] / fx);
-    target.error_y_m = static_cast<float>(target.error_y_px * result.tvec[2] / fy);
-    target.valid = positive(target.distance_m) && std::isfinite(target.error_x_m) &&
-                   std::isfinite(target.error_y_m);
+    std::vector<cv::Point2f> reference;
+    cv::undistortPoints(std::vector<cv::Point2f>{result.pixel_center, {image_size.width * 0.5f,
+                                                image_size.height * 0.5f}},
+                       reference, camera_matrix, dist_coeffs);
+    target.bearing_error_rad = std::atan(reference[0].x) - std::atan(reference[1].x);
+    target.elevation_error_rad = std::atan(reference[0].y) - std::atan(reference[1].y);
+    target.valid = std::isfinite(target.bearing_error_rad) && std::isfinite(target.elevation_error_rad);
     return target;
 }
 
 ArmorAiming::ArmorAiming(ArmorAimConfig config) : config_(config) {
-    if (!validConfig(config_)) throw std::invalid_argument("Armor 中心调整参数无效");
+    if (!validConfig(config_)) throw std::invalid_argument("Armor 调整参数无效");
 }
 
 void ArmorAiming::reset(std::chrono::steady_clock::time_point now) {
     started_ = last_seen_ = now;
-    stable_started_ = {};
     initialized_ = false;
     filtered_x_px_ = filtered_y_px_ = 0.0f;
     diagnostics_ = {};
@@ -91,21 +96,19 @@ FcCommand ArmorAiming::update(const ArmorTarget& target,
     diagnostics_.elapsed_seconds = std::chrono::duration<float>(now - started_).count();
     diagnostics_.loss_seconds = std::chrono::duration<float>(now - last_seen_).count();
     diagnostics_.timed_out = diagnostics_.elapsed_seconds >= config_.timeout_seconds;
-    diagnostics_.target_valid = target.valid && positive(target.distance_m) &&
+    diagnostics_.target_valid = target.valid &&
         std::isfinite(target.error_x_px) && std::isfinite(target.error_y_px) &&
-        std::isfinite(target.error_x_m) && std::isfinite(target.error_y_m);
+        std::isfinite(target.bearing_error_rad) && std::isfinite(target.elevation_error_rad);
     if (diagnostics_.timed_out) return command;
     if (!diagnostics_.target_valid) {
-        stable_started_ = {};
         initialized_ = false;
         diagnostics_.target_lost = diagnostics_.loss_seconds >= config_.loss_timeout_seconds;
         return command;
     }
     const float dt = diagnostics_.loss_seconds;
-    if (!initialized_ || dt > 0.20f) {
+    if (!initialized_ || dt > config_.max_sample_gap_seconds || dt < 0.0f) {
         filtered_x_px_ = target.error_x_px;
         filtered_y_px_ = target.error_y_px;
-        stable_started_ = {};
         initialized_ = true;
     } else {
         const float alpha = 1.0f - std::exp(-std::max(0.0f, dt) / config_.filter_seconds);
@@ -117,21 +120,14 @@ FcCommand ArmorAiming::update(const ArmorTarget& target,
     diagnostics_.filtered_x_px = filtered_x_px_;
     diagnostics_.filtered_y_px = filtered_y_px_;
     diagnostics_.centered = std::abs(target.error_x_px) <= config_.center_tolerance_px &&
-        std::abs(target.error_y_px) <= config_.center_tolerance_px &&
-        std::abs(filtered_x_px_) <= config_.center_tolerance_px &&
-        std::abs(filtered_y_px_) <= config_.center_tolerance_px;
+        std::abs(target.error_y_px) <= config_.center_tolerance_px;
     if (diagnostics_.centered) {
-        if (stable_started_ == std::chrono::steady_clock::time_point{}) stable_started_ = now;
-        diagnostics_.stable_seconds = std::chrono::duration<float>(now - stable_started_).count();
-        diagnostics_.complete = diagnostics_.stable_seconds >= config_.hold_seconds;
+        diagnostics_.complete = true;
         return command;
     }
-    stable_started_ = {};
-    command.vy = -correction(target.error_x_px, filtered_x_px_, target.error_x_m,
-                            config_.center_tolerance_px, kPositionGain,
-                            config_.max_lateral_speed_mps);
-    command.vz = correction(target.error_y_px, filtered_y_px_, target.error_y_m,
-                           config_.center_tolerance_px, kPositionGain,
-                           config_.max_vertical_speed_mps);
+    command.vyaw = -correction(target.error_x_px, filtered_x_px_, target.bearing_error_rad,
+        config_.center_tolerance_px, kYawGain, config_.max_yaw_radps);
+    command.vz = correction(target.error_y_px, filtered_y_px_, target.elevation_error_rad,
+        config_.center_tolerance_px, kVerticalGain, config_.max_vertical_speed_mps);
     return command;
 }

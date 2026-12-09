@@ -1,8 +1,46 @@
-### 与飞控通信的注意事项
+# 测试程序
 
-- 程序默认使用 `/dev/ttyS1`、230400 baud、8N1；板端必须确认 UART 设备、波特率、A28/A29 交叉接线和共地与飞控配置一致。一个串口只能由一个进程独占，先停止 `landing`、心跳监听器等占用同一 UART 的程序。
-- 收到 PX4 心跳后，程序通过该 UART 发送 `MAV_CMD_SET_MESSAGE_INTERVAL`（command 511），请求 `OPTICAL_FLOW_RAD`（message ID 106）以 20 Hz 输出，并等待 `COMMAND_ACK`。只有收到接受确认后才继续预检；飞控端还需允许该命令、该串口 MAVLink 实例需正常收发。
-- 光流消息请求是按当前 MAVLink 链路发出的，不等于永久修改飞控参数；重启程序后会再次请求。若请求被拒绝或超时，程序会停止，不会切模式或解锁。可在 PX4 NSH 用 `mavlink status` 确认对应 serial instance，并用 `listener vehicle_optical_flow` 检查飞控内部光流；本程序实际订阅的是 MAVLink `OPTICAL_FLOW_RAD.distance`，不是直接读取 UORB。
-- 进入动作前要求心跳与有效光流连续 5 秒。运行中若心跳、光流、Offboard 或解锁状态失效，程序停止发送非零运动设定并持续发零速度；零速度并不等同于位置/高度锁定，遥控器必须随时可接管。
-- 可在 NSH 通过 `listener trajectory_setpoint 5` 核对垂直速度和 yaw 速度设定。MAVLink `SET_POSITION_TARGET_LOCAL_NED` 的 `yaw_rate` 单位为 rad/s；程序命令行则用度/秒。
-- `main_test` 默认以 `--test` 运行，读取 `config/fly_config.yaml` 和 `config/camera_config.yaml`，使用正式引导灯检测器及状态机，并发送速度设定值；该模式不切换飞控模式、不解锁、不发送停桨命令。每秒诊断行包含目标轴比、位置误差、速度指令、光流积分量与质量，可用于核对形状修正指令和相机观测变化。`--normal` 会切换 Offboard 并解锁，仅限有人工接管条件的安全测试。
+## 开发机回归验证
+
+需要系统 OpenCV 的 core、imgproc、calib3d 和 videoio 模块。在项目根目录执行：
+
+```bash
+cmake -S . -B build-nano/host-tests -DBUILD_HOST_TESTS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build-nano/host-tests --parallel 4
+ctest --test-dir build-nano/host-tests --output-on-failure
+```
+
+| 程序 | 验证内容 |
+| --- | --- |
+| `flight_regression` | 起飞高度、搜索、视觉切换、遥测失效与相机内参 |
+| `communication_stop_regression` | 使用 Linux 伪终端验证串口输出、退出请求中断心跳等待，以及关闭后重新打开通信设备 |
+| `track_control_regression` | 接近制动、轴比反向、不同距离及限幅下的圆周速度对应关系 |
+| `armor_aim_regression` | 二维中心输入校验、yaw 与升降修正、原始中心单帧到位、边界容差与丢失保护 |
+| `target_pose_regression` | 引导灯圆周闭环、像素射线换算、二维 Armor 中心与控制运动学 |
+| `motion_sequence_regression` | 前飞计时、后退位移投影、接近减速、航向与路径保持、位置突变和降落衔接 |
+
+几何与控制运动学测试使用实际项目配置和相机标定，加入透视投影及速度响应延迟。测试范围限于软件与所列运动学关系。
+
+## 已有录像回放
+
+```bash
+build-nano/host-tests/vision_replay video/armor_flight{5,6,7,8}.mp4
+```
+
+程序使用当前项目配置，对每一帧分别运行引导灯和 Armor 检测。每段录像开始时重置引导灯跟踪历史。输出包含两类检测各自的有效帧数、连续检出段数和最长连续帧数。某一帧没有检出时，对应的连续段结束。视频接口提供总帧数时，程序核对实读数量，发现差异就报告文件名和两项计数。
+
+统计采用全部录像帧作为分母，其中包含目标尚未出现的画面。内录画面还包含录制时绘制的检测框和中心标记。判定识别准确率需要独立的逐帧标注。
+
+## Nano 独立程序
+
+在项目根目录运行 `./build_nano.sh`，生成 Nano 主程序、测试程序及配套 `build-nano/lib/`。根目录 `CMakeLists.txt` 统一管理 Nano 构建与开发机测试，共用实现通过静态库复用。
+
+`aim_light_test` 提供视觉 MJPEG 预览，TCP 端口 5000；`camera_compressed_stream_test` 提供灰度相机采集传输，端口 5001；`camera_calibration_stream` 提供原始标定画面，端口 5002。这些程序均独占相机。
+
+`main_test` 与正式程序共用配置读取、检测器及状态机，默认使用 `--test`，发送速度设定值。`--normal` 切换 Offboard 并解锁。预检要求心跳、光流测距、本地位置和航向连续有效，时间由 `preflight_stable_seconds` 指定。预检总等待上限为 `preflight_stable_seconds + message_timeout_ms / 1000` 秒，当前为 6 秒；超时或串口通信停止时结束启动。诊断包含引导灯距离和轴比、Armor 二维中心、水平与垂直角误差、当前中心到位标记、前飞计时、后退进度及速度指令。
+
+串口与飞控配置保持一致，当前为 `/dev/ttyS1`、230400 baud。程序按 `send_rate_hz` 请求 `OPTICAL_FLOW_RAD`（106）、`LOCAL_POSITION_NED`（32）和 `ATTITUDE`（30）并等待确认，航向使用 `ATTITUDE.yaw`。本地位置有效期为 500 毫秒，航向有效期为 1 秒。`GLOBAL_POSITION_INT` 的相对高度为可选观测，缺少该数据时起飞和搜索使用光流测距高度。心跳和光流失效时停止运动；前飞与后退期间，本地位置或航向无效、时间倒退或位置突变会进入 `FAILSAFE`。
+
+完整任务执行 `TAKEOFF → TRACK/SEARCH → ARMOR_ALIGN → FLY_FORWARD → FLY_BACKWARD → LAND`。`TRACK` 每帧同时检测引导灯与 Armor；引导灯距离处于 `0.40±0.10` 米、当前及平均轴比达到 `0.87`、形状稳定达到 `0.15` 秒要求且当前 Armor 可见时进入 `ARMOR_ALIGN`。该状态通过 yaw 修正水平中心、通过升降修正垂直中心，前后和横向速度为零；Armor 不可见时当帧停止，连续丢失或调整总超时进入降落。
+
+当前有效二维 Armor 观测的原始水平、垂直中心误差均不超过 `center_tolerance_px` 时，当帧进入前飞；5 像素容差包含 `x=155..165、y=85..95` 的边界。`advance_speed_mps` 和 `advance_duration_seconds` 控制前飞，`retreat_distance_m` 控制后退距离。后退使用飞控本地位置沿固定航向的位移投影，接近目标时减速；实际定位精度和飞行响应需要通过硬件验证。开发机运动学及交叉编译验证范围限于软件和构建结果。

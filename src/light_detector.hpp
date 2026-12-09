@@ -32,6 +32,8 @@ struct LightResult {
     float estimated_distance = -1.0f;
 };
 
+bool validLightDetectorParams(const LightDetectorParams& params);
+
 // 支持 CV_8UC3 BGR（优先，执行绿色分割）和 CV_8UC1 灰度兼容输入。
 LightResult detectLight(const cv::Mat& image,
                         const LightDetectorParams& params,

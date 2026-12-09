@@ -239,12 +239,8 @@ struct Camera::Impl {
     }
 
     bool hasVpssResources() const {
-        if (vpss_initialized || vpss_started || vpss_bound ||
-            vpss_pool_attached_ || vpss_pool_ != VB_INVALID_POOLID) return true;
-        for (int channel = 0; channel < VPSS_MAX_PHY_CHN_NUM; ++channel) {
-            if (vpss_chn_enable_[channel]) return true;
-        }
-        return false;
+        return vpss_initialized || vpss_started || vpss_bound || vpss_channel_enabled ||
+               vpss_pool_attached_ || vpss_pool_ != VB_INVALID_POOLID;
     }
 
     bool hasHardwareResources() const {
@@ -306,7 +302,6 @@ struct Camera::Impl {
             return false;
         }
 
-        vi_config = vi;
         rc = SAMPLE_PLAT_SYS_INIT(sensor_size);                               // 初始化系统级资源
         if (rc != CVI_SUCCESS) {
             setError("SAMPLE_PLAT_SYS_INIT failed: " + std::to_string(rc));
@@ -523,21 +518,21 @@ struct Camera::Impl {
         group_attr.u32MaxH = static_cast<CVI_U32>(input_height);
         group_attr.u8VpssDev = 0;
 
-        VPSS_CHN_ATTR_S channel_attr[VPSS_MAX_PHY_CHN_NUM]{};
-        channel_attr[kVpssChannel].u32Width = static_cast<CVI_U32>(output_width_);
-        channel_attr[kVpssChannel].u32Height = static_cast<CVI_U32>(output_height_);
-        channel_attr[kVpssChannel].enVideoFormat = VIDEO_FORMAT_LINEAR;
-        channel_attr[kVpssChannel].enPixelFormat =
+        VPSS_CHN_ATTR_S channel_attr{};
+        channel_attr.u32Width = static_cast<CVI_U32>(output_width_);
+        channel_attr.u32Height = static_cast<CVI_U32>(output_height_);
+        channel_attr.enVideoFormat = VIDEO_FORMAT_LINEAR;
+        channel_attr.enPixelFormat =
             output_format_ == Camera::OutputFormat::Yuv420Planar
                 ? PIXEL_FORMAT_YUV_PLANAR_420
                 : PIXEL_FORMAT_NV21;
-        channel_attr[kVpssChannel].stFrameRate.s32SrcFrameRate = fps;
-        channel_attr[kVpssChannel].stFrameRate.s32DstFrameRate = fps;
-        channel_attr[kVpssChannel].u32Depth = 0;
-        channel_attr[kVpssChannel].bMirror = CVI_FALSE;
-        channel_attr[kVpssChannel].bFlip = CVI_FALSE;
-        channel_attr[kVpssChannel].stAspectRatio.enMode = ASPECT_RATIO_NONE;
-        channel_attr[kVpssChannel].stNormalize.bEnable = CVI_FALSE;
+        channel_attr.stFrameRate.s32SrcFrameRate = fps;
+        channel_attr.stFrameRate.s32DstFrameRate = fps;
+        channel_attr.u32Depth = 0;
+        channel_attr.bMirror = CVI_FALSE;
+        channel_attr.bFlip = CVI_FALSE;
+        channel_attr.stAspectRatio.enMode = ASPECT_RATIO_NONE;
+        channel_attr.stNormalize.bEnable = CVI_FALSE;
 
         const CVI_S32 mode_rc = CVI_SYS_SetVPSSMode(VPSS_MODE_SINGLE);
         if (mode_rc != CVI_SUCCESS) {
@@ -558,7 +553,7 @@ struct Camera::Impl {
             stopVpss();
             return false;
         }
-        rc = CVI_VPSS_SetChnAttr(kVpssGroup, kVpssChannel, &channel_attr[kVpssChannel]);
+        rc = CVI_VPSS_SetChnAttr(kVpssGroup, kVpssChannel, &channel_attr);
         if (rc != CVI_SUCCESS) {
             setError("CVI_VPSS_SetChnAttr 失败：" + std::to_string(rc));
             stopVpss();
@@ -570,7 +565,7 @@ struct Camera::Impl {
             stopVpss();
             return false;
         }
-        vpss_chn_enable_[kVpssChannel] = CVI_TRUE;
+        vpss_channel_enabled = true;
 
         // 缩放输出不能依赖只按传感器尺寸创建的公共池。官方 VENC
         // sample 会为缩放通道建立独立 VB pool，否则 VPSS 可能启动
@@ -580,7 +575,7 @@ struct Camera::Impl {
             pool_config.u32BlkSize = COMMON_GetPicBufferSize(
                 static_cast<CVI_U32>(output_width_),
                 static_cast<CVI_U32>(output_height_),
-                channel_attr[kVpssChannel].enPixelFormat,
+                channel_attr.enPixelFormat,
                 DATA_BITWIDTH_8,
                 COMPRESS_MODE_NONE,
                 DEFAULT_ALIGN);
@@ -678,19 +673,13 @@ struct Camera::Impl {
     }
 
     void stopVpss() {
-        for (int channel = 0; channel < VPSS_MAX_PHY_CHN_NUM; ++channel) {
-            if (!vpss_chn_enable_[channel]) continue;
-            const CVI_S32 rc = CVI_VPSS_DisableChn(kVpssGroup, channel);
-            if (rc == CVI_SUCCESS) {
-                vpss_chn_enable_[channel] = CVI_FALSE;
-            } else {
-                std::fprintf(stderr, "[camera] CVI_VPSS_DisableChn(%d) 失败：%d\n", channel, rc);
+        if (vpss_channel_enabled) {
+            const CVI_S32 rc = CVI_VPSS_DisableChn(kVpssGroup, kVpssChannel);
+            if (rc != CVI_SUCCESS) {
+                std::fprintf(stderr, "[camera] CVI_VPSS_DisableChn(%d) 失败：%d\n", kVpssChannel, rc);
+                return;
             }
-        }
-
-        // 通道未成功禁用时不能继续停组或拆池，否则会留下仍引用 VB pool 的 VPSS。
-        for (int channel = 0; channel < VPSS_MAX_PHY_CHN_NUM; ++channel) {
-            if (vpss_chn_enable_[channel]) return;
+            vpss_channel_enabled = false;
         }
 
         if (vpss_started) {
@@ -745,10 +734,10 @@ struct Camera::Impl {
     bool vpss_initialized = false;
     bool vpss_started = false;
     bool vpss_bound = false;
+    bool vpss_channel_enabled = false;
     VB_POOL vpss_pool_ = VB_INVALID_POOLID;
     bool vpss_pool_attached_ = false;
     Camera::OutputFormat output_format_ = Camera::OutputFormat::Nv21;
-    CVI_BOOL vpss_chn_enable_[VPSS_MAX_PHY_CHN_NUM]{};
     SAMPLE_VI_CONFIG_S vi_config{};
     bool opened = false;
     std::string last_error;

@@ -4,14 +4,16 @@
 #include <cmath>
 #include <limits>
 #include <opencv2/imgproc.hpp>
+#if CV_VERSION_MAJOR >= 5
 #include <opencv2/geometry/2d.hpp>
+#endif
 
-namespace {
-bool validParams(const LightDetectorParams& p) {
+bool validLightDetectorParams(const LightDetectorParams& p) {
     return p.binary_threshold >= 0 && p.binary_threshold <= 255 &&
            p.min_area >= 0 && p.max_area >= p.min_area &&
            std::isfinite(p.min_circularity) && p.min_circularity >= 0.0f && p.min_circularity <= 1.0f &&
            std::isfinite(p.max_aspect_ratio_diff) && p.max_aspect_ratio_diff >= 0.0f &&
+           p.max_aspect_ratio_diff <= 1.0f &&
            p.green_hue_min >= 0 && p.green_hue_min <= 179 &&
            p.green_hue_max >= 0 && p.green_hue_max <= 179 &&
            p.green_hue_min <= p.green_hue_max &&
@@ -20,6 +22,7 @@ bool validParams(const LightDetectorParams& p) {
            std::isfinite(p.min_green_ratio) && p.min_green_ratio >= 0.0f && p.min_green_ratio <= 1.0f;
 }
 
+namespace {
 float clamp01(float value) {
     return std::max(0.0f, std::min(1.0f, value));
 }
@@ -31,7 +34,7 @@ LightResult detectLight(const cv::Mat& image,
                         float camera_focal_px) {
     LightResult result;
     if (image.empty() || (image.type() != CV_8UC1 && image.type() != CV_8UC3) ||
-        !validParams(params) || !std::isfinite(physical_diameter_m) || physical_diameter_m <= 0.0f ||
+        !validLightDetectorParams(params) || !std::isfinite(physical_diameter_m) || physical_diameter_m <= 0.0f ||
         !std::isfinite(camera_focal_px) || camera_focal_px < 0.0f) {
         return result;
     }

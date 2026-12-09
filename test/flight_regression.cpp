@@ -17,6 +17,7 @@ void checkHeightSpeedControl() {
     config.takeoff_speed_mps = 0.2f;
     config.max_vertical_speed_mps = 0.08f;
     config.height_tolerance_m = 0.0625f;
+    config.front_stable_seconds = 0.10f;
     const auto start = std::chrono::steady_clock::now();
     const auto time = [&](double seconds) {
         return start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -78,10 +79,12 @@ void checkHeightSpeedControl() {
     check(sm.state() == FlightState::Track && near(command.vz, 0.0f),
           "短暂丢失目标时保持垂直速度为零");
     target.z_m = config.target_distance_m;
-    command = sm.update(fc, target, time(2));
+    const ArmorTarget visible_armor{true, 0.0f, -20.0f, 0.0f, -0.10f};
+    for (int i = 0; i < 15 && sm.state() == FlightState::Track; ++i)
+        command = sm.update(fc, target, time(2.0 + i * 0.05), visible_armor);
     check(sm.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy == 0.0f &&
-              command.vz == 0.0f && command.vyaw == 0.0f,
-          "arrival switches directly to Armor adjustment and stops motion");
+              command.vz < 0.0f && command.vyaw == 0.0f,
+          "正面到位且可见 Armor 时立即根据二维中心上升");
 
     sm.reset();
     fc.height_m = 0;
@@ -113,6 +116,7 @@ int main() {
     checkHeightSpeedControl();
     cv::FileStorage fly("config/fly_config.yaml", cv::FileStorage::READ);
     StateMachineConfig config;
+    config.front_stable_seconds = 0.10f;
     fly["target_distance_m"] >> config.target_distance_m;
     fly["search_timeout_seconds"] >> config.search_timeout_seconds;
     fly["height_tolerance_m"] >> config.height_tolerance_m;
@@ -126,16 +130,18 @@ int main() {
         return start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds));
     };
     VisionTarget target{true, 0, 0, config.target_distance_m + 0.01f};
+    const ArmorTarget visible_armor{true, 0.0f, -20.0f, 0.0f, -0.10f};
     FlightStateMachine sm(config);
     sm.update(fc, target, time(0));
     check(sm.state() == FlightState::Track, "enter Track");
     target.z_m = config.target_distance_m;
-    sm.update(fc, target, time(0.1));
+    for (int i = 0; i < 20 && sm.state() == FlightState::Track; ++i)
+        sm.update(fc, target, time(0.1 + i * 0.05), visible_armor);
     check(sm.state() == FlightState::ArmorAlign,
-          "接近距离内立即进入 Armor 调整");
+          "正面距离到位且可见 Armor 后进入中心调整");
     check(sm.diagnostics().armor_switch_distance_reached,
           "记录 Armor 切换条件");
-    auto command = sm.update(fc, VisionTarget{}, time(0.2));
+    auto command = sm.update(fc, VisionTarget{}, time(1.2));
     check(sm.state() == FlightState::ArmorAlign && command.vx == 0 && command.vy == 0 &&
               command.vz == 0 && command.vyaw == 0,
           "Armor 调整等待识别时保持停止");
@@ -144,16 +150,22 @@ int main() {
     sm.reset();
     target.z_m = config.target_distance_m + 0.01f;
     sm.update(fc, target, time(10));
-    check(sm.state() == FlightState::Track, "接近距离外保持 TRACK");
+    check(sm.state() == FlightState::Track, "缺少 Armor 观测时保持 TRACK");
     target.ellipse_axis_ratio = 0.1f;
     target.x_m = 0.3f;
     target.y_m = 0.3f;
-    sm.update(fc, target, time(10.1));
-    check(sm.state() == FlightState::Track, "接近距离外不受引导灯形状和位置影响而提前切换");
+    sm.update(fc, target, time(10.1), visible_armor);
+    check(sm.state() == FlightState::Track, "Armor 可见但引导灯轴比不足时继续正面调整");
     target.z_m = config.target_distance_m;
-    sm.update(fc, target, time(10.2));
-    check(sm.state() == FlightState::ArmorAlign, "到达切换边界立即进入 Armor 调整");
-    std::cout << "PASS: 切换距离边界和引导灯稳定条件独立\n";
+    sm.update(fc, target, time(10.2), visible_armor);
+    check(sm.state() == FlightState::Track, "距离到位后继续修正引导灯位置和观察方向");
+    target.x_m = 0.08f;
+    target.y_m = -0.05f;
+    target.ellipse_axis_ratio = 1.0f;
+    for (int i = 0; i < 80 && sm.state() == FlightState::Track; ++i)
+        sm.update(fc, target, time(10.25 + i * 0.05), visible_armor);
+    check(sm.state() == FlightState::ArmorAlign, "引导灯大致正对后通过可见 Armor 接管中心控制");
+    std::cout << "PASS: 切换同时检查距离、轴比和 Armor 可见性\n";
 
     sm.reset();
     target = {true, 0.2f, 0.1f, 1.0f};

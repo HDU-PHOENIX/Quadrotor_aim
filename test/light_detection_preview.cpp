@@ -1,9 +1,15 @@
 #include "camera.hpp"
 #include "light_detector.hpp"
 #include "armor_detector.hpp"
+#include "state_machine.hpp"
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
+#if CV_VERSION_MAJOR >= 5
+#include <opencv2/geometry.hpp>
+#else
+#include <opencv2/calib3d.hpp>
+#endif
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -157,13 +163,10 @@ bool readFloat(const cv::FileStorage& file, const char* key, float& value) {
 struct ShapeProbeConfig {
     float target_distance_m = 0.0f;
     float preferred_ratio = 0.0f;
-    float lateral_speed_mps = 0.0f;
-    float yaw_speed_radps = 0.0f;
     float interval_seconds = 0.0f;
     float min_improvement = 0.0f;
-    float max_lateral_speed_mps = 0.0f;
-    float max_yaw_speed_radps = 0.0f;
-    float max_forward_speed_mps = 0.0f;
+    float target_y_offset_ratio = 0.0f;
+    StateMachineConfig motion;
 };
 
 bool loadShapeProbeConfig(ShapeProbeConfig& config) {
@@ -174,19 +177,24 @@ bool loadShapeProbeConfig(ShapeProbeConfig& config) {
     }
     const bool ok = readFloat(file, "target_distance_m", config.target_distance_m) &&
         readFloat(file, "track_min_ellipse_ratio", config.preferred_ratio) &&
-        readFloat(file, "shape_probe_speed_mps", config.lateral_speed_mps) &&
-        readFloat(file, "shape_probe_yaw_radps", config.yaw_speed_radps) &&
         readFloat(file, "shape_probe_interval_seconds", config.interval_seconds) &&
         readFloat(file, "shape_probe_min_improvement", config.min_improvement) &&
-        readFloat(file, "lateral_speed_mps", config.max_lateral_speed_mps) &&
-        readFloat(file, "track_yaw_max_radps", config.max_yaw_speed_radps) &&
-        readFloat(file, "forward_speed_mps", config.max_forward_speed_mps);
+        readFloat(file, "shape_probe_angular_speed_radps", config.motion.shape_probe_angular_speed_radps) &&
+        readFloat(file, "light_target_y_offset_ratio", config.target_y_offset_ratio) &&
+        readFloat(file, "lateral_speed_mps", config.motion.max_lateral_speed_mps) &&
+        readFloat(file, "yaw_max_radps", config.motion.max_track_yaw_radps) &&
+        readFloat(file, "forward_speed_mps", config.motion.max_forward_speed_mps) &&
+        readFloat(file, "front_observe_forward_speed_mps", config.motion.front_observe_forward_speed_mps);
     if (!ok || config.target_distance_m <= 0.0f ||
         config.preferred_ratio <= 0.0f ||
-        config.preferred_ratio > 1.0f || config.lateral_speed_mps < 0.0f ||
-        config.yaw_speed_radps < 0.0f || config.interval_seconds <= 0.0f ||
-        config.min_improvement < 0.0f || config.max_lateral_speed_mps <= 0.0f ||
-        config.max_yaw_speed_radps <= 0.0f || config.max_forward_speed_mps <= 0.0f) {
+        config.preferred_ratio > 1.0f || config.interval_seconds <= 0.0f ||
+        config.min_improvement <= 0.0f || config.min_improvement > 1.0f ||
+        config.motion.shape_probe_angular_speed_radps <= 0.0f ||
+        config.target_y_offset_ratio < 0.0f || config.target_y_offset_ratio > 0.40f ||
+        config.motion.max_lateral_speed_mps <= 0.0f ||
+        config.motion.max_track_yaw_radps <= 0.0f || config.motion.max_forward_speed_mps <= 0.0f ||
+        config.motion.front_observe_forward_speed_mps <= 0.0f ||
+        config.motion.front_observe_forward_speed_mps > config.motion.max_forward_speed_mps) {
         std::cerr << "[配置] fly_config.yaml 中形状探测参数缺失或无效。\n";
         return false;
     }
@@ -195,72 +203,53 @@ bool loadShapeProbeConfig(ShapeProbeConfig& config) {
 
 class ShapeProbePreview {
 public:
-    explicit ShapeProbePreview(ShapeProbeConfig config) : config_(config) {}
-
-    void update(const LightResult& result, std::chrono::steady_clock::time_point now) {
-        const bool eligible = result.found && result.estimated_distance > 0.0f &&
-            result.estimated_distance > config_.target_distance_m;
-        const float ratio = result.ellipse_axis_ratio;
-        if (!eligible) {
-            initialized_ = false;
-            active_ = false;
-            return;
-        }
-        if (ratio >= config_.preferred_ratio) {
-            initialized_ = false;
-            active_ = false;
-            return;
-        }
-        if (!initialized_) {
-            filtered_ratio_ = ratio;
-            baseline_ratio_ = ratio;
-            probe_started_ = now;
-            active_ = true;
-            initialized_ = true;
-        } else {
-            filtered_ratio_ = 0.25f * ratio + 0.75f * filtered_ratio_;
-            const auto interval = std::chrono::duration_cast<
-                std::chrono::steady_clock::duration>(
-                std::chrono::duration<float>(config_.interval_seconds));
-            if (now - probe_started_ >= interval && active_) {
-                if (filtered_ratio_ - baseline_ratio_ < config_.min_improvement) {
-                    orbit_direction_ = -orbit_direction_;
-                }
-                baseline_ratio_ = filtered_ratio_;
-                probe_started_ = now;
-            }
-        }
+    ShapeProbePreview(ShapeProbeConfig config, const cv::Mat& camera_matrix,
+                      const cv::Mat& dist_coeffs, cv::Size image_size)
+        : config_(config), trend_(config.interval_seconds, config.min_improvement,
+                                  4.0f / kStreamFps) {
+        vision_.camera_matrix = camera_matrix;
+        vision_.dist_coeffs = dist_coeffs;
+        std::vector<cv::Point2f> reference;
+        cv::undistortPoints(std::vector<cv::Point2f>{{image_size.width * 0.5f,
+            image_size.height * (0.5f + config.target_y_offset_ratio)}}, reference,
+            camera_matrix, dist_coeffs);
+        config_.motion.guide_ray_x = reference[0].x;
     }
 
-    std::string direction(const LightResult& result, int image_width) const {
-        if (result.found && result.ellipse_axis_ratio >= config_.preferred_ratio) {
-            return "RATIO OK: no orbit correction";
+    void update(const LightResult& result, std::chrono::steady_clock::time_point now) {
+        target_ = makeVisionTarget(result, vision_);
+        motion_ = {};
+        if (!target_.valid || result.ellipse_axis_ratio >= config_.preferred_ratio) {
+            trend_.pause();
+            return;
         }
-        if (!result.found || !initialized_ || !active_ ||
-            result.estimated_distance <= config_.target_distance_m) {
-            return "WAIT: target outside probe range";
-        }
-        const float vy = orbit_direction_ * std::min(
-            config_.lateral_speed_mps, config_.max_lateral_speed_mps);
-        const float orbit_yaw_speed = std::min(
-            {config_.yaw_speed_radps, config_.max_yaw_speed_radps,
-             std::abs(vy) / result.estimated_distance});
-        const float normalized_center_error =
-            (result.center.x - image_width * 0.5f) / (image_width * 0.5f);
-        const float center_yaw = -normalized_center_error * config_.max_yaw_speed_radps;
-        const float yaw = std::max(-config_.max_yaw_speed_radps,
-            std::min(config_.max_yaw_speed_radps,
-                     center_yaw - orbit_direction_ * orbit_yaw_speed));
-        const float distance_error = result.estimated_distance - config_.target_distance_m;
+        const int orbit_direction = trend_.direction();
+        const float bearing = std::atan2(target_.x_m, target_.z_m) -
+                              std::atan(config_.motion.guide_ray_x);
+        const float center_yaw = -0.15f * bearing;
+        const float distance_error = target_.z_m - config_.target_distance_m;
         const float shape_scale = std::max(0.25f, std::min(
-            1.0f, result.ellipse_axis_ratio / config_.preferred_ratio));
+            1.0f, target_.ellipse_axis_ratio / config_.preferred_ratio));
         constexpr float kPositionGain = 0.55f;
         const float forward_command = -kPositionGain * distance_error;
-        const float vx = std::max(-config_.max_forward_speed_mps,
-            std::min(config_.max_forward_speed_mps, forward_command)) * shape_scale;
+        const float vx = std::max(-config_.motion.max_forward_speed_mps,
+            std::min(config_.motion.max_forward_speed_mps, forward_command)) * shape_scale;
+        motion_ = makeShapeProbeMotion(
+            config_.motion, target_, orbit_direction, vx, center_yaw);
+        const int next_direction = trend_.update(
+            result.ellipse_axis_ratio, now, motion_.angular_speed_radps > 0.0f);
+        if (next_direction != orbit_direction)
+            motion_ = makeShapeProbeMotion(config_.motion, target_, next_direction, vx, center_yaw);
+    }
+
+    std::string direction() const {
+        if (target_.valid && target_.ellipse_axis_ratio >= config_.preferred_ratio)
+            return "RATIO OK: no orbit correction";
+        if (!target_.valid) return "WAIT: no valid orbit observation";
         char text[160];
-        std::snprintf(text, sizeof(text), "ORBIT %s vx=%.2f vy=%+.2f yaw=%+.2f",
-                      orbit_direction_ > 0 ? "LEFT" : "RIGHT", vx, vy, yaw);
+        std::snprintf(text, sizeof(text), "ORBIT %s w=%.3f vy=%+.3f yaw=%+.3f",
+                      trend_.direction() > 0 ? "L" : "R", motion_.angular_speed_radps,
+                      motion_.command.vy, motion_.command.vyaw);
         return text;
     }
 
@@ -268,12 +257,10 @@ public:
 
 private:
     ShapeProbeConfig config_;
-    bool initialized_ = false;
-    bool active_ = false;
-    int orbit_direction_ = 1;
-    float filtered_ratio_ = 1.0f;
-    float baseline_ratio_ = 1.0f;
-    std::chrono::steady_clock::time_point probe_started_{};
+    RuntimeConfig vision_;
+    VisionTarget target_;
+    ShapeProbeMotion motion_;
+    AxisRatioProbe trend_;
 };
 
 bool loadCameraConfig(int& width, int& height, float& focal_px,
@@ -369,12 +356,8 @@ void drawArmorOverlay(cv::Mat& frame, const ArmorResult& armor,
         cv::drawMarker(frame, armor.pixel_center, cv::Scalar(0, 0, 255), cv::MARKER_CROSS, 12, 2);
         if (!draw_text) return;
         char line[128];
-        if (armor.pose_valid) {
-            std::snprintf(line, sizeof(line), "ARMOR %s Z=%.2fm err=%.1fpx",
-                          params.color.c_str(), armor.tvec[2], armor.reproj_err);
-        } else {
-            std::snprintf(line, sizeof(line), "ARMOR %s FOUND PNP INVALID", params.color.c_str());
-        }
+        std::snprintf(line, sizeof(line), "ARMOR %s CENTER=(%.1f,%.1f)",
+                      params.color.c_str(), armor.pixel_center.x, armor.pixel_center.y);
         cv::putText(frame, line, cv::Point(8, frame.rows - 30), cv::FONT_HERSHEY_SIMPLEX,
                     0.42, cv::Scalar(0, 165, 255), 1, cv::LINE_AA);
     } else {
@@ -408,7 +391,7 @@ void drawOverlay(cv::Mat& frame, const LightResult& result, double fps,
         cv::putText(frame, "GREEN NOT FOUND", cv::Point(8, 24), cv::FONT_HERSHEY_SIMPLEX,
                     0.6, cv::Scalar(0, 0, 255), 2);
     }
-    const std::string direction = "SHAPE: " + shape_probe.direction(result, frame.cols);
+    const std::string direction = "SHAPE: " + shape_probe.direction();
     cv::putText(frame, direction, cv::Point(8, 72), cv::FONT_HERSHEY_SIMPLEX,
                 0.36, cv::Scalar(255, 255, 0), 1);
     char fps_text[48];
@@ -435,7 +418,8 @@ int main() {
     }
     ShapeProbeConfig shape_config;
     if (!loadShapeProbeConfig(shape_config)) return 2;
-    ShapeProbePreview shape_probe(shape_config);
+    ShapeProbePreview shape_probe(shape_config, armor_camera_matrix, armor_dist_coeffs,
+                                  cv::Size(width, height));
     bool draw_text_overlay = false;
     if (!loadRecordOverlay(draw_text_overlay)) return 2;
 
@@ -484,8 +468,7 @@ int main() {
             continue;
         }
         const LightResult result = detectLight(frame, params, kLightDiameterM, focal_px);
-        const ArmorResult armor_result = detectArmor(
-            frame, armor_params, armor_camera_matrix, armor_dist_coeffs);
+        const ArmorResult armor_result = detectArmor(frame, armor_params);
         shape_probe.update(result, std::chrono::steady_clock::now());
         const double elapsed = std::chrono::duration<double>(start - last_report).count();
         const double fps = elapsed > 0.0 ? 1.0 / elapsed : 0.0;

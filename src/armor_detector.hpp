@@ -24,10 +24,6 @@ struct ArmorParams {
     float max_vertical_offset_ratio = 0.8f;
     float min_center_spacing_ratio = 0.8f;
     float max_center_spacing_ratio = 4.5f;
-    float light_length_m = 0.070f;
-    float light_width_m = 0.008f;
-    float outer_spacing_m = 0.140f;
-    float max_reprojection_error_px = 8.0f;
 };
 
 struct LightBar {
@@ -42,16 +38,12 @@ struct LightBar {
 
 struct ArmorResult {
     bool found = false;
-    bool pose_valid = false;
+    // 两条灯条的中心线端点，顺序为左上、右上、右下、左下。
     std::vector<cv::Point2f> corners;
+    // 两条灯条中心的中点，单位像素。
     cv::Point2f pixel_center{0.0f, 0.0f};
-    cv::Vec3d tvec{0.0, 0.0, 0.0};
-    double reproj_err = 0.0;
 };
 
 bool loadArmorParams(const std::string& path, ArmorParams& params);
 
-ArmorResult detectArmor(const cv::Mat& image,
-                        const ArmorParams& params,
-                        const cv::Mat& camera_matrix,
-                        const cv::Mat& dist_coeffs);
+ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params);

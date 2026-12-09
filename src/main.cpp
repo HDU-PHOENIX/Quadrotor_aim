@@ -1,5 +1,4 @@
 #include "camera.hpp"
-#include "camera_intrinsics.hpp"
 #include "communicate.hpp"
 #include "light_detector.hpp"
 #include "state_machine.hpp"
@@ -25,209 +24,19 @@ constexpr int kSensorHeight = 720;
 constexpr int kSensorFps = 60;
 constexpr int kImageWidth = 320;
 constexpr int kImageHeight = 180;
-constexpr int kTargetLoopHz = 20;
 std::atomic<bool> g_running{true};
 
 void handleSignal(int) { g_running.store(false); }
 
-struct RuntimeConfig {
-    CommunicateConfig communication;
-    StateMachineConfig flight;
-    LightDetectorParams light;
-    ArmorParams armor;
-    cv::Mat camera_matrix;
-    cv::Mat dist_coeffs;
-    int preflight_stable_seconds = 5;
-    float light_diameter_m = 0.055f;
-    float focal_x_px = 0.0f;
-    float focal_y_px = 0.0f;
-    float principal_x_px = 0.0f;
-    float principal_y_px = 0.0f;
-    float log_interval_seconds = 2.0f;
-    bool record_video = false;
-    bool record_overlay = false;
-};
-
-bool readNumber(const cv::FileStorage& file, const char* key, float& value) {
-    const cv::FileNode node = file[key];
-    if (node.empty()) return false;
-    node >> value;
-    return std::isfinite(value);
-}
-
-bool loadConfig(const std::string& fly_path, const std::string& camera_path,
-                const std::string& armor_path,
-                RuntimeConfig& config) {
-    cv::FileStorage fly(fly_path, cv::FileStorage::READ);
-    if (!fly.isOpened()) {
-        std::cerr << "[配置] 无法打开飞行配置文件：" << fly_path << '\n';
-        return false;
-    }
-
-    std::string device;
-    fly["serial_device"] >> device;
-    if (!device.empty()) config.communication.device = device;
-    fly["baud_rate"] >> config.communication.baud;
-    fly["send_rate_hz"] >> config.communication.send_rate_hz;
-    fly["message_timeout_ms"] >> config.communication.command_timeout_ms;
-    fly["preflight_stable_seconds"] >> config.preflight_stable_seconds;
-    float record_video = 0.0f;
-    if (!readNumber(fly, "record_video", record_video)) record_video = 0.0f;
-    if (record_video != 0.0f && record_video != 1.0f) {
-        std::cerr << "[配置] record_video 只能填写 0 或 1。\n";
-        return false;
-    }
-    config.record_video = record_video > 0.5f;
-    float record_overlay = 0.0f;
-    if (!readNumber(fly, "record_overlay", record_overlay)) record_overlay = 0.0f;
-    if (record_overlay != 0.0f && record_overlay != 1.0f) {
-        std::cerr << "[配置] record_overlay 只能填写 0 或 1。\n";
-        return false;
-    }
-    config.record_overlay = record_overlay > 0.5f;
-
-    bool ok = true;
-    ok &= readNumber(fly, "flight_height_m", config.flight.flight_height_m);
-    ok &= readNumber(fly, "takeoff_speed_mps", config.flight.takeoff_speed_mps);
-    ok &= readNumber(fly, "height_tolerance_m", config.flight.height_tolerance_m);
-    ok &= readNumber(fly, "search_timeout_seconds", config.flight.search_timeout_seconds);
-    // 新增参数兼容旧配置：未配置时使用状态机默认值。
-    if (!readNumber(fly, "target_loss_hold_seconds", config.flight.target_loss_hold_seconds)) {
-        config.flight.target_loss_hold_seconds = StateMachineConfig{}.target_loss_hold_seconds;
-    }
-    float yaw_deg_s = 0.0f;
-    ok &= readNumber(fly, "search_yaw_speed_deg_s", yaw_deg_s);
-    config.flight.max_search_yaw_radps = yaw_deg_s * static_cast<float>(CV_PI / 180.0);
-    ok &= readNumber(fly, "target_distance_m", config.flight.target_distance_m);
-    ok &= readNumber(fly, "forward_speed_mps", config.flight.max_forward_speed_mps);
-    ok &= readNumber(fly, "lateral_speed_mps", config.flight.max_lateral_speed_mps);
-    ok &= readNumber(fly, "vertical_speed_mps", config.flight.max_vertical_speed_mps);
-    ok &= readNumber(fly, "landing_speed_mps", config.flight.landing_speed_mps);
-    ok &= readNumber(fly, "landing_stop_height_m", config.flight.landing_height_m);
-    if (!readNumber(fly, "landing_guard_seconds", config.flight.landing_guard_seconds)) {
-        config.flight.landing_guard_seconds = StateMachineConfig{}.landing_guard_seconds;
-    }
-    ok &= readNumber(fly, "track_yaw_max_radps", config.flight.max_track_yaw_radps);
-    ok &= readNumber(fly, "track_min_ellipse_ratio", config.flight.preferred_ellipse_axis_ratio);
-    if (!readNumber(fly, "front_observe_far_ellipse_ratio",
-                    config.flight.front_observe_far_ellipse_ratio)) {
-        config.flight.front_observe_far_ellipse_ratio =
-            StateMachineConfig{}.front_observe_far_ellipse_ratio;
-    }
-    if (!readNumber(fly, "front_observe_forward_speed_mps",
-                    config.flight.front_observe_forward_speed_mps)) {
-        config.flight.front_observe_forward_speed_mps =
-            StateMachineConfig{}.front_observe_forward_speed_mps;
-    }
-    if (!readNumber(fly, "front_observe_distance_m", config.flight.front_observe_distance_m)) {
-        config.flight.front_observe_distance_m = StateMachineConfig{}.front_observe_distance_m;
-    }
-    if (!readNumber(fly, "front_stable_seconds", config.flight.front_stable_seconds)) {
-        config.flight.front_stable_seconds = StateMachineConfig{}.front_stable_seconds;
-    }
-    ok &= readNumber(fly, "shape_probe_speed_mps", config.flight.shape_probe_speed_mps);
-    if (!readNumber(fly, "shape_probe_yaw_radps", config.flight.shape_probe_yaw_radps)) {
-        config.flight.shape_probe_yaw_radps = StateMachineConfig{}.shape_probe_yaw_radps;
-    }
-    ok &= readNumber(fly, "shape_probe_interval_seconds", config.flight.shape_probe_interval_seconds);
-    ok &= readNumber(fly, "shape_probe_min_improvement", config.flight.shape_probe_min_improvement);
-    if (!loadArmorAimConfig(fly, config.flight.armor) ||
-        !loadArmorParams(armor_path, config.armor)) {
-        std::cerr << "[配置] Armor 中心调整参数或灯条检测参数无效。\n";
-        return false;
-    }
-    ok &= readNumber(fly, "light_diameter_m", config.light_diameter_m);
-    ok &= readNumber(fly, "log_interval_seconds", config.log_interval_seconds);
-
-    cv::FileStorage camera(camera_path, cv::FileStorage::READ);
-    if (!camera.isOpened()) {
-        std::cerr << "[配置] 无法打开相机配置文件：" << camera_path << '\n';
-        return false;
-    }
-    cv::Mat matrix;
-    if (!readScaledCameraMatrix(camera, cv::Size(kImageWidth, kImageHeight), matrix)) {
-        std::cerr << "[配置] 相机内参或其对应的标定分辨率无效。\n";
-        return false;
-    }
-    config.camera_matrix = matrix;
-    if (!readDistortionCoefficients(camera, config.dist_coeffs)) {
-        std::cerr << "[配置] 相机畸变系数无效。\n";
-        return false;
-    }
-    config.focal_x_px = static_cast<float>(matrix.at<double>(0, 0));
-    config.focal_y_px = static_cast<float>(matrix.at<double>(1, 1));
-    config.principal_x_px = static_cast<float>(matrix.at<double>(0, 2));
-    config.principal_y_px = static_cast<float>(matrix.at<double>(1, 2));
-    if (!std::isfinite(config.focal_x_px) || config.focal_x_px <= 0.0f ||
-        !std::isfinite(config.focal_y_px) || config.focal_y_px <= 0.0f ||
-        !std::isfinite(config.principal_x_px) || !std::isfinite(config.principal_y_px)) {
-        std::cerr << "[配置] 相机内参数值无效。\n";
-        return false;
-    }
-    // 继续使用已有相机配置中的引导灯识别阈值，不改动检测算法本身。
-    camera["light_threshold"] >> config.light.binary_threshold;
-    camera["light_min_area"] >> config.light.min_area;
-    camera["light_max_area"] >> config.light.max_area;
-    camera["light_min_circularity"] >> config.light.min_circularity;
-    camera["light_max_aspect_ratio_diff"] >> config.light.max_aspect_ratio_diff;
-    camera["green_hue_min"] >> config.light.green_hue_min;
-    camera["green_hue_max"] >> config.light.green_hue_max;
-    camera["green_saturation_min"] >> config.light.green_saturation_min;
-    camera["green_value_min"] >> config.light.green_value_min;
-    camera["min_green_ratio"] >> config.light.min_green_ratio;
-
-    const auto positive = [](float v) { return std::isfinite(v) && v > 0.0f; };
-    if (!ok ||
-        !positive(config.flight.flight_height_m) ||
-        !positive(config.flight.takeoff_speed_mps) ||
-        !positive(config.flight.search_timeout_seconds) ||
-        !std::isfinite(config.flight.target_loss_hold_seconds) ||
-        config.flight.target_loss_hold_seconds < 0.0f || config.flight.target_loss_hold_seconds > 10.0f ||
-        !positive(config.flight.max_search_yaw_radps) ||
-        !positive(config.flight.max_track_yaw_radps) ||
-        !std::isfinite(config.flight.preferred_ellipse_axis_ratio) ||
-        config.flight.preferred_ellipse_axis_ratio <= 0.0f ||
-        config.flight.preferred_ellipse_axis_ratio > 1.0f ||
-        !positive(config.flight.front_observe_far_ellipse_ratio) ||
-        config.flight.front_observe_far_ellipse_ratio >
-            config.flight.preferred_ellipse_axis_ratio ||
-        !positive(config.flight.front_observe_forward_speed_mps) ||
-        !positive(config.flight.front_observe_distance_m) ||
-        !positive(config.flight.front_stable_seconds) ||
-        config.flight.front_observe_distance_m <=
-            config.flight.target_distance_m ||
-        !positive(config.flight.shape_probe_speed_mps) ||
-        !positive(config.flight.shape_probe_yaw_radps) ||
-        !positive(config.flight.shape_probe_interval_seconds) ||
-        !std::isfinite(config.flight.shape_probe_min_improvement) ||
-        config.flight.shape_probe_min_improvement <= 0.0f ||
-        config.flight.shape_probe_min_improvement > 1.0f ||
-        !positive(config.flight.target_distance_m) ||
-        !positive(config.flight.max_forward_speed_mps) || !positive(config.flight.max_lateral_speed_mps) ||
-        config.flight.front_observe_forward_speed_mps > config.flight.max_forward_speed_mps ||
-        !positive(config.flight.max_vertical_speed_mps) || !positive(config.flight.landing_speed_mps) ||
-        !positive(config.flight.landing_height_m) ||
-        !std::isfinite(config.flight.landing_guard_seconds) ||
-        config.flight.landing_guard_seconds < 0.0f ||
-        !positive(config.light_diameter_m) ||
-        !positive(config.focal_x_px) || !positive(config.focal_y_px) || !positive(config.log_interval_seconds) ||
-        config.preflight_stable_seconds <= 0 || config.communication.send_rate_hz < 3 ||
-        config.communication.send_rate_hz > 100 || config.communication.command_timeout_ms < 100 ||
-        config.communication.command_timeout_ms > 5000 ||
-        config.flight.height_tolerance_m < 0.0f) {
-        std::cerr << "[配置] 飞行参数缺失或超出有效范围，请检查 fly_config.yaml。\n";
-        return false;
-    }
-    config.communication.enable_motion = true;
-    return true;
-}
-
-bool waitForPreflight(Communicate& fc, int seconds) {
+bool waitForPreflight(Communicate& fc, int seconds, int timeout_ms) {
     auto valid_since = std::chrono::steady_clock::time_point{};
-    while (g_running.load()) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds) +
+                          std::chrono::milliseconds(timeout_ms);
+    while (g_running.load() && fc.isOpen()) {
         const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
         const FcState state = fc.readState();
-        if (state.heartbeat_valid && state.optical_flow_distance_valid) {
+        if (state.hasPreflightTelemetry()) {
             if (valid_since == std::chrono::steady_clock::time_point{}) valid_since = now;
             if (now - valid_since >= std::chrono::seconds(seconds)) return true;
         } else {
@@ -238,22 +47,6 @@ bool waitForPreflight(Communicate& fc, int seconds) {
     return false;
 }
 
-VisionTarget makeTarget(const LightResult& light, const RuntimeConfig& config) {
-    VisionTarget target;
-    if (!light.found || !std::isfinite(light.estimated_distance) ||
-        light.estimated_distance <= 0.05f || light.estimated_distance > 20.0f) return target;
-    // 用已标定焦距将灯中心像素偏差换算到相机坐标系，并以已知灯直径估距。
-    const float axis_ratio = std::max(0.01f, std::min(1.0f, light.ellipse_axis_ratio));
-    // 圆形平面斜视后投影面积约按轴比缩小，使用平方根修正面积测距偏差。
-    const float distance = light.estimated_distance * std::sqrt(axis_ratio);
-    target.x_m = (light.center.x - config.principal_x_px) * distance / config.focal_x_px;
-    target.y_m = (light.center.y - config.principal_y_px) * distance / config.focal_y_px;
-    target.z_m = distance;
-    target.ellipse_axis_ratio = axis_ratio;
-    target.valid = std::isfinite(target.x_m) && std::isfinite(target.y_m);
-    return target;
-}
-
 cv::Mat makeRecordingFrame(const cv::Mat& source,
                            const LightResult& light,
                            const ArmorResult& armor,
@@ -261,12 +54,15 @@ cv::Mat makeRecordingFrame(const cv::Mat& source,
                            const FcState& flight,
                            const FcCommand& command,
                            const FlightStateMachine& state_machine,
-                           bool draw_overlay) {
+                           const RuntimeConfig& config) {
     cv::Mat annotated = source.clone();
     if (light.found) {
         cv::rectangle(annotated, light.bounding_box, cv::Scalar(0, 255, 0), 2);
         cv::drawMarker(annotated, light.center, cv::Scalar(0, 0, 255),
                        cv::MARKER_CROSS, 13, 2);
+        cv::drawMarker(annotated, cv::Point(annotated.cols / 2,
+                       cvRound(annotated.rows * (0.5f + config.light_target_y_offset_ratio))),
+                       cv::Scalar(255, 255, 255), cv::MARKER_CROSS, 7, 1);
     }
     if (armor.found && armor.corners.size() == 4) {
         for (std::size_t i = 0; i < armor.corners.size(); ++i) {
@@ -278,7 +74,7 @@ cv::Mat makeRecordingFrame(const cv::Mat& source,
         cv::drawMarker(annotated, cv::Point(annotated.cols / 2, annotated.rows / 2),
                        cv::Scalar(255, 255, 255), cv::MARKER_CROSS, 7, 1);
     }
-    if (!draw_overlay) return annotated;
+    if (!config.record_overlay) return annotated;
 
     const float height = flight.height_valid
                              ? flight.height_m
@@ -288,13 +84,12 @@ cv::Mat makeRecordingFrame(const cv::Mat& source,
     const StateMachineDiagnostics& diagnostics = state_machine.diagnostics();
     std::ostringstream text;
     text << std::fixed << std::setprecision(2);
-    const bool armor_stage = state_machine.state() == FlightState::ArmorAlign ||
-                             state_machine.state() == FlightState::ArmorReady;
+    const bool armor_stage = state_machine.state() == FlightState::ArmorAlign;
     const std::string state_line = std::string("State: ") + state_machine.stateName() +
-        (armor_stage ? (armor.pose_valid ? " ARMOR: FOUND" : " ARMOR: LOST")
+        (armor_stage ? (armor.found ? " ARMOR: FOUND" : " ARMOR: LOST")
                      : (target.valid ? " LIGHT: FOUND" : " LIGHT: LOST"));
     if (armor_stage) {
-        text << "Z: " << (armor.pose_valid ? armor.tvec[2] : -1.0) << "m";
+        text << "Center: " << armor.pixel_center.x << "/" << armor.pixel_center.y << "px";
     } else {
         text << "Distance: " << (target.valid ? target.z_m : -1.0f)
              << "m Axis: " << (target.valid ? target.ellipse_axis_ratio : 0.0f);
@@ -322,12 +117,18 @@ cv::Mat makeRecordingFrame(const cv::Mat& source,
     text << std::fixed << std::setprecision(2)
          << "Shape avg/required: " << diagnostics.average_shape_ratio << "/"
          << diagnostics.required_shape_ratio;
+    if (diagnostics.shape_probe_active) {
+        text.str("");
+        text.clear();
+        text << "Orbit R/w/v: " << diagnostics.shape_probe_radius_m << "/"
+             << diagnostics.shape_probe_angular_speed_radps << "/"
+             << diagnostics.shape_probe_speed_mps;
+    }
     if (armor_stage) {
         text.str("");
         text.clear();
-        text << "Armor dx/dy: " << diagnostics.armor.filtered_x_px << "/"
-             << diagnostics.armor.filtered_y_px << "px Hold: "
-             << diagnostics.armor.stable_seconds << "s";
+        text << "Center: " << (diagnostics.armor.centered ? "IN" : "OUT")
+             << " Elapsed: " << diagnostics.armor.elapsed_seconds << "s";
     }
     const std::string shape_line = text.str();
 
@@ -381,21 +182,33 @@ int main(int argc, char** argv) {
     const std::string armor_config_path = config_prefix + "armor_config.yaml";
 
     RuntimeConfig config;
-    if (!loadConfig(config_path, camera_config_path, armor_config_path, config)) return 2;
-    std::signal(SIGINT, handleSignal);
-    std::signal(SIGTERM, handleSignal);
+    if (!loadRuntimeConfig(config_path, camera_config_path, armor_config_path, config)) return 2;
     std::cout << "[主程序] " << (normal_mode ? "正常模式" : "测试模式（不切模式、不解锁、不停桨）") << '\n'
               << "[主程序] 目标距离=" << config.flight.target_distance_m << " 米，灯外径="
               << config.light_diameter_m << " 米，停桨高度=" << config.flight.landing_height_m << " 米。\n";
-    std::cout << "[主程序] 引导灯到位后识别 Armor，中心容差="
-              << config.flight.armor.center_tolerance_px << " 像素，稳定时间="
-              << config.flight.armor.hold_seconds << " 秒，调整超时="
-              << config.flight.armor.timeout_seconds << " 秒，完成后进入 ARMOR_READY。\n"
+    std::cout << "[主程序] 引导灯大致正对且 Armor 可见后调整二维中心，中心容差="
+              << config.flight.armor.center_tolerance_px << " 像素，单帧中心到位即前飞，调整超时="
+              << config.flight.armor.timeout_seconds << " 秒，完成后进入 FLY_FORWARD。\n"
+              << "[主程序] 引导灯目标像素=(160,"
+              << kImageHeight * (0.5f + config.light_target_y_offset_ratio)
+              << ")，距离容差=" << config.flight.distance_tolerance_m
+              << " 米，Armor 阶段通过 yaw 和升降调整画面中心。\n"
+              << "[主程序] 圆周设定角速度=" << config.flight.shape_probe_angular_speed_radps
+              << " 弧度/秒。\n"
               << "[配置] 灯条配置=" << armor_config_path << "\n";
+    std::cout << "[主程序] 前飞速度=" << config.flight.advance_speed_mps
+              << " 米/秒，前飞时间=" << config.flight.advance_duration_seconds
+              << " 秒，后退距离=" << config.flight.retreat_distance_m << " 米。\n";
 
     Camera camera;
     if (!camera.open(0, kSensorWidth, kSensorHeight, kSensorFps, kImageWidth, kImageHeight)) {
         std::cerr << "[相机] 打开失败：" << camera.lastError() << '\n';
+        return 1;
+    }
+    // SDK 会在打开相机时安装信号处理函数，飞控通信启动前需重新注册。
+    if (std::signal(SIGINT, handleSignal) == SIG_ERR ||
+        std::signal(SIGTERM, handleSignal) == SIG_ERR) {
+        std::cerr << "[主程序] 无法注册退出信号处理函数。\n";
         return 1;
     }
     if (!camera.configureExposureFromFile(camera_config_path)) {
@@ -411,7 +224,7 @@ int main(int argc, char** argv) {
     }
     std::cout << "[相机] 使用 VPSS 硬件缩放输出 " << kImageWidth << "x" << kImageHeight << '\n';
     Communicate fc;
-    if (!fc.init(config.communication)) {
+    if (!fc.init(config.communication, &g_running)) {
         camera.close();
         return 1;
     }
@@ -419,14 +232,20 @@ int main(int argc, char** argv) {
         std::cerr << "[飞控] 请求光流数据失败，停止任务。\n";
         fc.shutdown(); camera.close(); return 1;
     }
-    if (!waitForPreflight(fc, config.preflight_stable_seconds)) {
-        std::cerr << "[飞控] 心跳和光流未能连续通过预检。\n";
+    if (!fc.requestLocalPosition(config.communication.send_rate_hz,
+                                 config.communication.command_timeout_ms)) {
+        std::cerr << "[飞控] 请求本地位置或航向数据失败，停止任务。\n";
+        fc.shutdown(); camera.close(); return 1;
+    }
+    if (!waitForPreflight(fc, config.preflight_stable_seconds,
+                           config.communication.command_timeout_ms)) {
+        std::cerr << "[飞控] 心跳、光流、本地位置和航向未能连续通过预检。\n";
         fc.sendCommand(FcCommand{}); fc.shutdown(); camera.close(); return 1;
     }
     VideoRecorder recorder;
     if (config.record_video && !recorder.start("armor_flight.h264",
                                                kImageWidth, kImageHeight,
-                                               kTargetLoopHz)) {
+                                               config.communication.send_rate_hz)) {
         std::cerr << "[内录] 初始化失败，停止启动飞行任务。\n";
         fc.sendCommand(FcCommand{}); fc.shutdown(); camera.close(); return 1;
     }
@@ -440,13 +259,12 @@ int main(int argc, char** argv) {
 
     FlightStateMachine state_machine(config.flight);
     LightTracker light_tracker;
-    cv::Mat frame, resized;
+    cv::Mat frame;
     auto last_log = std::chrono::steady_clock::now();
-    auto fps_window_start = last_log;
     unsigned int fps_frame_count = 0;
     FlightState last_state = state_machine.state();
-    bool disarm_attempted = false;
-    const auto loop_period = std::chrono::milliseconds(1000 / kTargetLoopHz);
+    int exit_code = 1;
+    const auto loop_period = std::chrono::duration<double>(1.0 / config.communication.send_rate_hz);
 
     while (g_running.load() && fc.isOpen()) {
         const auto loop_start = std::chrono::steady_clock::now();
@@ -461,24 +279,24 @@ int main(int argc, char** argv) {
             fc.sendCommand(FcCommand{});
             break;
         }
-        resized = frame;
-
         LightResult light;
         if (state_machine.state() == FlightState::Takeoff ||
             state_machine.state() == FlightState::Search ||
             state_machine.state() == FlightState::Track) {
-            light = light_tracker.detect(resized, config.light, config.light_diameter_m,
+            light = light_tracker.detect(frame, config.light, config.light_diameter_m,
                                          config.focal_x_px);
         }
-        const VisionTarget target = makeTarget(light, config);
+        const VisionTarget target = makeVisionTarget(light, config);
         ArmorResult armor_result;
         ArmorTarget armor_target;
-        if (state_machine.state() == FlightState::ArmorAlign ||
-            state_machine.state() == FlightState::ArmorReady) {
-            armor_result = detectArmor(frame, config.armor, config.camera_matrix, config.dist_coeffs);
-            armor_target = makeArmorTarget(armor_result, frame.size(), config.camera_matrix);
+        if (state_machine.state() == FlightState::Track ||
+            state_machine.state() == FlightState::ArmorAlign) {
+            armor_result = detectArmor(frame, config.armor);
+            armor_target = makeArmorTarget(armor_result, frame.size(), config.camera_matrix,
+                                          config.dist_coeffs);
         }
         const FcState flight = fc.readState();
+        if (!g_running.load() || !fc.isOpen()) break;
         if (normal_mode && (!flight.heartbeat_valid || !flight.offboard_mode || !flight.armed)) {
             std::cerr << "[飞控] 心跳、Offboard 或解锁状态异常，立即发送零速度。\n";
             fc.sendCommand(FcCommand{});
@@ -491,21 +309,22 @@ int main(int argc, char** argv) {
         if (config.record_video) {
             const cv::Mat annotated = makeRecordingFrame(frame, light, armor_result, target, flight,
                                                          command, state_machine,
-                                                         config.record_overlay);
+                                                         config);
             recorder.submit(annotated);
         }
-        if (command.land_done && normal_mode && !disarm_attempted) {
-            disarm_attempted = true;
+        if (command.land_done && normal_mode) {
             std::cout << "[降落] 达到配置停桨高度，发送 PX4 强制解除武装命令。\n";
-            if (!fc.disarm(config.communication.command_timeout_ms, true))
+            if (!fc.disarm(config.communication.command_timeout_ms, true)) {
                 std::cerr << "[安全] 停桨未获飞控确认，请立即人工接管。\n";
+                break;
+            }
         }
         if (state_machine.state() != last_state) {
             std::cout << "[状态] " << state_machine.stateName() << '\n';
             last_state = state_machine.state();
         }
         if (now - last_log >= std::chrono::duration<float>(config.log_interval_seconds)) {
-            const double elapsed_seconds = std::chrono::duration<double>(now - fps_window_start).count();
+            const double elapsed_seconds = std::chrono::duration<double>(now - last_log).count();
             const double actual_fps = elapsed_seconds > 0.0
                                           ? fps_frame_count / elapsed_seconds
                                           : 0.0;
@@ -516,8 +335,10 @@ int main(int argc, char** argv) {
                       << " 椭圆轴比=" << (target.valid ? target.ellipse_axis_ratio : 0.0f)
                       << " 平均轴比=" << diagnostics.average_shape_ratio
                       << " 要求轴比=" << diagnostics.required_shape_ratio
-                      << " 目标偏差(x/y)=" << (target.valid ? target.x_m : 0.0f) << "/"
-                      << (target.valid ? target.y_m : 0.0f) << " 米"
+                      << " 目标偏差(x/y)="
+                      << (target.valid ? target.x_m - config.flight.guide_ray_x * target.z_m : 0.0f)
+                      << "/" << (target.valid ? target.y_m - config.flight.guide_ray_y * target.z_m : 0.0f)
+                      << " 米"
                       << " 高度=" << (flight.optical_flow_distance_valid ? flight.optical_flow_distance_m : -1.0f)
                       << " 米 帧率=" << actual_fps << " FPS"
                       << " 正面观察=" << (diagnostics.front_alignment_active ? "进行中" : "未进行")
@@ -527,35 +348,44 @@ int main(int argc, char** argv) {
                       << " Armor切换条件=" << (diagnostics.armor_switch_distance_reached ? "满足" : "未满足")
                       << " 圆弧探测=" << (diagnostics.shape_probe_active ? "进行中" : "未进行")
                       << " 圆弧方向=" << (diagnostics.shape_probe_direction > 0 ? "左" : "右")
+                      << " 圆周半径=" << diagnostics.shape_probe_radius_m
+                      << " 圆周实际角速度=" << diagnostics.shape_probe_angular_speed_radps
+                      << " 圆周切向速度=" << diagnostics.shape_probe_speed_mps
+                      << " 圆周yaw前馈=" << diagnostics.shape_probe_yaw_radps
                       << " Armor灯条=" << (armor_result.found ? "已识别" : "未识别")
-                      << " ArmorPnP=" << (armor_target.valid ? "有效" : "无效")
-                      << " Armor距离=" << (armor_target.valid ? armor_target.distance_m : -1.0f)
-                      << " Armor重投影误差=" << (armor_result.found ? armor_result.reproj_err : -1.0)
+                      << " Armor观测=" << (armor_target.valid ? "有效" : "无效")
                       << " Armor中心偏差(px)=" << armor_target.error_x_px << "/" << armor_target.error_y_px
                       << " Armor滤波偏差(px)=" << diagnostics.armor.filtered_x_px << "/"
                       << diagnostics.armor.filtered_y_px
                       << " Armor中心满足=" << diagnostics.armor.centered
-                      << " Armor稳定时间=" << diagnostics.armor.stable_seconds
+                      << " Armor水平视线偏差(deg)=" << armor_target.bearing_error_rad * 180.0 / CV_PI
+                      << " Armor垂直视线偏差(deg)=" << armor_target.elevation_error_rad * 180.0 / CV_PI
                       << " Armor调整时间=" << diagnostics.armor.elapsed_seconds
                       << " Armor丢失时间=" << diagnostics.armor.loss_seconds
                       << " Armor调整超时=" << diagnostics.armor.timed_out
                       << " Armor丢失超时=" << diagnostics.armor.target_lost
-                      << " Armor准备完成=" << (state_machine.state() == FlightState::ArmorReady)
+                      << " Armor准备完成=" << diagnostics.armor.complete
+                      << " 本地位置有效=" << flight.local_position_valid
+                      << " 本地位置(x/y/z)=" << flight.local_x_m << "/" << flight.local_y_m << "/" << flight.local_z_m
+                      << " 航向有效=" << flight.heading_valid
+                      << " 直线运动时间=" << diagnostics.motion_elapsed_seconds
+                      << " 后退已行距离=" << diagnostics.retreat_travelled_m
+                      << " 后退剩余距离=" << diagnostics.retreat_remaining_m
+                      << " 后退超时=" << diagnostics.retreat_timed_out
                       << " 指令(vx/vy/vz/yaw)=" << command.vx << "/" << command.vy << "/"
                       << command.vz << "/" << command.vyaw << '\n';
             fps_frame_count = 0;
-            fps_window_start = now;
             last_log = now;
         }
         if (state_machine.terminal()) {
-            fc.sendCommand(FcCommand{});
+            if (state_machine.state() == FlightState::Finished) exit_code = 0;
             break;
         }
         std::this_thread::sleep_until(loop_start + loop_period);
     }
-    recorder.close();
     fc.sendCommand(FcCommand{});
     fc.shutdown();
+    recorder.close();
     camera.close();
-    return 0;
+    return exit_code;
 }

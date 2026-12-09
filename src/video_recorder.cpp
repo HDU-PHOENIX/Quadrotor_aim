@@ -23,7 +23,6 @@ constexpr CVI_U32 kGop = 20;
 
 struct VideoRecorder::EncoderBuffer {
     VIDEO_FRAME_INFO_S frame{};
-    VB_CAL_CONFIG_S layout{};
     VB_BLK block = VB_INVALID_HANDLE;
     std::ofstream output;
 };
@@ -148,9 +147,10 @@ bool VideoRecorder::initializeEncoder() {
     }
     encoder_started_ = true;
 
+    VB_CAL_CONFIG_S layout{};
     VENC_GetPicBufferConfig(static_cast<CVI_U32>(width_),
                             static_cast<CVI_U32>(height_), PIXEL_FORMAT_NV21,
-                            DATA_BITWIDTH_8, COMPRESS_MODE_NONE, &buffer_->layout);
+                            DATA_BITWIDTH_8, COMPRESS_MODE_NONE, &layout);
     VIDEO_FRAME_S& frame = buffer_->frame.stVFrame;
     frame.enCompressMode = COMPRESS_MODE_NONE;
     frame.enPixelFormat = PIXEL_FORMAT_NV21;
@@ -159,25 +159,24 @@ bool VideoRecorder::initializeEncoder() {
     frame.u32Width = static_cast<CVI_U32>(width_);
     frame.u32Height = static_cast<CVI_U32>(height_);
     frame.enDynamicRange = DYNAMIC_RANGE_SDR8;
-    buffer_->block = CVI_VB_GetBlock(VB_INVALID_POOLID, buffer_->layout.u32VBSize);
+    buffer_->block = CVI_VB_GetBlock(VB_INVALID_POOLID, layout.u32VBSize);
     if (buffer_->block == VB_INVALID_HANDLE) {
         std::cerr << "[内录] 无法从 VB 获取编码输入帧\n";
         return false;
     }
     buffer_->frame.u32PoolId = CVI_VB_Handle2PoolId(buffer_->block);
     frame.u64PhyAddr[0] = CVI_VB_Handle2PhysAddr(buffer_->block);
-    frame.u32Stride[0] = buffer_->layout.u32MainStride;
-    frame.u32Length[0] = buffer_->layout.u32MainYSize;
+    frame.u32Stride[0] = layout.u32MainStride;
+    frame.u32Length[0] = layout.u32MainYSize;
     frame.pu8VirAddr[0] = static_cast<CVI_U8*>(
         CVI_SYS_MmapCache(frame.u64PhyAddr[0], frame.u32Length[0]));
     if (frame.pu8VirAddr[0] == nullptr) {
         std::cerr << "[内录] 映射编码亮度平面失败\n";
         return false;
     }
-    frame.u64PhyAddr[1] = ALIGN(frame.u64PhyAddr[0] + buffer_->layout.u32MainYSize,
-                                buffer_->layout.u16AddrAlign);
-    frame.u32Stride[1] = buffer_->layout.u32CStride;
-    frame.u32Length[1] = buffer_->layout.u32MainCSize;
+    frame.u64PhyAddr[1] = ALIGN(frame.u64PhyAddr[0] + layout.u32MainYSize, layout.u16AddrAlign);
+    frame.u32Stride[1] = layout.u32CStride;
+    frame.u32Length[1] = layout.u32MainCSize;
     frame.pu8VirAddr[1] = static_cast<CVI_U8*>(
         CVI_SYS_MmapCache(frame.u64PhyAddr[1], frame.u32Length[1]));
     if (frame.pu8VirAddr[1] == nullptr) {
@@ -200,13 +199,11 @@ void VideoRecorder::releaseEncoder() {
     }
     if (buffer_ != nullptr) {
         VIDEO_FRAME_S& frame = buffer_->frame.stVFrame;
-        if (frame.pu8VirAddr[0] != nullptr) {
-            CVI_SYS_Munmap(frame.pu8VirAddr[0], frame.u32Length[0]);
-            frame.pu8VirAddr[0] = nullptr;
-        }
-        if (frame.pu8VirAddr[1] != nullptr) {
-            CVI_SYS_Munmap(frame.pu8VirAddr[1], frame.u32Length[1]);
-            frame.pu8VirAddr[1] = nullptr;
+        for (int plane = 0; plane < 2; ++plane) {
+            if (frame.pu8VirAddr[plane] != nullptr) {
+                CVI_SYS_Munmap(frame.pu8VirAddr[plane], frame.u32Length[plane]);
+                frame.pu8VirAddr[plane] = nullptr;
+            }
         }
         if (buffer_->block != VB_INVALID_HANDLE) {
             CVI_VB_ReleaseBlock(buffer_->block);

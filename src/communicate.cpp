@@ -17,6 +17,10 @@ constexpr uint32_t kHeartbeatId = 0;
 constexpr uint8_t kHeartbeatCrcExtra = 50;
 constexpr uint32_t kSetModeId = 11;
 constexpr uint8_t kSetModeCrcExtra = 89;
+constexpr uint32_t kAttitudeId = 30;
+constexpr uint8_t kAttitudeCrcExtra = 39;
+constexpr uint32_t kLocalPositionNedId = 32;
+constexpr uint8_t kLocalPositionNedCrcExtra = 185;
 constexpr uint32_t kGlobalPositionIntId = 33;
 constexpr uint8_t kGlobalPositionIntCrcExtra = 104;
 constexpr uint32_t kCommandLongId = 76;
@@ -105,6 +109,13 @@ bool validCommand(const FcCommand& c) {
            std::isfinite(c.vz) && std::isfinite(c.vyaw);
 }
 
+using Clock = std::chrono::steady_clock;
+constexpr auto kHeartbeatMaxAge = std::chrono::seconds(2);
+
+bool isFresh(Clock::time_point received, Clock::time_point now, Clock::duration max_age) {
+    return received != Clock::time_point{} && now - received <= max_age;
+}
+
 bool heartbeatPredicate(const FcState& state) { return state.heartbeat_valid; }
 bool offboardPredicate(const FcState& state) {
     return state.heartbeat_valid && state.offboard_mode;
@@ -119,8 +130,9 @@ bool disarmedPredicate(const FcState& state) {
 
 Communicate::~Communicate() { shutdown(); }
 
-bool Communicate::init(const CommunicateConfig& config) {
+bool Communicate::init(const CommunicateConfig& config, const std::atomic<bool>* keep_running) {
     shutdown();
+    if (keep_running && !keep_running->load()) return false;
     const speed_t speed = serialSpeed(config.baud);
     if (speed == 0 || config.device.empty() ||
         config.target_system < 1 || config.target_system > 255 ||
@@ -165,6 +177,7 @@ bool Communicate::init(const CommunicateConfig& config) {
     tcflush(fd_, TCIOFLUSH);
 
     config_ = config;
+    keep_running_ = keep_running;
     rx_size_ = 0;
     tx_sequence_ = 0;
     started_at_ = std::chrono::steady_clock::now();
@@ -176,6 +189,8 @@ bool Communicate::init(const CommunicateConfig& config) {
         state_received_at_ = {};
         optical_flow_distance_received_at_ = {};
         heartbeat_received_at_ = {};
+        local_position_received_at_ = {};
+        heading_received_at_ = {};
         ack_generation_ = 0;
         last_ack_command_ = 0;
         last_ack_result_ = 255;
@@ -214,22 +229,25 @@ void Communicate::shutdown() {
         fd_ = -1;
     }
     initialized_ = false;
+    keep_running_ = nullptr;
 }
 
 FcState Communicate::readState() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    return readStateLocked(std::chrono::steady_clock::now());
+}
+
+FcState Communicate::readStateLocked(std::chrono::steady_clock::time_point now) const {
     FcState result = latest_state_;
-    const auto now = std::chrono::steady_clock::now();
-    result.heartbeat_valid = heartbeat_received_at_ != std::chrono::steady_clock::time_point{} &&
-        now - heartbeat_received_at_ <= std::chrono::seconds(2);
-    if (state_received_at_ == std::chrono::steady_clock::time_point{} ||
-        now - state_received_at_ > std::chrono::seconds(1)) {
-        result.height_valid = false;
-    }
-    if (optical_flow_distance_received_at_ == std::chrono::steady_clock::time_point{} ||
-        now - optical_flow_distance_received_at_ > std::chrono::milliseconds(500)) {
-        result.optical_flow_distance_valid = false;
-    }
+    result.heartbeat_valid = isFresh(heartbeat_received_at_, now, kHeartbeatMaxAge);
+    result.height_valid = result.height_valid &&
+        isFresh(state_received_at_, now, std::chrono::seconds(1));
+    result.optical_flow_distance_valid = result.optical_flow_distance_valid &&
+        isFresh(optical_flow_distance_received_at_, now, std::chrono::milliseconds(500));
+    result.local_position_valid = result.local_position_valid &&
+        isFresh(local_position_received_at_, now, std::chrono::milliseconds(500));
+    result.heading_valid = result.heading_valid &&
+        isFresh(heading_received_at_, now, std::chrono::seconds(1));
     return result;
 }
 
@@ -248,30 +266,21 @@ bool Communicate::waitForState(bool (*predicate)(const FcState&), int timeout_ms
     std::unique_lock<std::mutex> lock(state_mutex_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (running_.load()) {
-        FcState snapshot = latest_state_;
-        const auto now = std::chrono::steady_clock::now();
-        snapshot.heartbeat_valid = heartbeat_received_at_ != std::chrono::steady_clock::time_point{} &&
-            now - heartbeat_received_at_ <= std::chrono::seconds(2);
-        if (optical_flow_distance_received_at_ == std::chrono::steady_clock::time_point{} ||
-            now - optical_flow_distance_received_at_ > std::chrono::milliseconds(500)) {
-            snapshot.optical_flow_distance_valid = false;
-        }
-        if (state_received_at_ == std::chrono::steady_clock::time_point{} ||
-            now - state_received_at_ > std::chrono::seconds(1)) {
-            snapshot.height_valid = false;
-        }
+        const FcState snapshot = readStateLocked(std::chrono::steady_clock::now());
         if (predicate(snapshot)) return true;
         if (state_cv_.wait_until(lock, deadline) == std::cv_status::timeout) break;
     }
     return false;
 }
 
-bool Communicate::writePacket(const uint8_t* packet, size_t size) {
+bool Communicate::writePacket(const uint8_t* packet, size_t size, bool zero_setpoint) {
     if (fd_ < 0 || packet == nullptr || size == 0) return false;
     std::lock_guard<std::mutex> lock(tx_mutex_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
     size_t sent = 0;
     while (sent < size) {
+        // 等待串口可写期间仍可取消。已经开始写入的 MAVLink 帧需要完整发送。
+        if (sent == 0 && !zero_setpoint && (stopRequested() || !running_.load())) return false;
         const ssize_t n = ::write(fd_, packet + sent, size - sent);
         if (n > 0) {
             sent += static_cast<size_t>(n);
@@ -283,7 +292,7 @@ bool Communicate::writePacket(const uint8_t* packet, size_t size) {
             if (now >= deadline) return false;
             pollfd pfd{fd_, POLLOUT, 0};
             const int wait_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
-            if (::poll(&pfd, 1, std::max(1, wait_ms)) > 0 && (pfd.revents & POLLOUT)) continue;
+            ::poll(&pfd, 1, std::max(1, wait_ms));
             continue;
         }
         std::cerr << "[FC] UART 写入失败: " << std::strerror(errno) << '\n';
@@ -297,10 +306,11 @@ bool Communicate::writeSetpoint(const FcCommand& app) {
     bool heartbeat_fresh = false;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        heartbeat_fresh = heartbeat_received_at_ != std::chrono::steady_clock::time_point{} &&
-            std::chrono::steady_clock::now() - heartbeat_received_at_ <= std::chrono::seconds(2);
+        if (heartbeat_received_at_ != Clock::time_point{}) {
+            heartbeat_fresh = isFresh(heartbeat_received_at_, Clock::now(), kHeartbeatMaxAge);
+        }
     }
-    if (!config_.enable_motion || !heartbeat_fresh) command = {};
+    if (!config_.enable_motion || !heartbeat_fresh || stopRequested()) command = {};
 
     // 应用坐标转换为 PX4 BODY_NED：+X 前、+Y 右、+Z 下。
     const float vx = -command.vx;
@@ -338,7 +348,8 @@ bool Communicate::writeSetpoint(const FcCommand& app) {
     const uint16_t crc = mavlinkCrc(packet + 1, 9 + 53, kSetPositionTargetLocalNedCrcExtra);
     packet[63] = static_cast<uint8_t>(crc & 0xff);
     packet[64] = static_cast<uint8_t>(crc >> 8);
-    return writePacket(packet, sizeof(packet));
+    const bool zero_setpoint = vx == 0.0f && vy == 0.0f && vz == 0.0f && yaw_rate == 0.0f;
+    return writePacket(packet, sizeof(packet), zero_setpoint);
 }
 
 bool Communicate::sendCommandLong(uint16_t command,
@@ -393,14 +404,27 @@ bool Communicate::waitForAck(uint16_t command, uint64_t previous_generation, int
     return false;
 }
 
-bool Communicate::requestOpticalFlow(int rate_hz, int timeout_ms) {
+bool Communicate::requestMessageInterval(uint32_t message_id, int rate_hz, int timeout_ms) {
     if (rate_hz <= 0 || timeout_ms <= 0 || !waitForHeartbeat(timeout_ms)) return false;
     const float interval_us = 1000000.0f / static_cast<float>(rate_hz);
-    const bool ok = sendCommandLong(kMavCmdSetMessageInterval,
-                                    static_cast<float>(kOpticalFlowRadId), interval_us,
-                                    0, 0, 0, 0, 0, timeout_ms);
+    return sendCommandLong(kMavCmdSetMessageInterval,
+                           static_cast<float>(message_id), interval_us,
+                           0, 0, 0, 0, 0, timeout_ms);
+}
+
+bool Communicate::requestOpticalFlow(int rate_hz, int timeout_ms) {
+    const bool ok = requestMessageInterval(kOpticalFlowRadId, rate_hz, timeout_ms);
     if (!ok) std::cerr << "[FC] 请求 OPTICAL_FLOW_RAD 失败。\n";
     return ok;
+}
+
+bool Communicate::requestLocalPosition(int rate_hz, int timeout_ms) {
+    if (!requestMessageInterval(kLocalPositionNedId, rate_hz, timeout_ms) ||
+        !requestMessageInterval(kAttitudeId, rate_hz, timeout_ms)) {
+        std::cerr << "[FC] 请求 LOCAL_POSITION_NED 或 ATTITUDE 失败。\n";
+        return false;
+    }
+    return true;
 }
 
 bool Communicate::setOffboard(int timeout_ms) {
@@ -466,6 +490,8 @@ void Communicate::consumeBytes(const uint8_t* data, size_t size) {
             uint8_t extra = 0;
             if (msgid == kHeartbeatId) extra = kHeartbeatCrcExtra;
             else if (msgid == kSetModeId) extra = kSetModeCrcExtra;
+            else if (msgid == kAttitudeId) extra = kAttitudeCrcExtra;
+            else if (msgid == kLocalPositionNedId) extra = kLocalPositionNedCrcExtra;
             else if (msgid == kGlobalPositionIntId) extra = kGlobalPositionIntCrcExtra;
             else if (msgid == kCommandAckId) extra = kCommandAckCrcExtra;
             else if (msgid == kOpticalFlowRadId) extra = kOpticalFlowRadCrcExtra;
@@ -481,7 +507,9 @@ void Communicate::consumeBytes(const uint8_t* data, size_t size) {
                 crc_ok = got == expected;
             }
             if (crc_ok && source_system == config_.target_system) {
-                const uint8_t* payload = rx_buffer_ + header;
+                // MAVLink 2 会省略末尾零字节，解码前恢复零填充的消息内容。
+                uint8_t payload[255]{};
+                std::memcpy(payload, rx_buffer_ + header, payload_len);
                 const auto now = std::chrono::steady_clock::now();
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 if (msgid == kHeartbeatId && payload_len >= 9) {
@@ -499,7 +527,45 @@ void Communicate::consumeBytes(const uint8_t* data, size_t size) {
                     last_ack_result_ = payload[2];
                     ++ack_generation_;
                     state_cv_.notify_all();
-                } else if (msgid == kGlobalPositionIntId && payload_len >= 20) {
+                } else if (msgid == kAttitudeId &&
+                           ((v2 && payload_len > 0) || payload_len >= 28)) {
+                    const float yaw = getLe<float>(payload + 12);
+                    constexpr float kPi = 3.14159265358979323846f;
+                    constexpr float kTwoPi = 2.0f * kPi;
+                    // 仅容许角度边界附近的数值误差，拒绝无效姿态航向。
+                    latest_state_.heading_valid = std::isfinite(yaw) &&
+                        std::abs(yaw) <= kPi + 1e-4f;
+                    if (latest_state_.heading_valid) {
+                        float heading = yaw < 0.0f ? yaw + kTwoPi : yaw;
+                        if (heading >= kTwoPi) heading = 0.0f;
+                        latest_state_.heading_rad = heading;
+                        heading_received_at_ = now;
+                    }
+                    state_cv_.notify_all();
+                } else if (msgid == kLocalPositionNedId &&
+                           ((v2 && payload_len > 0) || payload_len >= 28)) {
+                    const float x = getLe<float>(payload + 4);
+                    const float y = getLe<float>(payload + 8);
+                    const float z = getLe<float>(payload + 12);
+                    const float vx = getLe<float>(payload + 16);
+                    const float vy = getLe<float>(payload + 20);
+                    const float vz = getLe<float>(payload + 24);
+                    const bool valid_position = std::isfinite(x) && std::isfinite(y) &&
+                        std::isfinite(z) && std::isfinite(vx) && std::isfinite(vy) &&
+                        std::isfinite(vz);
+                    latest_state_.local_position_valid = valid_position;
+                    if (valid_position) {
+                        latest_state_.local_x_m = x;
+                        latest_state_.local_y_m = y;
+                        latest_state_.local_z_m = z;
+                        latest_state_.local_vx_mps = vx;
+                        latest_state_.local_vy_mps = vy;
+                        latest_state_.local_vz_mps = vz;
+                        local_position_received_at_ = now;
+                    }
+                    state_cv_.notify_all();
+                } else if (msgid == kGlobalPositionIntId &&
+                           ((v2 && payload_len > 0) || payload_len >= 28)) {
                     const int32_t relative_alt_mm = getLe<int32_t>(payload + 16);
                     const bool valid_height = relative_alt_mm >= 0 && relative_alt_mm <= 100000;
                     latest_state_.height_valid = valid_height;
@@ -507,6 +573,7 @@ void Communicate::consumeBytes(const uint8_t* data, size_t size) {
                         latest_state_.height_m = relative_alt_mm * 0.001f;
                         state_received_at_ = now;
                     }
+                    state_cv_.notify_all();
                 } else if (msgid == kOpticalFlowRadId && payload_len >= 44) {
                     // distance 和 time_delta_distance_us 均来自 MAVLink 原始消息。
                     const float distance_m = getLe<float>(payload + 36);
@@ -532,18 +599,16 @@ void Communicate::consumeBytes(const uint8_t* data, size_t size) {
 void Communicate::workerLoop() {
     const auto period = std::chrono::microseconds(1000000 / config_.send_rate_hz);
     auto next_tx = std::chrono::steady_clock::now();
-    while (running_.load()) {
+    while (running_.load() && !stopRequested()) {
         pollfd descriptor{fd_, POLLIN, 0};
         const int ready = ::poll(&descriptor, 1, 10);
         if (ready > 0 && (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL))) {
             std::cerr << "[FC] UART 读取链路不可用。\n";
-            running_.store(false);
-            state_cv_.notify_all();
             break;
         }
         if (ready > 0 && (descriptor.revents & POLLIN)) {
             uint8_t bytes[1024];
-            while (running_.load()) {
+            while (running_.load() && !stopRequested()) {
                 const ssize_t n = ::read(fd_, bytes, sizeof(bytes));
                 if (n > 0) {
                     consumeBytes(bytes, static_cast<size_t>(n));
@@ -554,32 +619,31 @@ void Communicate::workerLoop() {
                 if (n == 0) break;
                 std::cerr << "[FC] UART 读取失败: " << std::strerror(errno) << '\n';
                 running_.store(false);
-                state_cv_.notify_all();
                 break;
             }
         } else if (ready < 0 && errno != EINTR) {
             std::cerr << "[FC] UART poll 失败: " << std::strerror(errno) << '\n';
-            running_.store(false);
-            state_cv_.notify_all();
             break;
         }
 
+        if (!running_.load() || stopRequested()) break;
         const auto now = std::chrono::steady_clock::now();
         if (now >= next_tx) {
             FcCommand command{};
             {
                 std::lock_guard<std::mutex> lock(command_mutex_);
-                if (command_received_at_ != std::chrono::steady_clock::time_point{} &&
-                    now - command_received_at_ <= std::chrono::milliseconds(config_.command_timeout_ms)) {
+                if (isFresh(command_received_at_, now, std::chrono::milliseconds(config_.command_timeout_ms))) {
                     command = latest_command_;
                 }
             }
-            if (!writeSetpoint(command)) {
-                running_.store(false);
-                state_cv_.notify_all();
-                break;
-            }
+            if (!writeSetpoint(command)) break;
             next_tx = now + period;
         }
     }
+    if (stopRequested() && running_.load()) writeSetpoint(FcCommand{});
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        running_.store(false);
+    }
+    state_cv_.notify_all();
 }

@@ -2,8 +2,11 @@
 
 #include "communicate.hpp"
 #include "aim_armor.hpp"
+#include "light_detector.hpp"
 
 #include <chrono>
+#include <algorithm>
+#include <cstddef>
 #include <deque>
 #include <string>
 #include <utility>
@@ -15,7 +18,8 @@ enum class FlightState {
     Search,
     Track,
     ArmorAlign,
-    ArmorReady,
+    FlyForward,
+    FlyBackward,
     Land,
     Finished,
     Failsafe,
@@ -30,12 +34,41 @@ struct VisionTarget {
     float ellipse_axis_ratio = 1.0f;
 };
 
+class AxisRatioProbe {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    AxisRatioProbe(float interval_seconds, float min_ratio_drop, float max_sample_gap_seconds);
+    void reset();
+    void pause();
+    int direction() const { return direction_; }
+    int update(float ratio, Clock::time_point now, bool active);
+
+private:
+    float interval_seconds_;
+    float min_ratio_drop_;
+    float max_sample_gap_seconds_;
+    Clock::time_point window_started_{};
+    Clock::time_point last_sample_{};
+    double ratio_sum_ = 0.0;
+    std::size_t sample_count_ = 0;
+    float best_average_ = 0.0f;
+    bool baseline_valid_ = false;
+    int direction_ = 1;
+};
+
 struct StateMachineConfig {
     // 起飞与搜索共同使用的目标高度，单位米。
     float flight_height_m = 1.0f;
     // 搜索阶段目标高度的上下允许误差，单位米。
     float height_tolerance_m = 0.06f;
     float target_distance_m = 0.50f;
+    float distance_tolerance_m = 0.03f;
+    // 目标像素经相机模型换算后的射线，由配置读取函数计算。
+    float guide_ray_x = 0.0f;
+    float guide_ray_y = 0.0f;
+    float guide_tolerance_x = 0.027f;
+    float guide_tolerance_y = 0.027f;
     float search_timeout_seconds = 30.0f;
     float target_loss_hold_seconds = 1.5f;
     // 光流/测距高度低于 10 cm 时停止下降并请求停桨。
@@ -57,13 +90,49 @@ struct StateMachineConfig {
     float front_observe_forward_speed_mps = 0.08f;
     float front_observe_distance_m = 1.5f;
     float front_stable_seconds = 1.0f;
-    float shape_probe_speed_mps = 0.04f;
-    float shape_probe_yaw_radps = 0.08f;
+    // 圆周观察的设定角速度，单位弧度/秒。
+    float shape_probe_angular_speed_radps = 0.04f;
     float shape_probe_interval_seconds = 1.0f;
     float shape_probe_min_improvement = 0.02f;
+    // 前飞和后退共用平移速度，后退按本地位置反馈判断距离。
+    float advance_speed_mps = 0.10f;
+    float advance_duration_seconds = 1.0f;
+    float retreat_distance_m = 0.40f;
 
     ArmorAimConfig armor;
+    ArmorAimConfig armorAimConfig() const;
+
 };
+
+struct ShapeProbeMotion {
+    FcCommand command;
+    float radius_m = 0.0f;
+    float angular_speed_radps = 0.0f;
+};
+
+ShapeProbeMotion makeShapeProbeMotion(const StateMachineConfig& config,
+                                     const VisionTarget& target, int direction,
+                                     float depth_speed_mps, float centering_yaw_radps);
+
+struct RuntimeConfig {
+    CommunicateConfig communication;
+    StateMachineConfig flight;
+    LightDetectorParams light;
+    ArmorParams armor;
+    cv::Mat camera_matrix;
+    cv::Mat dist_coeffs;
+    int preflight_stable_seconds = 5;
+    float light_diameter_m = 0.055f;
+    float light_target_y_offset_ratio = 0.30f;
+    float focal_x_px = 0.0f;
+    float log_interval_seconds = 2.0f;
+    bool record_video = false;
+    bool record_overlay = false;
+};
+
+bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_path,
+                       const std::string& armor_path, RuntimeConfig& config);
+VisionTarget makeVisionTarget(const LightResult& light, const RuntimeConfig& config);
 
 struct StateMachineDiagnostics {
     float average_shape_ratio = 0.0f;
@@ -75,6 +144,14 @@ struct StateMachineDiagnostics {
     bool shape_probe_active = false;
     bool armor_switch_distance_reached = false;
     int shape_probe_direction = 1;
+    float shape_probe_radius_m = 0.0f;
+    float shape_probe_angular_speed_radps = 0.0f;
+    float shape_probe_speed_mps = 0.0f;
+    float shape_probe_yaw_radps = 0.0f;
+    float motion_elapsed_seconds = 0.0f;
+    float retreat_travelled_m = 0.0f;
+    float retreat_remaining_m = 0.0f;
+    bool retreat_timed_out = false;
     ArmorAimDiagnostics armor;
 };
 
@@ -96,32 +173,43 @@ public:
                      const ArmorTarget& armor = {});
 
 private:
+    void resetTrackingHistory();
     void changeState(FlightState next, std::chrono::steady_clock::time_point now);
     float clamp(float value, float limit) const;
     bool freshAndUsable(const FcState& fc) const;
     FcCommand zeroCommand() const;
+    FcCommand alignArmor(const FcState& fc, const ArmorTarget& armor,
+                         std::chrono::steady_clock::time_point now);
+    FcCommand moveAlongHeading(const FcState& fc, std::chrono::steady_clock::time_point now);
 
     StateMachineConfig config_;
     ArmorAiming armor_aiming_;
+    AxisRatioProbe shape_probe_;
     FlightState state_ = FlightState::Takeoff;
     std::chrono::steady_clock::time_point state_started_{};
     std::chrono::steady_clock::time_point last_target_seen_{};
     std::chrono::steady_clock::time_point front_stable_started_{};
-    std::chrono::steady_clock::time_point shape_degradation_started_{};
-    std::chrono::steady_clock::time_point ratio_window_evaluated_{};
     std::deque<std::pair<std::chrono::steady_clock::time_point, float>> ellipse_ratio_samples_;
-    float previous_ratio_window_average_ = 0.0f;
     float filtered_lateral_error_m_ = 0.0f;
     float filtered_lateral_rate_mps_ = 0.0f;
     float filtered_distance_rate_mps_ = 0.0f;
     float hold_integral_forward_ = 0.0f;
     float hold_integral_lateral_ = 0.0f;
-    int shape_probe_direction_ = 1;
-    int ratio_decline_window_count_ = 0;
     int lateral_control_side_ = 0;
     bool front_alignment_complete_ = false;
     bool lateral_filter_initialized_ = false;
     bool distance_filter_initialized_ = false;
     VisionTarget last_target_{};
+    float motion_heading_rad_ = 0.0f;
+    float motion_origin_x_m_ = 0.0f;
+    float motion_origin_y_m_ = 0.0f;
+    float motion_origin_z_m_ = 0.0f;
+    float retreat_origin_x_m_ = 0.0f;
+    float retreat_origin_y_m_ = 0.0f;
+    std::chrono::steady_clock::time_point motion_last_update_{};
+    std::chrono::steady_clock::time_point motion_last_position_at_{};
+    float motion_last_x_m_ = 0.0f;
+    float motion_last_y_m_ = 0.0f;
+    float motion_last_z_m_ = 0.0f;
     StateMachineDiagnostics diagnostics_{};
 };
