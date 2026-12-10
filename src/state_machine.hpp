@@ -178,7 +178,9 @@ private:
     float clamp(float value, float limit) const;
     bool freshAndUsable(const FcState& fc) const;
     FcCommand zeroCommand() const;
-    FcCommand alignArmor(const FcState& fc, const ArmorTarget& armor,
+    FcCommand trackGuide(const VisionTarget& target, const ArmorTarget& armor,
+                         std::chrono::steady_clock::time_point now);
+    FcCommand alignArmor(const FcState& fc, const VisionTarget& guide, const ArmorTarget& armor,
                          std::chrono::steady_clock::time_point now);
     FcCommand moveAlongHeading(const FcState& fc, std::chrono::steady_clock::time_point now);
 
@@ -197,6 +199,7 @@ private:
     float hold_integral_lateral_ = 0.0f;
     int lateral_control_side_ = 0;
     bool front_alignment_complete_ = false;
+    bool guide_recovery_active_ = false;
     bool lateral_filter_initialized_ = false;
     bool distance_filter_initialized_ = false;
     VisionTarget last_target_{};

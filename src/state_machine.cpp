@@ -342,6 +342,7 @@ void FlightStateMachine::reset() {
     state_ = FlightState::Takeoff;
     state_started_ = std::chrono::steady_clock::now();
     armor_aiming_.reset(state_started_);
+    guide_recovery_active_ = false;
     resetTrackingHistory();
     motion_heading_rad_ = 0.0f;
     motion_origin_x_m_ = motion_origin_y_m_ = motion_origin_z_m_ = 0.0f;
@@ -392,7 +393,10 @@ void FlightStateMachine::changeState(FlightState next,
     if (state_ == next) return;
     state_ = next;
     state_started_ = now;
-    if (next == FlightState::ArmorAlign) armor_aiming_.reset(now);
+    if (next == FlightState::ArmorAlign) {
+        armor_aiming_.reset(now);
+        guide_recovery_active_ = false;
+    }
     if (next == FlightState::Search) resetTrackingHistory();
 }
 
@@ -410,9 +414,10 @@ FcCommand FlightStateMachine::zeroCommand() const {
     return FcCommand{};
 }
 
-FcCommand FlightStateMachine::alignArmor(const FcState& fc, const ArmorTarget& armor,
+FcCommand FlightStateMachine::alignArmor(const FcState& fc, const VisionTarget& guide,
+                                        const ArmorTarget& armor,
                                         std::chrono::steady_clock::time_point now) {
-    FcCommand command = armor_aiming_.update(armor, now);
+    FcCommand command = armor_aiming_.update(armor, now, guide.valid);
     diagnostics_.armor = armor_aiming_.diagnostics();
     if (diagnostics_.armor.timed_out || diagnostics_.armor.target_lost) {
         changeState(FlightState::Land, now);
@@ -426,6 +431,12 @@ FcCommand FlightStateMachine::alignArmor(const FcState& fc, const ArmorTarget& a
         changeState(FlightState::FlyForward, now);
         return moveAlongHeading(fc, now);
     }
+    if (!armor.valid && guide.valid) {
+        if (!guide_recovery_active_) resetTrackingHistory();
+        guide_recovery_active_ = true;
+        return trackGuide(guide, armor, now);
+    }
+    guide_recovery_active_ = false;
     return command;
 }
 
@@ -514,6 +525,264 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
     return command;
 }
 
+FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const ArmorTarget& armor,
+                                         std::chrono::steady_clock::time_point now) {
+    FcCommand command{};
+    const float armor_height_speed = armor_aiming_.trackHeight(armor, now);
+    diagnostics_.armor_switch_distance_m = config_.target_distance_m;
+    const auto previous_target_time = last_target_seen_;
+    if (target.valid) {
+        const float gap = std::chrono::duration<float>(now - previous_target_time).count();
+        if (previous_target_time == std::chrono::steady_clock::time_point{} ||
+            gap > config_.armor.max_sample_gap_seconds || gap < 0.0f) {
+            front_stable_started_ = {};
+            front_alignment_complete_ = false;
+            ellipse_ratio_samples_.clear();
+            shape_probe_.pause();
+        }
+        const float lateral_error = target.x_m - config_.guide_ray_x * target.z_m;
+        const float previous_filtered_error = filtered_lateral_error_m_;
+        const float previous_distance = last_target_.z_m;
+        if (!lateral_filter_initialized_) {
+            filtered_lateral_error_m_ = lateral_error;
+            filtered_lateral_rate_mps_ = 0.0f;
+            lateral_filter_initialized_ = true;
+        } else {
+            constexpr float kLateralErrorEmaWeight = 0.25f;
+            filtered_lateral_error_m_ =
+                kLateralErrorEmaWeight * lateral_error +
+                (1.0f - kLateralErrorEmaWeight) * filtered_lateral_error_m_;
+            const float elapsed = std::chrono::duration<float>(
+                now - previous_target_time).count();
+            if (elapsed > 0.0f && elapsed <= 0.5f) {
+                const float measured_rate =
+                    (filtered_lateral_error_m_ - previous_filtered_error) / elapsed;
+                filtered_lateral_rate_mps_ =
+                    kLateralErrorEmaWeight * measured_rate +
+                    (1.0f - kLateralErrorEmaWeight) * filtered_lateral_rate_mps_;
+            } else {
+                filtered_lateral_rate_mps_ = 0.0f;
+            }
+        }
+        const float elapsed = std::chrono::duration<float>(
+            now - previous_target_time).count();
+        if (distance_filter_initialized_ && elapsed > 0.0f && elapsed <= 0.5f) {
+            constexpr float kDistanceRateEmaWeight = 0.20f;
+            const float measured_distance_rate = (target.z_m - previous_distance) / elapsed;
+            filtered_distance_rate_mps_ =
+                kDistanceRateEmaWeight * measured_distance_rate +
+                (1.0f - kDistanceRateEmaWeight) * filtered_distance_rate_mps_;
+        } else {
+            filtered_distance_rate_mps_ = 0.0f;
+        }
+        distance_filter_initialized_ = true;
+        last_target_ = target;
+        last_target_seen_ = now;
+    } else {
+        filtered_lateral_rate_mps_ = 0.0f;
+        filtered_distance_rate_mps_ = 0.0f;
+        ellipse_ratio_samples_.clear();
+        shape_probe_.pause();
+        front_stable_started_ = {};
+        const auto hold_duration = std::chrono::duration_cast<
+            std::chrono::steady_clock::duration>(
+            std::chrono::duration<float>(config_.target_loss_hold_seconds));
+        if (last_target_seen_ == std::chrono::steady_clock::time_point{} ||
+            now - last_target_seen_ > hold_duration) {
+            changeState(FlightState::Search, now);
+            return command;
+        }
+    }
+    const VisionTarget& active_target = target.valid ? target : last_target_;
+    const float distance_error = active_target.z_m - config_.target_distance_m;
+    const float lateral_error = active_target.x_m - config_.guide_ray_x * active_target.z_m;
+    const float vertical_error = active_target.y_m - config_.guide_ray_y * active_target.z_m;
+    const float lateral_tolerance = config_.guide_tolerance_x * active_target.z_m;
+    const float vertical_tolerance = config_.guide_tolerance_y * active_target.z_m;
+
+    // 跟踪时三个平移轴独立控制，避免高度未对齐时暂停前后/左右移动。
+    // 应用层约定 vx<0 向前、vy<0 向右、vz>0 向下。
+    const float shape_ratio = std::isfinite(active_target.ellipse_axis_ratio)
+                                   ? std::max(0.0f, std::min(1.0f, active_target.ellipse_axis_ratio))
+                                   : 0.0f;
+    const auto trend_window = std::chrono::duration_cast<
+        std::chrono::steady_clock::duration>(
+        std::chrono::duration<float>(config_.shape_probe_interval_seconds));
+    if (target.valid) {
+        ellipse_ratio_samples_.emplace_back(now, shape_ratio);
+        const auto oldest_sample = now - trend_window * 2;
+        while (!ellipse_ratio_samples_.empty() &&
+               ellipse_ratio_samples_.front().first < oldest_sample) {
+            ellipse_ratio_samples_.pop_front();
+        }
+    }
+    float average_shape_ratio = shape_ratio;
+    if (!ellipse_ratio_samples_.empty()) {
+        float all_sum = 0.0f;
+        for (const auto& sample : ellipse_ratio_samples_) all_sum += sample.second;
+        average_shape_ratio = all_sum /
+            static_cast<float>(ellipse_ratio_samples_.size());
+    }
+
+    const float alignment_near_distance = config_.target_distance_m;
+    const float alignment_span = config_.front_observe_distance_m -
+                                 alignment_near_distance;
+    const float alignment_progress = std::max(
+        0.0f, std::min(1.0f, (config_.front_observe_distance_m - active_target.z_m) /
+                                alignment_span));
+    const float required_shape_ratio = config_.front_observe_far_ellipse_ratio +
+        alignment_progress * (config_.preferred_ellipse_axis_ratio -
+                              config_.front_observe_far_ellipse_ratio);
+    const bool shape_is_satisfactory = shape_ratio >= required_shape_ratio &&
+                                        average_shape_ratio >= required_shape_ratio;
+    if (target.valid && !shape_is_satisfactory) {
+        front_alignment_complete_ = false;
+        front_stable_started_ = {};
+        hold_integral_forward_ = 0.0f;
+    }
+
+    const bool front_alignment_active = !front_alignment_complete_;
+    diagnostics_.average_shape_ratio = average_shape_ratio;
+    diagnostics_.required_shape_ratio = required_shape_ratio;
+    diagnostics_.front_alignment_active = front_alignment_active;
+    const float shape_scale = std::max(
+        0.25f, std::min(1.0f, average_shape_ratio / required_shape_ratio));
+    command.vx = clamp(-kTrackPositionGain * distance_error * shape_scale -
+                           kTrackForwardDampingSeconds * filtered_distance_rate_mps_,
+                       config_.max_forward_speed_mps);
+    const float bearing_rad = std::atan2(active_target.x_m, active_target.z_m) -
+                              std::atan(config_.guide_ray_x);
+    command.vyaw = clamp(-kTrackYawGain * bearing_rad,
+                         config_.max_track_yaw_radps);
+
+    if (lateral_control_side_ == 0) {
+        if (filtered_lateral_error_m_ > kTrackLateralDeadbandM) {
+            lateral_control_side_ = 1;
+        } else if (filtered_lateral_error_m_ < -kTrackLateralDeadbandM) {
+            lateral_control_side_ = -1;
+        }
+    } else if (lateral_control_side_ > 0 &&
+               filtered_lateral_error_m_ < -kTrackLateralReverseThresholdM) {
+        lateral_control_side_ = -1;
+    } else if (lateral_control_side_ < 0 &&
+               filtered_lateral_error_m_ > kTrackLateralReverseThresholdM) {
+        lateral_control_side_ = 1;
+    }
+
+    float lateral_position_speed = 0.0f;
+    if (lateral_control_side_ > 0 &&
+        filtered_lateral_error_m_ > kTrackLateralDeadbandM) {
+        lateral_position_speed = -kTrackPositionGain *
+            (filtered_lateral_error_m_ - kTrackLateralDeadbandM);
+    } else if (lateral_control_side_ < 0 &&
+               filtered_lateral_error_m_ < -kTrackLateralDeadbandM) {
+        lateral_position_speed = -kTrackPositionGain *
+            (filtered_lateral_error_m_ + kTrackLateralDeadbandM);
+    }
+    const float lateral_damping_speed = -kTrackLateralDampingSeconds *
+                                        filtered_lateral_rate_mps_;
+    const bool hold_region = target.valid &&
+        std::abs(distance_error) <= kTrackHoldDistanceWindowM &&
+        std::abs(lateral_error) <= 2.0f * lateral_tolerance &&
+        std::abs(vertical_error) <= 2.0f * vertical_tolerance;
+    if (hold_region) {
+        const float dt = std::chrono::duration<float>(now - previous_target_time).count();
+        if (dt > 0.0f && dt <= 0.5f) {
+            hold_integral_forward_ = clamp(
+                hold_integral_forward_ + distance_error * dt,
+                kTrackHoldIntegralLimitMps / kTrackHoldIntegralGain);
+            hold_integral_lateral_ = clamp(
+                hold_integral_lateral_ + filtered_lateral_error_m_ * dt,
+                kTrackHoldIntegralLimitMps / kTrackHoldIntegralGain);
+        }
+    } else if (target.valid) {
+        hold_integral_forward_ = 0.0f;
+        hold_integral_lateral_ = 0.0f;
+    }
+    command.vx = clamp(command.vx - kTrackHoldIntegralGain * hold_integral_forward_,
+                       config_.max_forward_speed_mps);
+    // 距离过近时，径向距离控制只允许远离目标；圆周切向速度单独计算。
+    if (active_target.z_m < config_.target_distance_m) {
+        command.vx = std::max(0.0f, command.vx);
+    }
+    const float lateral_integral_speed = -kTrackHoldIntegralGain * hold_integral_lateral_;
+    const bool probe_condition = target.valid && !shape_is_satisfactory;
+    if (front_alignment_active && target.valid &&
+        shape_is_satisfactory) {
+        if (front_stable_started_ == std::chrono::steady_clock::time_point{}) {
+            front_stable_started_ = now;
+        } else if (now - front_stable_started_ >=
+                   std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                       std::chrono::duration<float>(config_.front_stable_seconds))) {
+            front_alignment_complete_ = true;
+            front_stable_started_ = {};
+        }
+    } else if (front_alignment_active) {
+        front_stable_started_ = {};
+    }
+    diagnostics_.front_alignment_complete = front_alignment_complete_;
+    if (front_stable_started_ != std::chrono::steady_clock::time_point{}) {
+        diagnostics_.front_stable_elapsed_seconds =
+            std::chrono::duration<float>(now - front_stable_started_).count();
+    }
+    const float lateral_correction = lateral_position_speed + lateral_damping_speed +
+                                     lateral_integral_speed;
+    if (front_alignment_active) {
+        command.vx = clamp(command.vx,
+                           config_.front_observe_forward_speed_mps);
+    }
+    if (std::abs(distance_error) <= config_.distance_tolerance_m) command.vx = 0.0f;
+    if (probe_condition) {
+        const double x = active_target.x_m;
+        const double z = active_target.z_m;
+        const float centering_yaw = clamp(command.vyaw +
+            static_cast<float>(z * lateral_correction / (x * x + z * z)),
+            config_.max_track_yaw_radps);
+        int probe_direction = shape_probe_.direction();
+        ShapeProbeMotion motion = makeShapeProbeMotion(
+            config_, active_target, probe_direction, command.vx, centering_yaw);
+        const int next_direction = shape_probe_.update(
+            shape_ratio, now, motion.angular_speed_radps > 0.0f);
+        if (next_direction != probe_direction) {
+            probe_direction = next_direction;
+            motion = makeShapeProbeMotion(
+                config_, active_target, probe_direction, command.vx, centering_yaw);
+        }
+        command = motion.command;
+        diagnostics_.shape_probe_active = motion.angular_speed_radps > 0.0f;
+        diagnostics_.shape_probe_direction = probe_direction;
+        diagnostics_.shape_probe_radius_m = motion.radius_m;
+        diagnostics_.shape_probe_angular_speed_radps = motion.angular_speed_radps;
+        diagnostics_.shape_probe_speed_mps = motion.radius_m * motion.angular_speed_radps;
+        diagnostics_.shape_probe_yaw_radps = -probe_direction * motion.angular_speed_radps;
+    } else {
+        shape_probe_.pause();
+        // 相机主点与目标像素不同，接近时补偿目标水平射线对应的位置变化。
+        command.vy = clamp(lateral_correction + config_.guide_ray_x * command.vx,
+                           config_.max_lateral_speed_mps);
+    }
+    // 有效气球灯条优先决定高度，其余情况保持引导灯的下移目标。
+    if (armor.valid) {
+        command.vz = armor_height_speed;
+    } else {
+        if (std::abs(vertical_error) > vertical_tolerance) {
+            command.vz = clamp(kTrackVerticalGain * vertical_error,
+                               config_.max_vertical_speed_mps);
+        } else {
+            command.vz = 0.0f;
+        }
+        const float depth_speed = command.vx - command.vyaw * active_target.x_m;
+        command.vz = clamp(command.vz - config_.guide_ray_y * depth_speed,
+                           config_.max_vertical_speed_mps);
+    }
+    diagnostics_.armor_switch_distance_reached = target.valid &&
+        std::abs(distance_error) <= config_.distance_tolerance_m && armor.valid &&
+        front_alignment_complete_ &&
+        shape_ratio >= config_.preferred_ellipse_axis_ratio &&
+        average_shape_ratio >= config_.preferred_ellipse_axis_ratio;
+    return command;
+}
+
 FcCommand FlightStateMachine::update(const FcState& fc,
                                      const VisionTarget& target,
                                      std::chrono::steady_clock::time_point now,
@@ -596,262 +865,16 @@ FcCommand FlightStateMachine::update(const FcState& fc,
         }
 
         case FlightState::Track: {
-            diagnostics_.armor_switch_distance_m = config_.target_distance_m;
-            const auto previous_target_time = last_target_seen_;
-            if (target.valid) {
-                const float gap = std::chrono::duration<float>(now - previous_target_time).count();
-                if (previous_target_time == std::chrono::steady_clock::time_point{} ||
-                    gap > config_.armor.max_sample_gap_seconds || gap < 0.0f) {
-                    front_stable_started_ = {};
-                    front_alignment_complete_ = false;
-                    ellipse_ratio_samples_.clear();
-                    shape_probe_.pause();
-                }
-                const float lateral_error = target.x_m - config_.guide_ray_x * target.z_m;
-                const float previous_filtered_error = filtered_lateral_error_m_;
-                const float previous_distance = last_target_.z_m;
-                if (!lateral_filter_initialized_) {
-                    filtered_lateral_error_m_ = lateral_error;
-                    filtered_lateral_rate_mps_ = 0.0f;
-                    lateral_filter_initialized_ = true;
-                } else {
-                    constexpr float kLateralErrorEmaWeight = 0.25f;
-                    filtered_lateral_error_m_ =
-                        kLateralErrorEmaWeight * lateral_error +
-                        (1.0f - kLateralErrorEmaWeight) * filtered_lateral_error_m_;
-                    const float elapsed = std::chrono::duration<float>(
-                        now - previous_target_time).count();
-                    if (elapsed > 0.0f && elapsed <= 0.5f) {
-                        const float measured_rate =
-                            (filtered_lateral_error_m_ - previous_filtered_error) / elapsed;
-                        filtered_lateral_rate_mps_ =
-                            kLateralErrorEmaWeight * measured_rate +
-                            (1.0f - kLateralErrorEmaWeight) * filtered_lateral_rate_mps_;
-                    } else {
-                        filtered_lateral_rate_mps_ = 0.0f;
-                    }
-                }
-                const float elapsed = std::chrono::duration<float>(
-                    now - previous_target_time).count();
-                if (distance_filter_initialized_ && elapsed > 0.0f && elapsed <= 0.5f) {
-                    constexpr float kDistanceRateEmaWeight = 0.20f;
-                    const float measured_distance_rate = (target.z_m - previous_distance) / elapsed;
-                    filtered_distance_rate_mps_ =
-                        kDistanceRateEmaWeight * measured_distance_rate +
-                        (1.0f - kDistanceRateEmaWeight) * filtered_distance_rate_mps_;
-                } else {
-                    filtered_distance_rate_mps_ = 0.0f;
-                }
-                distance_filter_initialized_ = true;
-                last_target_ = target;
-                last_target_seen_ = now;
-            } else {
-                filtered_lateral_rate_mps_ = 0.0f;
-                filtered_distance_rate_mps_ = 0.0f;
-                ellipse_ratio_samples_.clear();
-                shape_probe_.pause();
-                front_stable_started_ = {};
-                const auto hold_duration = std::chrono::duration_cast<
-                    std::chrono::steady_clock::duration>(
-                    std::chrono::duration<float>(config_.target_loss_hold_seconds));
-                if (last_target_seen_ == std::chrono::steady_clock::time_point{} ||
-                    now - last_target_seen_ > hold_duration) {
-                    changeState(FlightState::Search, now);
-                    break;
-                }
-            }
-            const VisionTarget& active_target = target.valid ? target : last_target_;
-            const float distance_error = active_target.z_m - config_.target_distance_m;
-            const float lateral_error = active_target.x_m - config_.guide_ray_x * active_target.z_m;
-            const float vertical_error = active_target.y_m - config_.guide_ray_y * active_target.z_m;
-            const float lateral_tolerance = config_.guide_tolerance_x * active_target.z_m;
-            const float vertical_tolerance = config_.guide_tolerance_y * active_target.z_m;
-
-            // 跟踪时三个平移轴独立控制，避免高度未对齐时暂停前后/左右移动。
-            // 应用层约定 vx<0 向前、vy<0 向右、vz>0 向下。
-            const float shape_ratio = std::isfinite(active_target.ellipse_axis_ratio)
-                                           ? std::max(0.0f, std::min(1.0f, active_target.ellipse_axis_ratio))
-                                           : 0.0f;
-            const auto trend_window = std::chrono::duration_cast<
-                std::chrono::steady_clock::duration>(
-                std::chrono::duration<float>(config_.shape_probe_interval_seconds));
-            if (target.valid) {
-                ellipse_ratio_samples_.emplace_back(now, shape_ratio);
-                const auto oldest_sample = now - trend_window * 2;
-                while (!ellipse_ratio_samples_.empty() &&
-                       ellipse_ratio_samples_.front().first < oldest_sample) {
-                    ellipse_ratio_samples_.pop_front();
-                }
-            }
-            float average_shape_ratio = shape_ratio;
-            if (!ellipse_ratio_samples_.empty()) {
-                float all_sum = 0.0f;
-                for (const auto& sample : ellipse_ratio_samples_) all_sum += sample.second;
-                average_shape_ratio = all_sum /
-                    static_cast<float>(ellipse_ratio_samples_.size());
-            }
-
-            const float alignment_near_distance = config_.target_distance_m;
-            const float alignment_span = config_.front_observe_distance_m -
-                                         alignment_near_distance;
-            const float alignment_progress = std::max(
-                0.0f, std::min(1.0f, (config_.front_observe_distance_m - active_target.z_m) /
-                                        alignment_span));
-            const float required_shape_ratio = config_.front_observe_far_ellipse_ratio +
-                alignment_progress * (config_.preferred_ellipse_axis_ratio -
-                                      config_.front_observe_far_ellipse_ratio);
-            const bool shape_is_satisfactory = shape_ratio >= required_shape_ratio &&
-                                                average_shape_ratio >= required_shape_ratio;
-            if (target.valid && !shape_is_satisfactory) {
-                front_alignment_complete_ = false;
-                front_stable_started_ = {};
-                hold_integral_forward_ = 0.0f;
-            }
-
-            const bool front_alignment_active = !front_alignment_complete_;
-            diagnostics_.average_shape_ratio = average_shape_ratio;
-            diagnostics_.required_shape_ratio = required_shape_ratio;
-            diagnostics_.front_alignment_active = front_alignment_active;
-            const float shape_scale = std::max(
-                0.25f, std::min(1.0f, average_shape_ratio / required_shape_ratio));
-            command.vx = clamp(-kTrackPositionGain * distance_error * shape_scale -
-                                   kTrackForwardDampingSeconds * filtered_distance_rate_mps_,
-                               config_.max_forward_speed_mps);
-            const float bearing_rad = std::atan2(active_target.x_m, active_target.z_m) -
-                                      std::atan(config_.guide_ray_x);
-            command.vyaw = clamp(-kTrackYawGain * bearing_rad,
-                                 config_.max_track_yaw_radps);
-
-            if (lateral_control_side_ == 0) {
-                if (filtered_lateral_error_m_ > kTrackLateralDeadbandM) {
-                    lateral_control_side_ = 1;
-                } else if (filtered_lateral_error_m_ < -kTrackLateralDeadbandM) {
-                    lateral_control_side_ = -1;
-                }
-            } else if (lateral_control_side_ > 0 &&
-                       filtered_lateral_error_m_ < -kTrackLateralReverseThresholdM) {
-                lateral_control_side_ = -1;
-            } else if (lateral_control_side_ < 0 &&
-                       filtered_lateral_error_m_ > kTrackLateralReverseThresholdM) {
-                lateral_control_side_ = 1;
-            }
-
-            float lateral_position_speed = 0.0f;
-            if (lateral_control_side_ > 0 &&
-                filtered_lateral_error_m_ > kTrackLateralDeadbandM) {
-                lateral_position_speed = -kTrackPositionGain *
-                    (filtered_lateral_error_m_ - kTrackLateralDeadbandM);
-            } else if (lateral_control_side_ < 0 &&
-                       filtered_lateral_error_m_ < -kTrackLateralDeadbandM) {
-                lateral_position_speed = -kTrackPositionGain *
-                    (filtered_lateral_error_m_ + kTrackLateralDeadbandM);
-            }
-            const float lateral_damping_speed = -kTrackLateralDampingSeconds *
-                                                filtered_lateral_rate_mps_;
-            const bool hold_region = target.valid &&
-                std::abs(distance_error) <= kTrackHoldDistanceWindowM &&
-                std::abs(lateral_error) <= 2.0f * lateral_tolerance &&
-                std::abs(vertical_error) <= 2.0f * vertical_tolerance;
-            if (hold_region) {
-                const float dt = std::chrono::duration<float>(now - previous_target_time).count();
-                if (dt > 0.0f && dt <= 0.5f) {
-                    hold_integral_forward_ = clamp(
-                        hold_integral_forward_ + distance_error * dt,
-                        kTrackHoldIntegralLimitMps / kTrackHoldIntegralGain);
-                    hold_integral_lateral_ = clamp(
-                        hold_integral_lateral_ + filtered_lateral_error_m_ * dt,
-                        kTrackHoldIntegralLimitMps / kTrackHoldIntegralGain);
-                }
-            } else if (target.valid) {
-                hold_integral_forward_ = 0.0f;
-                hold_integral_lateral_ = 0.0f;
-            }
-            command.vx = clamp(command.vx - kTrackHoldIntegralGain * hold_integral_forward_,
-                               config_.max_forward_speed_mps);
-            // 距离过近时，径向距离控制只允许远离目标；圆周切向速度单独计算。
-            if (active_target.z_m < config_.target_distance_m) {
-                command.vx = std::max(0.0f, command.vx);
-            }
-            const float lateral_integral_speed = -kTrackHoldIntegralGain * hold_integral_lateral_;
-            const bool probe_condition = target.valid && !shape_is_satisfactory;
-            if (front_alignment_active && target.valid &&
-                shape_is_satisfactory) {
-                if (front_stable_started_ == std::chrono::steady_clock::time_point{}) {
-                    front_stable_started_ = now;
-                } else if (now - front_stable_started_ >=
-                           std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                               std::chrono::duration<float>(config_.front_stable_seconds))) {
-                    front_alignment_complete_ = true;
-                    front_stable_started_ = {};
-                }
-            } else if (front_alignment_active) {
-                front_stable_started_ = {};
-            }
-            diagnostics_.front_alignment_complete = front_alignment_complete_;
-            if (front_stable_started_ != std::chrono::steady_clock::time_point{}) {
-                diagnostics_.front_stable_elapsed_seconds =
-                    std::chrono::duration<float>(now - front_stable_started_).count();
-            }
-            const float lateral_correction = lateral_position_speed + lateral_damping_speed +
-                                             lateral_integral_speed;
-            if (front_alignment_active) {
-                command.vx = clamp(command.vx,
-                                   config_.front_observe_forward_speed_mps);
-            }
-            if (std::abs(distance_error) <= config_.distance_tolerance_m) command.vx = 0.0f;
-            if (probe_condition) {
-                const double x = active_target.x_m;
-                const double z = active_target.z_m;
-                const float centering_yaw = clamp(command.vyaw +
-                    static_cast<float>(z * lateral_correction / (x * x + z * z)),
-                    config_.max_track_yaw_radps);
-                int probe_direction = shape_probe_.direction();
-                ShapeProbeMotion motion = makeShapeProbeMotion(
-                    config_, active_target, probe_direction, command.vx, centering_yaw);
-                const int next_direction = shape_probe_.update(
-                    shape_ratio, now, motion.angular_speed_radps > 0.0f);
-                if (next_direction != probe_direction) {
-                    probe_direction = next_direction;
-                    motion = makeShapeProbeMotion(
-                        config_, active_target, probe_direction, command.vx, centering_yaw);
-                }
-                command = motion.command;
-                diagnostics_.shape_probe_active = motion.angular_speed_radps > 0.0f;
-                diagnostics_.shape_probe_direction = probe_direction;
-                diagnostics_.shape_probe_radius_m = motion.radius_m;
-                diagnostics_.shape_probe_angular_speed_radps = motion.angular_speed_radps;
-                diagnostics_.shape_probe_speed_mps = motion.radius_m * motion.angular_speed_radps;
-                diagnostics_.shape_probe_yaw_radps = -probe_direction * motion.angular_speed_radps;
-            } else {
-                shape_probe_.pause();
-                // 相机主点与目标像素不同，接近时补偿目标水平射线对应的位置变化。
-                command.vy = clamp(lateral_correction + config_.guide_ray_x * command.vx,
-                                   config_.max_lateral_speed_mps);
-            }
-            // 垂直误差进入容差后停止位置比例修正，保留深度变化的成像补偿。
-            if (std::abs(vertical_error) > vertical_tolerance) {
-                command.vz = clamp(kTrackVerticalGain * vertical_error,
-                                   config_.max_vertical_speed_mps);
-            } else {
-                command.vz = 0.0f;
-            }
-            const float depth_speed = command.vx - command.vyaw * active_target.x_m;
-            command.vz = clamp(command.vz - config_.guide_ray_y * depth_speed,
-                               config_.max_vertical_speed_mps);
-            diagnostics_.armor_switch_distance_reached = target.valid &&
-                std::abs(distance_error) <= config_.distance_tolerance_m && armor.valid &&
-                front_alignment_complete_ &&
-                shape_ratio >= config_.preferred_ellipse_axis_ratio &&
-                average_shape_ratio >= config_.preferred_ellipse_axis_ratio;
-            if (diagnostics_.armor_switch_distance_reached) {
+            command = trackGuide(target, armor, now);
+            if (state_ == FlightState::Track && diagnostics_.armor_switch_distance_reached) {
                 changeState(FlightState::ArmorAlign, now);
-                command = alignArmor(fc, armor, now);
+                command = alignArmor(fc, target, armor, now);
             }
             break;
         }
 
         case FlightState::ArmorAlign: {
-            command = alignArmor(fc, armor, now);
+            command = alignArmor(fc, target, armor, now);
             break;
         }
 

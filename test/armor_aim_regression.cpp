@@ -30,8 +30,8 @@ ArmorTarget observation(float x, float y) {
     return ArmorTarget{true, x, y, std::atan(x / 185.0f), std::atan(y / 185.0f)};
 }
 
-void enterArmor(FlightStateMachine& machine, const FcState& fc,
-                const StateMachineConfig& config, double offset) {
+double enterArmor(FlightStateMachine& machine, const FcState& fc,
+                  const StateMachineConfig& config, double offset) {
     const VisionTarget light{true, 0.15f, 0.10f, config.target_distance_m, 1.0f};
     machine.update(fc, light, timeAt(offset));
     check(machine.state() == FlightState::Track, "识别引导灯后进入 TRACK");
@@ -42,7 +42,7 @@ void enterArmor(FlightStateMachine& machine, const FcState& fc,
             check(command.vx == 0.0f && command.vy == 0.0f && command.vz < 0.0f &&
                       command.vyaw < 0.0f,
                   "Armor 调整当帧只通过 yaw 和升降修正二维中心");
-            return;
+            return offset + i * 0.05;
         }
     }
     throw std::runtime_error("可见 Armor 且引导灯距离与轴比到位后未进入调整");
@@ -184,13 +184,111 @@ int main() {
           "直线运动持续检查飞控心跳");
     fc.heartbeat_valid = true;
 
+    const VisionTarget recovery_guide{true, 0.08f, -0.08f,
+                                      config.target_distance_m + 0.25f, 1.0f};
+    const VisionTarget opposite_guide{true, -0.08f, 0.08f,
+                                      config.target_distance_m + 0.25f, 1.0f};
     FlightStateMachine lost(config);
-    enterArmor(lost, fc, config, 20.0);
-    command = lost.update(fc, VisionTarget{true, 0.0f, 0.0f, config.target_distance_m, 1.0f}, timeAt(21.0));
+    const double recovery_started = enterArmor(lost, fc, config, 20.0);
+    double last_guide_time = recovery_started;
+    const int recovery_frames = static_cast<int>(
+        std::ceil((config.armor.loss_timeout_seconds + 0.20f) / 0.05f));
+    for (int frame = 1; frame <= recovery_frames; ++frame) {
+        last_guide_time = recovery_started + frame * 0.05;
+        command = lost.update(fc, recovery_guide, timeAt(last_guide_time));
+        check(lost.state() == FlightState::ArmorAlign && command.vx < 0.0f &&
+                  command.vy < 0.0f && command.vz < 0.0f && command.vyaw < 0.0f &&
+                  !lost.diagnostics().armor.target_lost,
+              "气球丢失期间用当前引导灯持续修正前后、横向、高度和航向");
+    }
+    command = lost.update(fc, {}, timeAt(last_guide_time + 0.05));
     check(lost.state() == FlightState::ArmorAlign && stopped(command),
-          "Armor 丢失且引导灯有效时仍立即停止");
-    command = lost.update(fc, {}, timeAt(23.0));
-    check(lost.state() == FlightState::Land && stopped(command), "持续丢失进入降落保护");
+          "两种视觉参考均不可见时当帧停止");
+    last_guide_time += 0.10;
+    command = lost.update(fc, opposite_guide, timeAt(last_guide_time));
+    check(lost.state() == FlightState::ArmorAlign && command.vy > 0.0f &&
+              command.vz > 0.0f && command.vyaw > 0.0f,
+          "完全丢失后引导灯重新出现时按当前观测重新建立反馈方向");
+    command = lost.update(fc, {}, timeAt(last_guide_time + 0.05));
+    check(lost.state() == FlightState::ArmorAlign && stopped(command),
+          "引导灯再次丢失时当帧停止");
+    command = lost.update(fc, {}, timeAt(last_guide_time + config.armor.loss_timeout_seconds - 0.01));
+    check(lost.state() == FlightState::ArmorAlign && stopped(command),
+          "完全丢失的保护计时从最近一次有效引导灯观测开始");
+    command = lost.update(fc, {}, timeAt(last_guide_time + config.armor.loss_timeout_seconds + 0.01));
+    check(lost.state() == FlightState::Land && stopped(command),
+          "两种视觉参考持续丢失达到上限后降落");
+
+    FlightStateMachine reacquired(config);
+    const double reacquire_started = enterArmor(reacquired, fc, config, 40.0);
+    for (int frame = 1; frame <= recovery_frames; ++frame)
+        command = reacquired.update(fc, recovery_guide, timeAt(reacquire_started + frame * 0.05));
+    check(reacquired.state() == FlightState::ArmorAlign && command.vx < 0.0f,
+          "重新识别前通过引导灯恢复位置");
+    const double reacquire_time = reacquire_started + recovery_frames * 0.05;
+    command = reacquired.update(fc, recovery_guide, timeAt(reacquire_time + 0.05),
+                                observation(-30.0f, 30.0f));
+    check(reacquired.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
+              command.vy == 0.0f && command.vyaw > 0.0f && command.vz > 0.0f,
+          "气球重新出现当帧优先使用其中心修正并停止引导灯平移");
+    command = reacquired.update(fc, opposite_guide, timeAt(reacquire_time + 0.10));
+    check(reacquired.state() == FlightState::ArmorAlign && command.vy > 0.0f &&
+              command.vz > 0.0f && command.vyaw > 0.0f,
+          "气球再次丢失时按当前引导灯反馈方向重新控制");
+    command = reacquired.update(fc, recovery_guide, timeAt(reacquire_time + 0.15),
+                                observation(-30.0f, 30.0f));
+    check(reacquired.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
+              command.vy == 0.0f && command.vyaw > 0.0f && command.vz > 0.0f,
+          "两类观测反复切换时重新检出的气球当帧接管中心控制");
+    const float tolerance = config.armor.center_tolerance_px;
+    command = reacquired.update(fc, recovery_guide, timeAt(reacquire_time + 0.20),
+                                observation(tolerance + 0.01f, 0.0f));
+    check(reacquired.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
+              command.vy == 0.0f && command.vyaw < 0.0f && command.vz == 0.0f,
+          "重新识别后任一方向仍超出中心区域时继续调整");
+    command = reacquired.update(fc, recovery_guide, timeAt(reacquire_time + 0.25),
+                                observation(tolerance, -tolerance));
+    check(reacquired.state() == FlightState::FlyForward && command.vx < 0.0f,
+          "恢复识别后当前单帧中心处于容差边界即开始前飞");
+
+    FlightStateMachine guide_timeout(config);
+    const double guide_timeout_started = enterArmor(guide_timeout, fc, config, 60.0);
+    const int guide_timeout_frames = static_cast<int>(
+        std::floor((config.armor.timeout_seconds - 0.05f) / 0.05f));
+    for (int frame = 1; frame <= guide_timeout_frames; ++frame) {
+        command = guide_timeout.update(fc, recovery_guide,
+                                       timeAt(guide_timeout_started + frame * 0.05));
+        check(guide_timeout.state() == FlightState::ArmorAlign &&
+                  !guide_timeout.diagnostics().armor.target_lost,
+              "引导灯持续有效时继续恢复气球识别");
+    }
+    command = guide_timeout.update(fc, recovery_guide,
+                                   timeAt(guide_timeout_started + config.armor.timeout_seconds + 0.01));
+    check(guide_timeout.state() == FlightState::Land && stopped(command) &&
+              guide_timeout.diagnostics().armor.timed_out,
+          "引导灯有效也遵守中心调整阶段的总超时");
+
+    for (bool missing_heading : {false, true}) {
+        FlightStateMachine invalid_navigation(config);
+        const double navigation_started = enterArmor(invalid_navigation, fc, config, 80.0);
+        invalid_navigation.update(fc, recovery_guide, timeAt(navigation_started + 0.05));
+        FcState navigation = fc;
+        if (missing_heading) navigation.heading_valid = false;
+        else navigation.local_position_valid = false;
+        command = invalid_navigation.update(navigation, recovery_guide, timeAt(navigation_started + 0.10),
+                                            observation(0.0f, 0.0f));
+        check(invalid_navigation.state() == FlightState::Failsafe && stopped(command),
+              "恢复后的中心帧仍要求有效本地位置和航向才能前飞");
+    }
+
+    FlightStateMachine invalid_recovery_fc(config);
+    const double invalid_recovery_started = enterArmor(invalid_recovery_fc, fc, config, 100.0);
+    FcState disconnected = fc;
+    disconnected.heartbeat_valid = false;
+    command = invalid_recovery_fc.update(disconnected, recovery_guide,
+                                        timeAt(invalid_recovery_started + 0.05));
+    check(invalid_recovery_fc.state() == FlightState::Failsafe && stopped(command),
+          "引导灯恢复控制同样受飞控心跳保护");
 
     FlightStateMachine timeout(config);
     enterArmor(timeout, fc, config, 30.0);

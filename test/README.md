@@ -41,6 +41,6 @@ build-nano/host-tests/vision_replay video/armor_flight{5,6,7,8}.mp4
 
 串口与飞控配置保持一致，当前为 `/dev/ttyS1`、230400 baud。程序按 `send_rate_hz` 请求 `OPTICAL_FLOW_RAD`（106）、`LOCAL_POSITION_NED`（32）和 `ATTITUDE`（30）并等待确认，航向使用 `ATTITUDE.yaw`。本地位置有效期为 500 毫秒，航向有效期为 1 秒。`GLOBAL_POSITION_INT` 的相对高度为可选观测，缺少该数据时起飞和搜索使用光流测距高度。心跳和光流失效时停止运动；前飞与后退期间，本地位置或航向无效、时间倒退或位置突变会进入 `FAILSAFE`。
 
-完整任务执行 `TAKEOFF → TRACK/SEARCH → ARMOR_ALIGN → FLY_FORWARD → FLY_BACKWARD → LAND`。`TRACK` 每帧同时检测引导灯与 Armor；引导灯距离处于 `0.40±0.10` 米、当前及平均轴比达到 `0.87`、形状稳定达到 `0.15` 秒要求且当前 Armor 可见时进入 `ARMOR_ALIGN`。该状态通过 yaw 修正水平中心、通过升降修正垂直中心，前后和横向速度为零；Armor 不可见时当帧停止，连续丢失或调整总超时进入降落。
+完整任务执行 `TAKEOFF → TRACK/SEARCH → ARMOR_ALIGN → FLY_FORWARD → FLY_BACKWARD → LAND`。`TRACK` 每帧同时检测引导灯与 Armor，高度优先将有效气球灯条中心调整到画面垂直中央，未检测到时使用引导灯下移目标控制高度。引导灯距离处于 `0.40±0.10` 米、当前及平均轴比达到 `0.87`、形状稳定达到 `0.15` 秒要求且当前 Armor 可见时进入 `ARMOR_ALIGN`。该状态在气球有效时通过 yaw 和升降修正中心，气球丢失时使用当前有效引导灯修正位置、距离、朝向和高度，重新识别气球的当帧恢复中心控制。两种视觉参考同时丢失时输出零速度，连续丢失或整个调整超时后进入降落。
 
 当前有效二维 Armor 观测的原始水平、垂直中心误差均不超过 `center_tolerance_px` 时，当帧进入前飞；5 像素容差包含 `x=155..165、y=85..95` 的边界。`advance_speed_mps` 和 `advance_duration_seconds` 控制前飞，`retreat_distance_m` 控制后退距离。后退使用飞控本地位置沿固定航向的位移投影，接近目标时减速；实际定位精度和飞行响应需要通过硬件验证。开发机运动学及交叉编译验证范围限于软件和构建结果。

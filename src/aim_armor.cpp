@@ -18,6 +18,11 @@ constexpr float kVerticalGain = 0.60f;
 
 bool positive(float value) { return std::isfinite(value) && value > 0.0f; }
 
+bool validTarget(const ArmorTarget& target) {
+    return target.valid && std::isfinite(target.error_x_px) && std::isfinite(target.error_y_px) &&
+           std::isfinite(target.bearing_error_rad) && std::isfinite(target.elevation_error_rad);
+}
+
 bool validConfig(const ArmorAimConfig& config) {
     return positive(config.center_tolerance_px) &&
            positive(config.timeout_seconds) && positive(config.loss_timeout_seconds) &&
@@ -90,32 +95,25 @@ void ArmorAiming::reset(std::chrono::steady_clock::time_point now) {
 }
 
 FcCommand ArmorAiming::update(const ArmorTarget& target,
-                            std::chrono::steady_clock::time_point now) {
+                            std::chrono::steady_clock::time_point now,
+                            bool guide_visible) {
     FcCommand command{};
     diagnostics_ = {};
     diagnostics_.elapsed_seconds = std::chrono::duration<float>(now - started_).count();
     diagnostics_.loss_seconds = std::chrono::duration<float>(now - last_seen_).count();
     diagnostics_.timed_out = diagnostics_.elapsed_seconds >= config_.timeout_seconds;
-    diagnostics_.target_valid = target.valid &&
-        std::isfinite(target.error_x_px) && std::isfinite(target.error_y_px) &&
-        std::isfinite(target.bearing_error_rad) && std::isfinite(target.elevation_error_rad);
+    diagnostics_.target_valid = validTarget(target);
     if (diagnostics_.timed_out) return command;
     if (!diagnostics_.target_valid) {
         initialized_ = false;
+        if (guide_visible) {
+            last_seen_ = now;
+            diagnostics_.loss_seconds = 0.0f;
+        }
         diagnostics_.target_lost = diagnostics_.loss_seconds >= config_.loss_timeout_seconds;
         return command;
     }
-    const float dt = diagnostics_.loss_seconds;
-    if (!initialized_ || dt > config_.max_sample_gap_seconds || dt < 0.0f) {
-        filtered_x_px_ = target.error_x_px;
-        filtered_y_px_ = target.error_y_px;
-        initialized_ = true;
-    } else {
-        const float alpha = 1.0f - std::exp(-std::max(0.0f, dt) / config_.filter_seconds);
-        filtered_x_px_ += alpha * (target.error_x_px - filtered_x_px_);
-        filtered_y_px_ += alpha * (target.error_y_px - filtered_y_px_);
-    }
-    last_seen_ = now;
+    updateFilter(target, now);
     diagnostics_.loss_seconds = 0.0f;
     diagnostics_.filtered_x_px = filtered_x_px_;
     diagnostics_.filtered_y_px = filtered_y_px_;
@@ -130,4 +128,30 @@ FcCommand ArmorAiming::update(const ArmorTarget& target,
     command.vz = correction(target.error_y_px, filtered_y_px_, target.elevation_error_rad,
         config_.center_tolerance_px, kVerticalGain, config_.max_vertical_speed_mps);
     return command;
+}
+
+float ArmorAiming::trackHeight(const ArmorTarget& target,
+                               std::chrono::steady_clock::time_point now) {
+    if (!validTarget(target)) {
+        initialized_ = false;
+        return 0.0f;
+    }
+    updateFilter(target, now);
+    return correction(target.error_y_px, filtered_y_px_, target.elevation_error_rad,
+        config_.center_tolerance_px, kVerticalGain, config_.max_vertical_speed_mps);
+}
+
+void ArmorAiming::updateFilter(const ArmorTarget& target,
+                              std::chrono::steady_clock::time_point now) {
+    const float dt = std::chrono::duration<float>(now - last_seen_).count();
+    if (!initialized_ || dt > config_.max_sample_gap_seconds || dt < 0.0f) {
+        filtered_x_px_ = target.error_x_px;
+        filtered_y_px_ = target.error_y_px;
+        initialized_ = true;
+    } else {
+        const float alpha = 1.0f - std::exp(-std::max(0.0f, dt) / config_.filter_seconds);
+        filtered_x_px_ += alpha * (target.error_x_px - filtered_x_px_);
+        filtered_y_px_ += alpha * (target.error_y_px - filtered_y_px_);
+    }
+    last_seen_ = now;
 }

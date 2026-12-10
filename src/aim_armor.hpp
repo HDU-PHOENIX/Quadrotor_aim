@@ -46,10 +46,15 @@ public:
     explicit ArmorAiming(ArmorAimConfig config = {});
     void reset(std::chrono::steady_clock::time_point now);
     FcCommand update(const ArmorTarget& target,
-                     std::chrono::steady_clock::time_point now);
+                     std::chrono::steady_clock::time_point now,
+                     bool guide_visible = false);
+    // 跟踪阶段的高度反馈使用同一组滤波参数、增益和速度限制。
+    float trackHeight(const ArmorTarget& target,
+                      std::chrono::steady_clock::time_point now);
     const ArmorAimDiagnostics& diagnostics() const { return diagnostics_; }
 
 private:
+    void updateFilter(const ArmorTarget& target, std::chrono::steady_clock::time_point now);
     ArmorAimConfig config_;
     ArmorAimDiagnostics diagnostics_{};
     std::chrono::steady_clock::time_point started_{};

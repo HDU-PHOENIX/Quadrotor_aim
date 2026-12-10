@@ -167,7 +167,8 @@ int main(int argc, char** argv) {
         LightResult detection;
         if (state_machine.state() == FlightState::Takeoff ||
             state_machine.state() == FlightState::Search ||
-            state_machine.state() == FlightState::Track) {
+            state_machine.state() == FlightState::Track ||
+            state_machine.state() == FlightState::ArmorAlign) {
             detection = light_tracker.detect(frame, config.light, config.light_diameter_m,
                                     config.focal_x_px);
         }

@@ -10,11 +10,12 @@ flowchart LR
     TRACK -->|引导灯距离与正面观察满足要求且Armor可见| ARMOR_ALIGN
     TRACK -->|目标丢失超时| SEARCH
     ARMOR_ALIGN -->|当前有效Armor原始中心进入容差| FLY_FORWARD
+    ARMOR_ALIGN -->|气球丢失且引导灯有效时修正位置和高度| ARMOR_ALIGN
     FLY_FORWARD -->|前飞时间达到配置值| FLY_BACKWARD
     FLY_BACKWARD -->|实测后退距离满足要求或后退超时| LAND
     LAND -->|光流达到停桨高度| FINISHED
     SEARCH -->|搜索超时| LAND
-    ARMOR_ALIGN -->|视觉丢失或调整超时| LAND
+    ARMOR_ALIGN -->|两种视觉参考同时丢失超时或调整总超时| LAND
 ```
 
 各状态持续检查飞控心跳及光流距离有效性，失效进入 `FAILSAFE`。前飞与后退额外检查本地位置和航向，任一无效时立即发送零速度并进入 `FAILSAFE`。
@@ -42,7 +43,7 @@ flowchart LR
 
 引导灯目标像素为 `(image_width / 2, image_height * (0.5 + light_target_y_offset_ratio))`。当前下移比例为 `0.40`，目标像素为 `(160,162)`，为上方 Armor 留出画面空间。允许比例为 `0..0.40`。相机内参根据实际处理尺寸缩放，目标像素与检测中心均通过 OpenCV 去畸变，得到相机坐标射线。控制误差为目标三维位置减去目标射线乘以当前深度。
 
-`TRACK` 同时计算前后、左右、上下与偏航速度。距离控制使用比例项、距离变化阻尼及到位积分项；水平位置控制使用滤波、方向滞回、阻尼及积分项；垂直控制使用相对目标射线的误差。水平和垂直位置容差由 `center_tolerance_px`、当前深度和焦距计算。距离误差进入 `distance_tolerance_m` 后停止径向距离修正，圆周切向运动与居中补偿仍按几何关系计算。左右和垂直指令同时补偿接近造成的成像位置变化，维持目标像素。
+`TRACK` 同时计算前后、左右、上下与偏航速度。距离控制使用比例项、距离变化阻尼及到位积分项，水平位置控制使用滤波、方向滞回、阻尼及积分项。当前帧有有效气球灯条观测时，高度优先跟随其垂直中心误差，复用 Armor 的 EMA、垂直增益和速度上限，垂直中心进入 `center_tolerance_px` 后输出零升降速度。当前帧没有有效气球观测时，高度使用引导灯下移目标射线的误差和接近补偿。引导灯的位置容差由 `center_tolerance_px`、当前深度和焦距计算。距离误差进入 `distance_tolerance_m` 后停止径向距离修正，圆周切向运动与水平居中补偿仍按几何关系计算。
 
 椭圆轴比要求随距离从 `front_observe_far_ellipse_ratio` 提高到 `track_min_ellipse_ratio`。轴比不足时进行圆周观察。`shape_probe_angular_speed_radps` 设置圆周角速度，单位弧度/秒，配置位置在 `front_stable_seconds` 后、轴比趋势参数前。当前设定为 `0.50`。
 
@@ -72,13 +73,13 @@ yaw_feedforward = -d * omega
 
 `TRACK` 每帧同时检测引导灯与 Armor，使状态机可以使用当前图像中的 Armor 观测完成切换。检测器提取灯条四个端点，检查配对形状和四边形有效性，以两根灯条中心的中点作为 Armor 图像中心，等价于四个端点的均值。
 
-目标像素为 `(160,90)`。检测中心与目标中心通过缩放后的相机内参及畸变系数转换成去畸变射线，再计算水平、垂直方向的角误差。中心尚未到位时，水平角误差用于 yaw 负反馈，垂直角误差用于升降反馈；`vx=vy=0`。两个速度分别受 `yaw_max_radps` 和 `vertical_speed_mps` 限制。
+目标像素为 `(160,90)`。检测中心与目标中心通过缩放后的相机内参及畸变系数转换成去畸变射线，再计算水平、垂直方向的角误差。气球观测有效且中心尚未到位时，水平角误差用于 yaw 负反馈，垂直角误差用于升降反馈，此时 `vx=vy=0`。两个速度分别受 `yaw_max_radps` 和 `vertical_speed_mps` 限制。
 
 中心反馈采用 `armor_center_filter_seconds` 指定时间常数的 EMA，当前为 `0.10` 秒。反馈采样间隔限制为 `4 / send_rate_hz`，超出后以当前观测重新初始化滤波。单个方向进入像素容差后，该方向停止修正；越过目标中心时采用当前误差方向。
 
 当前有效二维 `ArmorTarget` 的原始中心误差满足 `abs(error_x_px) <= center_tolerance_px` 且 `abs(error_y_px) <= center_tolerance_px` 时，该帧标记 `centered` 和 `complete`，状态机立即进入 `FLY_FORWARD` 并输出前飞指令。当前容差为 5 像素，到位区域包含 `x=155..165、y=85..95` 的边界。
 
-Armor 不可见时，当帧发送零速度。连续丢失达到 `armor_loss_timeout_seconds`（当前 2 秒）或整个调整达到 `armor_align_timeout_seconds`（当前 12 秒）时，进入 `LAND`。
+`ARMOR_ALIGN` 每帧检测两种视觉参考。气球不可见而引导灯有效时，使用共用的引导灯控制函数修正前后、横向、升降和 yaw，并保持当前状态。引导灯的高度目标使用配置的下移位置。恢复引导灯控制时重新建立其滤波和积分历史，重新识别气球后从当前中心建立气球反馈。两种参考同时不可见时输出零速度，连续达到 `armor_loss_timeout_seconds`（当前 2 秒）后进入 `LAND`。整个阶段仍受 `armor_align_timeout_seconds`（当前 12 秒）约束，视觉来源切换不会重新开始该计时。
 
 ## 前飞、后退与降落
 

@@ -48,7 +48,7 @@
 - `TAKEOFF`：按设定速度上升至搜索高度；
 - `SEARCH`：旋转搜索引导灯，并按高度误差控制垂直速度；
 - `TRACK`：同时检测引导灯和 Armor，通过引导灯接近目标并修正观察角度；
-- `ARMOR_ALIGN`：使用 Armor 二维中心控制偏航和升降，前后及横向速度保持零；
+- `ARMOR_ALIGN`：气球有效时使用其二维中心控制偏航和升降，气球丢失时用当前引导灯修正位置和高度；
 - `FLY_FORWARD`：保持航向、高度和直线路径，前飞至配置时间；
 - `FLY_BACKWARD`：使用本地位置测量后退距离，接近目标时减速；
 - `LAND`：按现有降落流程下降；异常状态会进入 `FAILSAFE`。
@@ -245,7 +245,7 @@ ffmpeg -framerate 20 -i armor_flight.h264 -c:v copy armor_flight.mp4
 默认 `--test` 模式只发送速度设定值，不切换 Offboard、不解锁，也不发送停桨命令；只有明确使用
 `--normal` 才执行切换 Offboard、解锁，并在光流高度达到 `landing_stop_height_m` 时发送强制解除武装命令。建议先用测试模式核对识别方向与设定值，正常模式必须由具备遥控器接管能力的人员在空旷场地测试。
 
-起飞和搜索共同使用 `flight_height_m` 与 `height_tolerance_m`。起飞发送 `-takeoff_speed_mps`，达到高度后再进入引导灯跟踪或搜索。搜索高度处于容差内时发送零垂直速度，低于目标范围时上升，高于目标范围时下降，速度使用 `vertical_speed_mps`。跟踪阶段根据引导灯相对目标像素的垂直误差修正高度，进入共用像素容差后停止垂直修正。
+起飞和搜索共同使用 `flight_height_m` 与 `height_tolerance_m`。起飞发送 `-takeoff_speed_mps`，达到高度后再进入引导灯跟踪或搜索。搜索高度处于容差内时发送零垂直速度，低于目标范围时上升，高于目标范围时下降，速度使用 `vertical_speed_mps`。`TRACK` 当前帧有有效气球灯条观测时，优先根据其垂直中心偏差修正高度，进入画面中央的像素容差后停止升降。当前帧没有有效观测时，使用引导灯下移目标的垂直误差和接近补偿控制高度。
 
 注意：强制解除武装会绕过飞控部分检查，阈值过高可能造成空中停桨和坠落。必须根据实测离地距离校准 `landing_stop_height_m`，先拆桨验证通信，再在极低高度受控测试。测试模式不会执行停桨。搜索超时后状态机按既有逻辑转入降落；若任务场景不允许盲目降落，应先调整状态机策略。
 
@@ -253,7 +253,7 @@ ffmpeg -framerate 20 -i armor_flight.h264 -c:v copy armor_flight.mp4
 
 `TRACK` 每帧检测引导灯和 Armor。切换条件为：当前引导灯有效，距离处于 `target_distance_m ± distance_tolerance_m`，正面观察已满足 `front_stable_seconds`，当前及平均轴比达到 `track_min_ellipse_ratio`，并且当前 Armor 二维观测有效。当前距离要求为 `0.40±0.10` 米，轴比下限为 `0.87`，正面观察时间为 `0.15` 秒。引导灯像素位置由跟踪反馈持续调整，切换判定使用距离、轴比、正面观察状态和当前 Armor 可见性。
 
-Armor 图像中心取两根灯条中心的中点，等价于四个端点的均值，目标像素为 `(160,90)`。检测中心与目标中心分别通过相机模型去畸变并换算为射线，再计算水平和垂直角误差。`ARMOR_ALIGN` 使用水平角误差控制 yaw，垂直角误差控制升降，`vx` 和 `vy` 始终为零。中心尚未到位时，使用滤波后的观测计算修正速度；完成判定使用当前原始中心像素误差。
+Armor 图像中心取两根灯条中心的中点，等价于四个端点的均值，目标像素为 `(160,90)`。检测中心与目标中心分别通过相机模型去畸变并换算为射线，再计算水平和垂直角误差。`ARMOR_ALIGN` 在气球有效时使用水平角误差控制 yaw、垂直角误差控制升降，此时 `vx` 和 `vy` 为零。中心尚未到位时，使用滤波后的观测计算修正速度，完成判定使用当前原始中心像素误差。
 
 配置中的主要参数为：
 
@@ -261,10 +261,10 @@ Armor 图像中心取两根灯条中心的中点，等价于四个端点的均�
 - `target_distance_m`、`distance_tolerance_m`：引导灯接近的距离目标及容差，当前为 `0.40`、`0.10` 米。
 - `armor_center_filter_seconds`：Armor 中心反馈的 EMA 时间常数，当前为 `0.10` 秒。
 - `vertical_speed_mps`、`yaw_max_radps`：Armor 垂直速度和偏航角速度上限，分别为 `0.10` 米/秒、`0.50` 弧度/秒。
-- `armor_loss_timeout_seconds`：Armor 连续不可见的最长时间，当前为 `2.0` 秒。
+- `armor_loss_timeout_seconds`：气球和引导灯同时连续不可见的最长时间，当前为 `2.0` 秒。
 - `armor_align_timeout_seconds`：整个调整阶段的最长时间；当前默认 `12.0` 秒。
 
-Armor 不可见时，当帧发送零速度。连续不可见达到 `armor_loss_timeout_seconds`，或调整总时间达到 `armor_align_timeout_seconds` 后，进入 `LAND`。反馈采样间隔限制为 `4 / send_rate_hz`，超出后以当前观测重新初始化滤波。
+`ARMOR_ALIGN` 每帧检测气球和引导灯。气球有效时，通过它的二维中心控制 yaw 和升降。气球不可见但当前引导灯有效时，复用引导灯的位置、距离、轴比和高度反馈，修正前后、横向、升降及 yaw，继续等待气球出现。重新识别气球的当帧恢复其中心控制。两者都不可见时输出零速度，连续达到 `armor_loss_timeout_seconds` 后进入 `LAND`。整个阶段持续受 `armor_align_timeout_seconds` 限制，观测来源切换时从当前观测重新建立反馈滤波。
 
 当前有效 `ArmorTarget` 的原始水平、垂直中心误差分别满足 `abs(error_x_px) <= center_tolerance_px` 和 `abs(error_y_px) <= center_tolerance_px` 时，立即完成 Armor 调整，当帧进入 `FLY_FORWARD` 并输出前飞指令。当前 5 像素容差对应包含边界的矩形区域 `x=155..165、y=85..95`。中心滤波用于调整反馈，完成条件直接取当前有效观测的原始中心。
 

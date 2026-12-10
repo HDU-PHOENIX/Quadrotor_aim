@@ -33,7 +33,7 @@ target_distance_m: 0.40
 # 引导灯接近位置的距离容差，单位：米
 distance_tolerance_m: 0.1
 # 引导灯目标位置相对画面中心向下偏移的高度比例；0.40 在 320x180 画面对应 (160,162)
-# 允许范围为 0 至 0.40，保持引导灯可见并为上方 Armor 留出画面空间。
+# 允许范围为 0 至 0.40。TRACK 当前帧没有有效 Armor 时，以此位置控制高度。
 light_target_y_offset_ratio: 0.40
 # 超出 flight_height_m ± height_tolerance_m 时，使用 vertical_speed_mps 的速度大小修正
 # 在误差范围内不发送垂直速度（vz 为 0）                                              
@@ -68,17 +68,17 @@ shape_probe_min_improvement: 0.02
 
 # 引导灯目标像素及 Armor 画面中心共用的水平、垂直允许偏差，单位：像素。
 # 有效 Armor 的当前帧中心进入此区域后立即进入 FLY_FORWARD。
-center_tolerance_px: 5.0
+center_tolerance_px: 10.0
 # 从进入 ARMOR_ALIGN 起允许的最长时间，超时进入降落，单位：秒
 armor_align_timeout_seconds: 12.0
-# Armor 调整期间连续不可见的最长时间，超时进入降落，单位：秒
-armor_loss_timeout_seconds: 2.0
+# ARMOR_ALIGN 中气球和引导灯同时连续不可见的最长时间，超时进入降落，单位：秒
+armor_loss_timeout_seconds: 5.0
 # 中心偏差的 EMA 时间常数，越小响应越快，单位：秒
 armor_center_filter_seconds: 0.10
 
 # Armor 调整完成后的直线运动；前飞和后退均保持进入时的航向、高度与直线路径。
 # 前飞速度及后退速度上限，单位：米/秒，必须为正且不超过 forward_speed_mps。
-advance_speed_mps: 0.20
+advance_speed_mps: 0.6
 # 前飞持续时间，单位：秒，必须为正；到期立即进入后退状态。
 advance_duration_seconds: 1.0
 # 从进入后退时的位置开始，沿原航向反方向后退的距离，单位：米，必须为正。

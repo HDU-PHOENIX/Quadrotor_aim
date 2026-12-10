@@ -217,6 +217,78 @@ void checkFixedPlaneControl(const RuntimeConfig& runtime) {
     }
 }
 
+void checkTrackHeightPriority(const RuntimeConfig& runtime) {
+    const auto& config = runtime.flight;
+    const float desired_y = 180.0f * (0.5f + runtime.light_target_y_offset_ratio);
+    const float guide_y = std::min(175.0f, desired_y + 12.0f);
+    const float depth = std::max(config.front_observe_distance_m,
+                                config.target_distance_m + 2.0f * config.distance_tolerance_m);
+    const auto guide = guideTarget(runtime, guide_y, depth);
+    const auto observe = [&](cv::Point2f pixel) {
+        ArmorResult result;
+        result.found = true;
+        result.pixel_center = pixel;
+        return makeArmorTarget(result, cv::Size(320, 180), runtime.camera_matrix, runtime.dist_coeffs);
+    };
+    const auto above = observe({185.0f, 60.0f});
+    const auto centered = observe({160.0f, 90.0f});
+    const auto below = observe({185.0f, 120.0f});
+    check(above.valid && centered.valid && below.valid && guide.valid,
+          "高度优先级使用实际相机标定换算的像素观测");
+
+    FcState fc;
+    fc.heartbeat_valid = fc.height_valid = fc.optical_flow_distance_valid = true;
+    fc.local_position_valid = fc.heading_valid = true;
+    fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+    FlightStateMachine priority(config), guide_only(config);
+    priority.update(fc, guide, timeAt(80.0));
+    guide_only.update(fc, guide, timeAt(80.0));
+    FcCommand guide_command;
+    const auto step = [&](const ArmorTarget& armor, double seconds) {
+        guide_command = guide_only.update(fc, guide, timeAt(seconds));
+        const auto command = priority.update(fc, guide, timeAt(seconds), armor);
+        check(priority.state() == FlightState::Track,
+              "距离尚远时气球中心到位仍继续引导灯跟踪");
+        check(std::abs(command.vx - guide_command.vx) < 1e-6f &&
+                  std::abs(command.vy - guide_command.vy) < 1e-6f &&
+                  std::abs(command.vyaw - guide_command.vyaw) < 1e-6f,
+              "气球高度优先时前后、横向和偏航仍使用相同引导灯反馈");
+        check(std::abs(command.vz) <= config.max_vertical_speed_mps,
+              "气球高度优先遵守共同垂直速度上限");
+        return command;
+    };
+    auto command = step(above, 80.05);
+    check(guide_command.vz > 0.0f && command.vz < 0.0f,
+          "引导灯要求下降而气球位于上方时优先上升");
+    command = step(centered, 80.10);
+    check(command.vz == 0.0f && guide_command.vz > 0.0f,
+          "气球垂直居中后停止升降并排除引导灯接近补偿");
+    command = step(below, 80.15);
+    check(command.vz > 0.0f, "气球位于画面下方时下降");
+    command = step({}, 80.20);
+    check(std::abs(command.vz - guide_command.vz) < 1e-6f,
+          "当帧气球不可见时立即使用引导灯的垂直反馈");
+    command = step(above, 80.25);
+    ArmorAiming fresh(config.armorAimConfig());
+    fresh.reset(timeAt(80.25));
+    const float fresh_speed = fresh.trackHeight(above, timeAt(80.25));
+    check(command.vz < 0.0f && std::abs(command.vz - fresh_speed) < 1e-6f,
+          "气球重新出现后重新建立高度滤波并采用当前方向");
+    command = step(below, 80.30);
+    check(command.vz > 0.0f, "气球越过画面中心后立即采用下降方向");
+    command = step(above, 80.30 + config.armor.timeout_seconds + 1.0);
+    check(command.vz < 0.0f, "引导灯跟踪阶段的气球高度控制不受中心调整计时影响");
+
+    const auto near_guide = guideTarget(runtime, guide_y, config.target_distance_m);
+    const double near_start = 81.35 + config.armor.timeout_seconds;
+    for (int i = 0; i < 80 && priority.state() == FlightState::Track; ++i)
+        priority.update(fc, near_guide, timeAt(near_start + i * 0.05), above);
+    check(priority.state() == FlightState::ArmorAlign &&
+              !priority.diagnostics().armor.timed_out &&
+              priority.diagnostics().armor.elapsed_seconds == 0.0f,
+          "进入中心调整状态时独立开始该状态的超时计时");
+}
+
 // 固定引导灯平面，通过世界坐标中的飞行器运动验证圆周调整和轴比反向闭环。
 void checkGuideOrbit(const RuntimeConfig& runtime) {
     const auto& config = runtime.flight;
@@ -230,6 +302,7 @@ void checkGuideOrbit(const RuntimeConfig& runtime) {
         const double initial_y = position_y;
         FcState fc;
         fc.heartbeat_valid = fc.height_valid = fc.optical_flow_distance_valid = true;
+        fc.local_position_valid = fc.heading_valid = true;
         FlightStateMachine machine(config);
         FcCommand velocity;
         bool completed = false, orbited = false, reversed = false;
@@ -248,6 +321,12 @@ void checkGuideOrbit(const RuntimeConfig& runtime) {
                 worldToCamera({0.0, -0.10, 0.0}, {position_x, position_y, position_z}, -yaw));
             fc.height_m = fc.optical_flow_distance_m = static_cast<float>(
                 config.flight_height_m - (position_y - initial_y));
+            // 将同一运动模型的位置和航向转换为飞控 NED 遥测。
+            fc.local_x_m = static_cast<float>(position_z);
+            fc.local_y_m = static_cast<float>(position_x);
+            fc.local_z_m = static_cast<float>(position_y);
+            const double heading = std::remainder(-yaw, 2.0 * CV_PI);
+            fc.heading_rad = static_cast<float>(heading < 0.0 ? heading + 2.0 * CV_PI : heading);
             const auto command = machine.update(fc, target, timeAt(30.0 + i * dt), armor);
             const auto& diagnostics = machine.diagnostics();
             if (diagnostics.shape_probe_active) {
@@ -288,6 +367,7 @@ int main() {
     RuntimeConfig config;
     check(loadRuntimeConfig("config/fly_config.yaml", "config/camera_config.yaml",
                              "config/armor_config.yaml", config), "加载正式程序共用配置");
+    checkTrackHeightPriority(config);
     checkGuideOrbit(config);
     const float desired_y = 180.0f * (0.5f + config.light_target_y_offset_ratio);
     const auto guide = guideTarget(config, desired_y, config.flight.target_distance_m);
