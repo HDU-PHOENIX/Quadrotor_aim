@@ -107,11 +107,148 @@ void checkAxisRatioTrend() {
     }
     check(noise.direction() == 1, "单帧小幅波动不触发圆周反向");
 }
+
+void checkConfigurationBoundaries() {
+    StateMachineConfig config;
+    config.max_lateral_speed_mps = 0.0f;
+    config.preferred_ellipse_axis_ratio = 0.0f;
+    config.front_observe_far_ellipse_ratio = 1.2f;
+    config.front_stable_seconds = 0.0f;
+    const auto start = std::chrono::steady_clock::now();
+    const auto time = [&](double seconds) {
+        return start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(seconds));
+    };
+    FcState fc;
+    fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+    fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+    const VisionTarget target{true, 0.0f, 0.0f, config.target_distance_m + 1.0f, 0.3f};
+    for (float far_distance : {config.target_distance_m, 0.0f}) {
+        config.front_observe_distance_m = far_distance;
+        FlightStateMachine machine(config);
+        machine.update(fc, target, time(0.0));
+        const auto command = machine.update(fc, target, time(0.05));
+        check(machine.state() == FlightState::Track && command.vx < 0.0f && command.vy == 0.0f &&
+                  std::isfinite(command.vx) && std::isfinite(command.vz) &&
+                  std::isfinite(command.vyaw) &&
+                  machine.diagnostics().required_shape_ratio == 0.0f &&
+                  !machine.diagnostics().shape_probe_active,
+              "远距离参考不大于目标距离时使用目标轴比，零轴比和零横向上限仍可前进");
+    }
+    config.shape_probe_angular_speed_radps = 0.0f;
+    const auto no_orbit = makeShapeProbeMotion(config, target, 1, -0.05f, 0.0f);
+    check(no_orbit.angular_speed_radps == 0.0f && no_orbit.command.vx < 0.0f &&
+              no_orbit.command.vy == 0.0f && no_orbit.command.vyaw == 0.0f,
+          "零圆周角速度保留径向接近且没有圆周分量");
+
+    AxisRatioProbe immediate(0.0f, 0.0f, 0.2f);
+    immediate.update(0.8f, time(1.0), true);
+    immediate.update(0.8f, time(1.05), true);
+    immediate.update(0.7f, time(1.10), true);
+    immediate.update(0.7f, time(1.15), true);
+    check(immediate.direction() == -1, "零观察间隔和零退化阈值仍可通过真实观测反转方向");
+}
+
+void checkArmorPriorityAndOrbit() {
+    StateMachineConfig config;
+    config.max_forward_speed_mps = 0.60f;
+    config.front_observe_forward_speed_mps = 0.50f;
+    config.max_lateral_speed_mps = 0.30f;
+    config.max_track_yaw_radps = 0.50f;
+    config.shape_probe_angular_speed_radps = 0.04f;
+    config.preferred_ellipse_axis_ratio = 0.90f;
+    const auto start = std::chrono::steady_clock::now();
+    const auto time = [&](double seconds) {
+        return start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(seconds));
+    };
+    FcState fc;
+    fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+    fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+    const VisionTarget guide{true, 0.0f, 0.0f, 0.8f, 0.6f};
+    const ArmorTarget left_above{true, -40.0f, -25.0f, std::atan(-40.0f / 185.0f),
+                                  std::atan(-25.0f / 185.0f), 0.02f};
+    const ArmorTarget centered{true, 0.0f, 0.0f, 0.0f, 0.0f, 0.02f};
+    FlightStateMachine priority(config);
+    priority.update(fc, guide, time(0.0));
+    auto command = priority.update(fc, guide, time(0.05));
+    check(priority.diagnostics().shape_probe_active && command.vyaw < 0.0f,
+          "没有框口观测时按照引导灯轴比执行圆周修正");
+    command = priority.update(fc, guide, time(0.10), left_above);
+    ArmorAiming expected_center(config.armorAimConfig());
+    expected_center.reset(time(0.10));
+    const auto center_command = expected_center.trackCenter(left_above, time(0.10));
+    const double radius_squared = guide.x_m * guide.x_m + guide.z_m * guide.z_m;
+    const double first_translation =
+        (guide.z_m * command.vy - guide.x_m * command.vx) / radius_squared;
+    check(priority.state() == FlightState::Track && command.vx == 0.0f && command.vy != 0.0f &&
+              command.vz < 0.0f && priority.diagnostics().shape_probe_active &&
+              std::abs(first_translation + command.vyaw - center_command.vyaw) < 1e-6 &&
+              !priority.diagnostics().armor_switch_distance_reached && !priority.passageCommitted(),
+          "框口偏离中心但尚未正对时继续圆周修正，中心反馈与切向偏航共同生效");
+    command = priority.update(fc, guide, time(0.15), centered);
+    check(priority.diagnostics().shape_probe_active && priority.state() == FlightState::Track,
+          "框口居中但尚未正对时继续引导灯圆周观察");
+    const double angular_translation =
+        (guide.z_m * command.vy - guide.x_m * command.vx) / radius_squared;
+    check(std::abs(angular_translation + command.vyaw) < 1e-6,
+          "恢复圆周时平移角速度与偏航前馈继续对应");
+
+    FlightStateMachine braking(config);
+    braking.update(fc, guide, time(1.0));
+    braking.update(fc, guide, time(1.05), centered);
+    auto moving = centered;
+    moving.error_x_px = config.armor.center_tolerance_px * 0.5f;
+    moving.bearing_error_rad = std::atan(moving.error_x_px / 185.0f);
+    command = braking.update(fc, guide, time(1.10), moving);
+    const double observed_velocity = moving.bearing_error_rad / 0.05;
+    const double expected_centering = -0.80 * config.armor.response_seconds * observed_velocity;
+    const double coupled_translation =
+        (guide.z_m * command.vy - guide.x_m * command.vx) / radius_squared;
+    check(braking.diagnostics().shape_probe_active &&
+              std::abs(coupled_translation + command.vyaw - expected_centering) < 1e-6,
+          "容差内框口速度制动作为圆周居中反馈，保留切向速度与偏航对应关系");
+}
+
+void checkGuideHistoryAfterArmorOnly() {
+    StateMachineConfig config;
+    config.front_stable_seconds = 0.10f;
+    const auto start = std::chrono::steady_clock::now();
+    const auto time = [&](double seconds) {
+        return start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(seconds));
+    };
+    FcState fc;
+    fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+    fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+    const ArmorTarget centered{true, 0.0f, 0.0f, 0.0f, 0.0f, 0.02f};
+    const VisionTarget old_guide{true, 0.20f, 0.0f, config.target_distance_m + 0.30f, 1.0f};
+    FlightStateMachine machine(config);
+    machine.update(fc, old_guide, time(0.0));
+    FcCommand command;
+    for (int frame = 1; frame <= 5; ++frame)
+        command = machine.update(fc, old_guide, time(frame * 0.05));
+    check(command.vy < 0.0f && machine.diagnostics().front_alignment_complete,
+          "已有引导灯观测建立横向反馈与正面观察历史");
+    const double expired = 0.25 + config.target_loss_hold_seconds + 0.05;
+    command = machine.update(fc, {}, time(expired), centered);
+    check(machine.state() == FlightState::Track && command.vx == 0.0f && command.vy == 0.0f,
+          "引导灯长时间缺失时保持框口中心控制并停止平移");
+    const VisionTarget recovered{true, 0.0f, 0.0f, config.target_distance_m, 1.0f};
+    command = machine.update(fc, recovered, time(expired + 0.05));
+    check(machine.state() == FlightState::Track && command.vx == 0.0f && command.vy == 0.0f &&
+              !machine.diagnostics().front_alignment_complete &&
+              !machine.diagnostics().armor_switch_distance_reached && !machine.passageCommitted(),
+          "新引导灯首帧清除旧横向运动历史，并重新确认正面观察");
+}
 }
 
 int main() {
     checkOrbitKinematics();
     checkAxisRatioTrend();
+    checkConfigurationBoundaries();
+    checkArmorPriorityAndOrbit();
+    checkGuideHistoryAfterArmorOnly();
     StateMachineConfig config;
     config.flight_height_m = 0.1f;
     config.target_distance_m = 0.5f;

@@ -1,5 +1,7 @@
 #include "aim_armor.hpp"
 
+#include <opencv2/imgproc.hpp>
+
 #if CV_VERSION_MAJOR >= 5
 #include <opencv2/geometry.hpp>
 #else
@@ -7,7 +9,9 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -15,8 +19,83 @@ namespace {
 constexpr float kYawGain = 0.80f;
 // 垂直角度误差换算为升降速度，单位米/秒/弧度。
 constexpr float kVerticalGain = 0.60f;
+constexpr std::size_t kMotionWindowSize = 4;
+constexpr unsigned int kRequiredConfirmations = 3;
+constexpr double kFrontDirectionOrthogonality = 0.20;
+constexpr float kFrontEndpointErrorPx = 1.0f;
 
 bool positive(float value) { return std::isfinite(value) && value > 0.0f; }
+bool nonnegative(float value) { return std::isfinite(value) && value >= 0.0f; }
+
+bool normalizeDirection(cv::Vec3d& direction) {
+    const double length = cv::norm(direction);
+    if (!std::isfinite(length) || length <= std::numeric_limits<double>::epsilon()) return false;
+    direction *= 1.0 / length;
+    return true;
+}
+
+bool frameNormal(const std::array<cv::Vec3d, 4>& corners, cv::Vec3d& normal) {
+    for (std::size_t i = 0; i < corners.size(); ++i) {
+        const cv::Vec3d first = corners[(i + 1) % 4] - corners[i];
+        const cv::Vec3d second = corners[(i + 2) % 4] - corners[(i + 1) % 4];
+        if (first[0] * second[1] - first[1] * second[0] <= 0.0) return false;
+    }
+    std::array<cv::Vec3d, 4> lines{corners[0].cross(corners[1]), corners[3].cross(corners[2]),
+                                  corners[0].cross(corners[3]), corners[1].cross(corners[2])};
+    for (auto& line : lines) if (!normalizeDirection(line)) return false;
+    cv::Vec3d horizontal = lines[0].cross(lines[1]);
+    cv::Vec3d vertical = lines[2].cross(lines[3]);
+    if (!normalizeDirection(horizontal) || !normalizeDirection(vertical) ||
+        std::abs(horizontal.dot(vertical)) > kFrontDirectionOrthogonality) return false;
+    normal = horizontal.cross(vertical);
+    return normalizeDirection(normal);
+}
+
+bool frameFrontRatio(const ArmorResult& result, const std::vector<cv::Point2f>& rays,
+                     const cv::Mat& camera_matrix, const cv::Mat& dist_coeffs,
+                     cv::Size image_size, float& front_ratio, float& front_ratio_upper) {
+    if (!result.bar_axes_reliable || rays.size() != 4) return false;
+    std::array<cv::Vec3d, 4> corners;
+    std::vector<cv::Point2f> perturbed_pixels;
+    perturbed_pixels.reserve(16);
+    for (std::size_t i = 0; i < corners.size(); ++i) {
+        corners[i] = cv::Vec3d(rays[i].x, rays[i].y, 1.0);
+        for (int offset = 0; offset < 4; ++offset) {
+            const cv::Point2f pixel = result.corners[i] + cv::Point2f(
+                offset & 1 ? kFrontEndpointErrorPx : -kFrontEndpointErrorPx,
+                offset & 2 ? kFrontEndpointErrorPx : -kFrontEndpointErrorPx);
+            if (pixel.x < 0.0f || pixel.y < 0.0f ||
+                pixel.x >= image_size.width || pixel.y >= image_size.height) return false;
+            perturbed_pixels.push_back(pixel);
+        }
+    }
+    cv::Vec3d nominal_normal;
+    if (!frameNormal(corners, nominal_normal)) return false;
+    cv::Vec3d nominal_center = corners[0].cross(corners[2]).cross(corners[1].cross(corners[3]));
+    if (!normalizeDirection(nominal_center)) return false;
+    std::vector<cv::Point2f> perturbed_rays;
+    cv::undistortPoints(perturbed_pixels, perturbed_rays, camera_matrix, dist_coeffs);
+    double minimum_ratio = std::abs(nominal_normal.dot(nominal_center));
+    double maximum_ratio = minimum_ratio;
+    // 用端点坐标一个像素的不确定度计算评分区间，由状态机判断是否达到门槛。
+    for (unsigned int pattern = 0; pattern < 256; ++pattern) {
+        std::array<cv::Vec3d, 4> sample;
+        for (std::size_t i = 0; i < sample.size(); ++i) {
+            const auto& ray = perturbed_rays[i * 4 + ((pattern >> (2 * i)) & 3u)];
+            sample[i] = cv::Vec3d(ray.x, ray.y, 1.0);
+        }
+        cv::Vec3d normal;
+        if (!frameNormal(sample, normal)) return false;
+        cv::Vec3d center = sample[0].cross(sample[2]).cross(sample[1].cross(sample[3]));
+        if (!normalizeDirection(center)) return false;
+        const double ratio = std::abs(normal.dot(center));
+        minimum_ratio = std::min(minimum_ratio, ratio);
+        maximum_ratio = std::max(maximum_ratio, ratio);
+    }
+    front_ratio = static_cast<float>(std::clamp(minimum_ratio, 0.0, 1.0));
+    front_ratio_upper = static_cast<float>(std::clamp(maximum_ratio, 0.0, 1.0));
+    return true;
+}
 
 bool validTarget(const ArmorTarget& target) {
     return target.valid && std::isfinite(target.error_x_px) && std::isfinite(target.error_y_px) &&
@@ -24,21 +103,25 @@ bool validTarget(const ArmorTarget& target) {
 }
 
 bool validConfig(const ArmorAimConfig& config) {
-    return positive(config.center_tolerance_px) &&
-           positive(config.timeout_seconds) && positive(config.loss_timeout_seconds) &&
-           positive(config.filter_seconds) &&
-           positive(config.max_vertical_speed_mps) && positive(config.max_yaw_radps) &&
-           positive(config.max_sample_gap_seconds) &&
-           config.timeout_seconds >= config.loss_timeout_seconds;
+    return nonnegative(config.center_tolerance_px) &&
+           nonnegative(config.timeout_seconds) && nonnegative(config.loss_timeout_seconds) &&
+           nonnegative(config.filter_seconds) && nonnegative(config.response_seconds) &&
+           nonnegative(config.max_vertical_speed_mps) && nonnegative(config.max_yaw_radps) &&
+           positive(config.max_sample_gap_seconds);
 }
 
 float correction(float raw_error, float filtered_error, float angular_error,
-                 float tolerance, float gain, float limit) {
-    if (std::abs(raw_error) <= tolerance) return 0.0f;
-    // 误差变号后立即采用当前方向，避免滤波残留造成反向修正。
-    const float effective_error = raw_error * filtered_error > 0.0f
-        ? std::min(std::abs(raw_error), std::abs(filtered_error)) : std::abs(raw_error);
-    return std::clamp(gain * angular_error * effective_error / std::abs(raw_error), -limit, limit);
+                 float angular_speed, float tolerance, float response_seconds,
+                 float gain, float limit) {
+    float position_correction = 0.0f;
+    if (std::abs(raw_error) > tolerance) {
+        // 误差变号后立即采用当前方向，避免滤波残留造成反向修正。
+        const float effective_error = raw_error * filtered_error > 0.0f
+            ? std::min(std::abs(raw_error), std::abs(filtered_error)) : std::abs(raw_error);
+        position_correction = angular_error * effective_error / std::abs(raw_error);
+    }
+    // 中心进入区域后保留速度反馈，以减小继续穿过中心的运动。
+    return std::clamp(gain * (position_correction + response_seconds * angular_speed), -limit, limit);
 }
 }  // namespace
 
@@ -53,6 +136,11 @@ bool loadArmorAimConfig(const cv::FileStorage& file, ArmorAimConfig& config) {
         const cv::FileNode node = file[field.first];
         if (!node.isInt() && !node.isReal()) return false;
         node >> *field.second;
+    }
+    const cv::FileNode response = file["armor_response_seconds"];
+    if (!response.empty()) {
+        if (!response.isInt() && !response.isReal()) return false;
+        response >> config.response_seconds;
     }
     return validConfig(config);
 }
@@ -70,16 +158,38 @@ ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
         !std::isfinite(result.pixel_center.x) || !std::isfinite(result.pixel_center.y) ||
         result.pixel_center.x < 0.0f || result.pixel_center.x >= image_size.width ||
         result.pixel_center.y < 0.0f || result.pixel_center.y >= image_size.height) return target;
-    // 画面中心与检测中心同时去畸变，角度偏差用于 yaw 和高度控制。
-    target.error_x_px = result.pixel_center.x - image_size.width * 0.5f;
-    target.error_y_px = result.pixel_center.y - image_size.height * 0.5f;
     std::vector<cv::Point2f> reference;
     cv::undistortPoints(std::vector<cv::Point2f>{result.pixel_center, {image_size.width * 0.5f,
                                                 image_size.height * 0.5f}},
                        reference, camera_matrix, dist_coeffs);
+    cv::Point2f pixel_center = result.pixel_center;
+    if (!result.corners.empty()) {
+        if (result.corners.size() != 4) return target;
+        for (const auto& point : result.corners)
+            if (!std::isfinite(point.x) || !std::isfinite(point.y) || point.x < 0.0f ||
+                point.y < 0.0f || point.x >= image_size.width || point.y >= image_size.height)
+                return target;
+        std::vector<cv::Point2f> rays;
+        cv::undistortPoints(result.corners, rays, camera_matrix, dist_coeffs);
+        if (!armorQuadrilateralCenter(rays, reference[0])) return target;
+        std::vector<cv::Point2f> projected;
+        cv::projectPoints(std::vector<cv::Point3f>{{reference[0].x, reference[0].y, 1.0f}},
+                          cv::Vec3d::all(0.0), cv::Vec3d::all(0.0), camera_matrix,
+                          dist_coeffs, projected);
+        pixel_center = projected[0];
+        target.area_ratio = static_cast<float>(cv::contourArea(result.corners) /
+            (static_cast<double>(image_size.width) * image_size.height));
+        target.front_geometry_valid = frameFrontRatio(result, rays, camera_matrix, dist_coeffs,
+            image_size, target.front_axis_ratio, target.front_axis_ratio_upper);
+    }
+    // 画面中心与框中心同时去畸变，角度偏差用于 yaw 和高度控制。
+    target.error_x_px = pixel_center.x - image_size.width * 0.5f;
+    target.error_y_px = pixel_center.y - image_size.height * 0.5f;
     target.bearing_error_rad = std::atan(reference[0].x) - std::atan(reference[1].x);
     target.elevation_error_rad = std::atan(reference[0].y) - std::atan(reference[1].y);
-    target.valid = std::isfinite(target.bearing_error_rad) && std::isfinite(target.elevation_error_rad);
+    target.valid = std::isfinite(target.error_x_px) && std::isfinite(target.error_y_px) &&
+        std::isfinite(target.bearing_error_rad) && std::isfinite(target.elevation_error_rad) &&
+        nonnegative(target.area_ratio);
     return target;
 }
 
@@ -89,8 +199,7 @@ ArmorAiming::ArmorAiming(ArmorAimConfig config) : config_(config) {
 
 void ArmorAiming::reset(std::chrono::steady_clock::time_point now) {
     started_ = last_seen_ = now;
-    initialized_ = false;
-    filtered_x_px_ = filtered_y_px_ = 0.0f;
+    clearMotionHistory();
     diagnostics_ = {};
 }
 
@@ -105,53 +214,123 @@ FcCommand ArmorAiming::update(const ArmorTarget& target,
     diagnostics_.target_valid = validTarget(target);
     if (diagnostics_.timed_out) return command;
     if (!diagnostics_.target_valid) {
-        initialized_ = false;
+        clearMotionHistory();
         if (guide_visible) {
             last_seen_ = now;
             diagnostics_.loss_seconds = 0.0f;
         }
-        diagnostics_.target_lost = diagnostics_.loss_seconds >= config_.loss_timeout_seconds;
+        diagnostics_.target_lost = !guide_visible &&
+            diagnostics_.loss_seconds >= config_.loss_timeout_seconds;
         return command;
     }
-    updateFilter(target, now);
+    const bool new_sample = updateFilter(target, now);
+    command = centerCommand(target);
     diagnostics_.loss_seconds = 0.0f;
     diagnostics_.filtered_x_px = filtered_x_px_;
     diagnostics_.filtered_y_px = filtered_y_px_;
     diagnostics_.centered = std::abs(target.error_x_px) <= config_.center_tolerance_px &&
         std::abs(target.error_y_px) <= config_.center_tolerance_px;
-    if (diagnostics_.centered) {
-        diagnostics_.complete = true;
-        return command;
+    diagnostics_.velocity_x_pxps = velocity_.x_pxps;
+    diagnostics_.velocity_y_pxps = velocity_.y_pxps;
+    diagnostics_.predicted_x_px = target.error_x_px + config_.response_seconds * velocity_.x_pxps;
+    diagnostics_.predicted_y_px = target.error_y_px + config_.response_seconds * velocity_.y_pxps;
+    const float allowed_motion = config_.center_tolerance_px * 0.5f;
+    diagnostics_.motion_settled = samples_.size() >= 3 &&
+        std::abs(velocity_.x_pxps) * config_.response_seconds <= allowed_motion &&
+        std::abs(velocity_.y_pxps) * config_.response_seconds <= allowed_motion;
+    const bool ready = diagnostics_.centered && diagnostics_.motion_settled &&
+        std::abs(diagnostics_.predicted_x_px) <= config_.center_tolerance_px &&
+        std::abs(diagnostics_.predicted_y_px) <= config_.center_tolerance_px;
+    if (new_sample) {
+        confirmations_.push_back(ready);
+        if (confirmations_.size() > kMotionWindowSize) confirmations_.pop_front();
     }
-    command.vyaw = -correction(target.error_x_px, filtered_x_px_, target.bearing_error_rad,
-        config_.center_tolerance_px, kYawGain, config_.max_yaw_radps);
-    command.vz = correction(target.error_y_px, filtered_y_px_, target.elevation_error_rad,
-        config_.center_tolerance_px, kVerticalGain, config_.max_vertical_speed_mps);
+    diagnostics_.confirmation_count = static_cast<unsigned int>(
+        std::count(confirmations_.begin(), confirmations_.end(), true));
+    diagnostics_.complete = new_sample && ready &&
+        diagnostics_.confirmation_count >= kRequiredConfirmations;
     return command;
 }
 
 float ArmorAiming::trackHeight(const ArmorTarget& target,
                                std::chrono::steady_clock::time_point now) {
-    if (!validTarget(target)) {
-        initialized_ = false;
-        return 0.0f;
-    }
-    updateFilter(target, now);
-    return correction(target.error_y_px, filtered_y_px_, target.elevation_error_rad,
-        config_.center_tolerance_px, kVerticalGain, config_.max_vertical_speed_mps);
+    return trackCenter(target, now).vz;
 }
 
-void ArmorAiming::updateFilter(const ArmorTarget& target,
+FcCommand ArmorAiming::trackCenter(const ArmorTarget& target,
+                                  std::chrono::steady_clock::time_point now) {
+    if (!validTarget(target)) {
+        clearMotionHistory();
+        return {};
+    }
+    updateFilter(target, now);
+    return centerCommand(target);
+}
+
+FcCommand ArmorAiming::centerCommand(const ArmorTarget& target) const {
+    FcCommand command;
+    command.vyaw = -correction(target.error_x_px, filtered_x_px_, target.bearing_error_rad,
+        velocity_.bearing_radps, config_.center_tolerance_px, config_.response_seconds,
+        kYawGain, config_.max_yaw_radps);
+    command.vz = correction(target.error_y_px, filtered_y_px_, target.elevation_error_rad,
+        velocity_.elevation_radps, config_.center_tolerance_px, config_.response_seconds,
+        kVerticalGain, config_.max_vertical_speed_mps);
+    return command;
+}
+
+void ArmorAiming::clearMotionHistory() {
+    samples_.clear();
+    confirmations_.clear();
+    velocity_ = {};
+    filtered_x_px_ = filtered_y_px_ = 0.0f;
+}
+
+bool ArmorAiming::updateFilter(const ArmorTarget& target,
                               std::chrono::steady_clock::time_point now) {
-    const float dt = std::chrono::duration<float>(now - last_seen_).count();
-    if (!initialized_ || dt > config_.max_sample_gap_seconds || dt < 0.0f) {
+    float dt = 0.0f;
+    if (!samples_.empty()) {
+        dt = std::chrono::duration<float>(now - samples_.back().time).count();
+        if (dt == 0.0f) return false;
+        const auto& previous = samples_.back().target;
+        const double movement = std::hypot(
+            static_cast<double>(target.error_x_px) - previous.error_x_px,
+            static_cast<double>(target.error_y_px) - previous.error_y_px);
+        if (dt < 0.0f || dt > config_.max_sample_gap_seconds ||
+            movement > 4.0 * config_.center_tolerance_px) {
+            clearMotionHistory();
+        }
+    }
+    if (samples_.empty() || config_.filter_seconds == 0.0f) {
         filtered_x_px_ = target.error_x_px;
         filtered_y_px_ = target.error_y_px;
-        initialized_ = true;
     } else {
-        const float alpha = 1.0f - std::exp(-std::max(0.0f, dt) / config_.filter_seconds);
+        const float alpha = 1.0f - std::exp(-dt / config_.filter_seconds);
         filtered_x_px_ += alpha * (target.error_x_px - filtered_x_px_);
         filtered_y_px_ += alpha * (target.error_y_px - filtered_y_px_);
     }
+    samples_.push_back({now, target});
+    if (samples_.size() > kMotionWindowSize) samples_.pop_front();
+    velocity_ = {};
+    if (samples_.size() >= 2) {
+        double mean_time = 0.0;
+        for (const auto& sample : samples_)
+            mean_time += std::chrono::duration<double>(sample.time - now).count();
+        mean_time /= samples_.size();
+        double variance = 0.0, x_sum = 0.0, y_sum = 0.0, bearing_sum = 0.0, elevation_sum = 0.0;
+        const auto& origin = samples_.front().target;
+        for (const auto& sample : samples_) {
+            const double time = std::chrono::duration<double>(sample.time - now).count() - mean_time;
+            variance += time * time;
+            x_sum += time * (sample.target.error_x_px - origin.error_x_px);
+            y_sum += time * (sample.target.error_y_px - origin.error_y_px);
+            bearing_sum += time * (sample.target.bearing_error_rad - origin.bearing_error_rad);
+            elevation_sum += time * (sample.target.elevation_error_rad - origin.elevation_error_rad);
+        }
+        velocity_.x_pxps = static_cast<float>(x_sum / variance);
+        velocity_.y_pxps = static_cast<float>(y_sum / variance);
+        velocity_.bearing_radps = static_cast<float>(bearing_sum / variance);
+        velocity_.elevation_radps = static_cast<float>(elevation_sum / variance);
+    }
     last_seen_ = now;
+    return true;
 }

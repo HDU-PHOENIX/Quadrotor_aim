@@ -94,10 +94,11 @@ struct StateMachineConfig {
     float shape_probe_angular_speed_radps = 0.04f;
     float shape_probe_interval_seconds = 1.0f;
     float shape_probe_min_improvement = 0.02f;
-    // 前飞和后退共用平移速度，后退按本地位置反馈判断距离。
+    // 面积确认后计时穿越，前飞和后退共用平移速度。
     float advance_speed_mps = 0.10f;
     float advance_duration_seconds = 1.0f;
     float retreat_distance_m = 0.40f;
+    float armor_pass_area_ratio = 0.18f;
 
     ArmorAimConfig armor;
     ArmorAimConfig armorAimConfig() const;
@@ -163,6 +164,8 @@ public:
     FlightState state() const { return state_; }
     const char* stateName() const;
     bool terminal() const;
+    bool needsArmorObservation() const;
+    bool passageCommitted() const { return forward_handoff_complete_; }
     const StateMachineDiagnostics& diagnostics() const { return diagnostics_; }
 
     // 当前高度优先使用估计器相对高度；搜索时必须额外使用有效的
@@ -178,11 +181,17 @@ private:
     float clamp(float value, float limit) const;
     bool freshAndUsable(const FcState& fc) const;
     FcCommand zeroCommand() const;
+    void captureMotionReference(const FcState& fc);
     FcCommand trackGuide(const VisionTarget& target, const ArmorTarget& armor,
                          std::chrono::steady_clock::time_point now);
     FcCommand alignArmor(const FcState& fc, const VisionTarget& guide, const ArmorTarget& armor,
                          std::chrono::steady_clock::time_point now);
-    FcCommand moveAlongHeading(const FcState& fc, std::chrono::steady_clock::time_point now);
+    FcCommand moveAlongHeading(const FcState& fc, std::chrono::steady_clock::time_point now,
+                               const ArmorTarget& armor = {}, const VisionTarget& guide = {});
+    bool passageAreaReady(const FcState& fc, const ArmorTarget& armor,
+                          std::chrono::steady_clock::time_point now);
+    void updateFrameFront(const FcState& fc, const VisionTarget& guide, const ArmorTarget& armor,
+                           std::chrono::steady_clock::time_point now);
 
     StateMachineConfig config_;
     ArmorAiming armor_aiming_;
@@ -200,6 +209,24 @@ private:
     int lateral_control_side_ = 0;
     bool front_alignment_complete_ = false;
     bool guide_recovery_active_ = false;
+    bool forward_handoff_complete_ = false;
+    bool passage_visual_finished_ = false;
+    std::chrono::steady_clock::time_point passage_last_visible_{};
+    bool frame_front_ready_ = false;
+    bool front_proof_valid_ = false;
+    float front_proof_ratio_ = 0.0f;
+    float front_proof_bearing_rad_ = 0.0f;
+    std::chrono::steady_clock::time_point last_armor_observed_{};
+    struct PassageSample {
+        std::chrono::steady_clock::time_point time;
+        float area;
+        float x_m;
+        float y_m;
+        float heading_rad;
+    };
+    std::deque<PassageSample> passage_samples_;
+    std::chrono::steady_clock::time_point passage_started_{};
+    std::chrono::steady_clock::time_point frame_alignment_started_{};
     bool lateral_filter_initialized_ = false;
     bool distance_filter_initialized_ = false;
     VisionTarget last_target_{};

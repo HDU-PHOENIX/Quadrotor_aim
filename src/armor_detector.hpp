@@ -1,6 +1,7 @@
 #pragma once
 
 #include <opencv2/core.hpp>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -40,10 +41,31 @@ struct ArmorResult {
     bool found = false;
     // 两条灯条的中心线端点，顺序为左上、右上、右下、左下。
     std::vector<cv::Point2f> corners;
-    // 两条灯条中心的中点，单位像素。
+    // 四个端点对应矩形中心的投影，单位像素。
     cv::Point2f pixel_center{0.0f, 0.0f};
+    // 短灯块仍可提供中心，方向证据要求两根清晰细长灯条。
+    bool bar_axes_reliable = false;
 };
 
 bool loadArmorParams(const std::string& path, ArmorParams& params);
 
-ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params);
+bool armorQuadrilateralCenter(const std::vector<cv::Point2f>& corners, cv::Point2f& center);
+
+ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params,
+                        const ArmorResult* previous = nullptr);
+
+class ArmorTracker {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    ArmorResult detect(const cv::Mat& image, const ArmorParams& params,
+                       Clock::time_point now, float max_gap_seconds);
+    void reset();
+
+private:
+    ArmorResult previous_;
+    Clock::time_point last_seen_{};
+    Clock::time_point last_frame_{};
+    cv::Size image_size_;
+    bool timestamp_valid_ = false;
+};

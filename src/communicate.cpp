@@ -139,8 +139,8 @@ bool Communicate::init(const CommunicateConfig& config, const std::atomic<bool>*
         config.target_component < 1 || config.target_component > 255 ||
         config.source_system < 1 || config.source_system > 255 ||
         config.source_component < 1 || config.source_component > 255 ||
-        config.send_rate_hz < 3 || config.send_rate_hz > 100 ||
-        config.command_timeout_ms < 100 || config.command_timeout_ms > 5000) {
+        config.send_rate_hz <= 0 || 1000000 / config.send_rate_hz == 0 ||
+        config.command_timeout_ms <= 0) {
         std::cerr << "[FC] 无效的串口或 MAVLink 配置。\n";
         return false;
     }

@@ -28,6 +28,7 @@ constexpr float kTrackHoldIntegralLimitMps = 0.04f;
 constexpr float kTrackHoldDistanceWindowM = 0.10f;
 
 bool positive(float value) { return std::isfinite(value) && value > 0.0f; }
+bool nonnegative(float value) { return std::isfinite(value) && value >= 0.0f; }
 
 bool readNumber(const cv::FileStorage& file, const char* key, float& value) {
     const cv::FileNode node = file[key];
@@ -58,8 +59,7 @@ AxisRatioProbe::AxisRatioProbe(float interval_seconds, float min_ratio_drop,
                               float max_sample_gap_seconds)
     : interval_seconds_(interval_seconds), min_ratio_drop_(min_ratio_drop),
       max_sample_gap_seconds_(max_sample_gap_seconds) {
-    if (!std::isfinite(interval_seconds_) || interval_seconds_ <= 0.0f ||
-        !std::isfinite(min_ratio_drop_) || min_ratio_drop_ <= 0.0f || min_ratio_drop_ > 1.0f ||
+    if (!nonnegative(interval_seconds_) || !nonnegative(min_ratio_drop_) ||
         !std::isfinite(max_sample_gap_seconds_) || max_sample_gap_seconds_ <= 0.0f)
         throw std::invalid_argument("轴比圆周修正参数无效");
 }
@@ -117,9 +117,9 @@ ShapeProbeMotion makeShapeProbeMotion(const StateMachineConfig& config,
                                      float depth_speed_mps, float centering_yaw_radps) {
     if (!target.valid || !std::isfinite(target.x_m) || !positive(target.z_m) ||
         (direction != -1 && direction != 1) || !std::isfinite(depth_speed_mps) ||
-        !std::isfinite(centering_yaw_radps) || !positive(config.shape_probe_angular_speed_radps) ||
-        !positive(config.max_forward_speed_mps) || !positive(config.front_observe_forward_speed_mps) ||
-        !positive(config.max_lateral_speed_mps) || !positive(config.max_track_yaw_radps))
+        !std::isfinite(centering_yaw_radps) || !nonnegative(config.shape_probe_angular_speed_radps) ||
+        !nonnegative(config.max_forward_speed_mps) || !nonnegative(config.front_observe_forward_speed_mps) ||
+        !nonnegative(config.max_lateral_speed_mps) || !nonnegative(config.max_track_yaw_radps))
         throw std::invalid_argument("圆周运动输入无效");
 
     ShapeProbeMotion motion;
@@ -219,9 +219,12 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
     };
     for (const auto& field : numbers)
         if (!readNumber(fly, field.first, *field.second)) return false;
+    if (!fly["armor_pass_area_ratio"].empty() &&
+        !readNumber(fly, "armor_pass_area_ratio", config.flight.armor_pass_area_ratio)) return false;
     config.flight.max_search_yaw_radps = search_yaw_deg_s * static_cast<float>(CV_PI / 180.0);
     config.flight.armor = config.flight.armorAimConfig();
-    if (config.communication.send_rate_hz < 3 || config.communication.send_rate_hz > 100)
+    if (config.communication.send_rate_hz <= 0 ||
+        1000000 / config.communication.send_rate_hz == 0)
         return false;
     config.flight.armor.max_sample_gap_seconds = 4.0f / config.communication.send_rate_hz;
     if (!loadArmorAimConfig(fly, config.flight.armor) ||
@@ -230,35 +233,28 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
         return false;
     }
     if (config.communication.device.empty() || config.communication.baud <= 0 ||
-        config.communication.command_timeout_ms < 100 ||
-        config.communication.command_timeout_ms > 5000 || config.preflight_stable_seconds <= 0 ||
-        !positive(config.flight.flight_height_m) || !positive(config.flight.takeoff_speed_mps) ||
-        config.flight.height_tolerance_m < 0.0f || !positive(config.flight.search_timeout_seconds) ||
-        config.flight.target_loss_hold_seconds < 0.0f || config.flight.target_loss_hold_seconds > 10.0f ||
-        !positive(config.flight.target_distance_m) || !positive(config.flight.distance_tolerance_m) ||
-        config.flight.distance_tolerance_m >= config.flight.target_distance_m ||
-        !positive(config.flight.max_search_yaw_radps) || !positive(config.flight.max_track_yaw_radps) ||
-        !positive(config.flight.max_forward_speed_mps) || !positive(config.flight.max_lateral_speed_mps) ||
-        !positive(config.flight.max_vertical_speed_mps) || !positive(config.flight.landing_speed_mps) ||
-        !positive(config.flight.landing_height_m) || config.flight.landing_guard_seconds < 0.0f ||
-        !positive(config.flight.preferred_ellipse_axis_ratio) ||
-        config.flight.preferred_ellipse_axis_ratio > 1.0f ||
-        !positive(config.flight.front_observe_far_ellipse_ratio) ||
-        config.flight.front_observe_far_ellipse_ratio > config.flight.preferred_ellipse_axis_ratio ||
-        !positive(config.flight.front_observe_forward_speed_mps) ||
-        config.flight.front_observe_forward_speed_mps > config.flight.max_forward_speed_mps ||
-        config.flight.front_observe_distance_m <= config.flight.target_distance_m ||
-        !positive(config.flight.front_stable_seconds) ||
-        !positive(config.flight.shape_probe_angular_speed_radps) ||
-        !positive(config.flight.shape_probe_interval_seconds) ||
-        !positive(config.flight.shape_probe_min_improvement) ||
-        config.flight.shape_probe_min_improvement > 1.0f || !positive(config.light_diameter_m) ||
+        config.communication.command_timeout_ms <= 0 || config.preflight_stable_seconds < 0 ||
+        !nonnegative(config.flight.flight_height_m) || !nonnegative(config.flight.takeoff_speed_mps) ||
+        !nonnegative(config.flight.height_tolerance_m) || !nonnegative(config.flight.search_timeout_seconds) ||
+        !nonnegative(config.flight.target_loss_hold_seconds) ||
+        !nonnegative(config.flight.target_distance_m) || !positive(config.flight.distance_tolerance_m) ||
+        !nonnegative(config.flight.max_search_yaw_radps) || !nonnegative(config.flight.max_track_yaw_radps) ||
+        !nonnegative(config.flight.max_forward_speed_mps) || !nonnegative(config.flight.max_lateral_speed_mps) ||
+        !nonnegative(config.flight.max_vertical_speed_mps) || !nonnegative(config.flight.landing_speed_mps) ||
+        !nonnegative(config.flight.landing_height_m) || !nonnegative(config.flight.landing_guard_seconds) ||
+        !nonnegative(config.flight.preferred_ellipse_axis_ratio) ||
+        !nonnegative(config.flight.front_observe_far_ellipse_ratio) ||
+        !nonnegative(config.flight.front_observe_forward_speed_mps) ||
+        !nonnegative(config.flight.front_observe_distance_m) ||
+        !nonnegative(config.flight.front_stable_seconds) ||
+        !nonnegative(config.flight.shape_probe_angular_speed_radps) ||
+        !nonnegative(config.flight.shape_probe_interval_seconds) ||
+        !nonnegative(config.flight.shape_probe_min_improvement) || !positive(config.light_diameter_m) ||
         !positive(config.flight.advance_speed_mps) ||
-        config.flight.advance_speed_mps > config.flight.max_forward_speed_mps ||
-        !positive(config.flight.advance_duration_seconds) ||
-        !positive(config.flight.retreat_distance_m) ||
-        config.light_target_y_offset_ratio < 0.0f || config.light_target_y_offset_ratio > 0.40f ||
-        !positive(config.log_interval_seconds)) {
+        !nonnegative(config.flight.advance_duration_seconds) ||
+        !nonnegative(config.flight.retreat_distance_m) ||
+        !nonnegative(config.flight.armor_pass_area_ratio) ||
+        !nonnegative(config.log_interval_seconds)) {
         std::cerr << "[配置] 飞行参数超出有效范围。\n";
         return false;
     }
@@ -274,15 +270,26 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
         !readScaledCameraMatrix(camera, cv::Size(width, height), config.camera_matrix) ||
         !readDistortionCoefficients(camera, config.dist_coeffs)) return false;
     config.focal_x_px = static_cast<float>(config.camera_matrix.at<double>(0, 0));
+    const float guide_y_px = height * (0.5f + config.light_target_y_offset_ratio);
+    if (!std::isfinite(guide_y_px)) {
+        std::cerr << "[配置] light_target_y_offset_ratio 换算后的像素坐标无法表示。\n";
+        return false;
+    }
     std::vector<cv::Point2f> reference;
-    cv::undistortPoints(std::vector<cv::Point2f>{{width * 0.5f,
-        height * (0.5f + config.light_target_y_offset_ratio)}}, reference,
+    cv::undistortPoints(std::vector<cv::Point2f>{{width * 0.5f, guide_y_px}}, reference,
         config.camera_matrix, config.dist_coeffs);
     config.flight.guide_ray_x = reference[0].x;
     config.flight.guide_ray_y = reference[0].y;
     config.flight.guide_tolerance_x = config.flight.armor.center_tolerance_px / config.focal_x_px;
     config.flight.guide_tolerance_y = config.flight.armor.center_tolerance_px /
         static_cast<float>(config.camera_matrix.at<double>(1, 1));
+    if (!positive(config.focal_x_px) || !std::isfinite(config.flight.guide_ray_x) ||
+        !std::isfinite(config.flight.guide_ray_y) ||
+        !nonnegative(config.flight.guide_tolerance_x) ||
+        !nonnegative(config.flight.guide_tolerance_y)) {
+        std::cerr << "[配置] 引导灯目标射线或像素容差计算无效。\n";
+        return false;
+    }
     const std::pair<const char*, int*> light_integers[] = {
         {"light_threshold", &config.light.binary_threshold},
         {"light_min_area", &config.light.min_area}, {"light_max_area", &config.light.max_area},
@@ -331,9 +338,8 @@ FlightStateMachine::FlightStateMachine(StateMachineConfig config)
       shape_probe_(config.shape_probe_interval_seconds, config.shape_probe_min_improvement,
                     config.armor.max_sample_gap_seconds) {
     if (!std::isfinite(config.advance_speed_mps) || config.advance_speed_mps <= 0.0f ||
-        config.advance_speed_mps > config.max_forward_speed_mps ||
-        !std::isfinite(config.advance_duration_seconds) || config.advance_duration_seconds <= 0.0f ||
-        !std::isfinite(config.retreat_distance_m) || config.retreat_distance_m <= 0.0f)
+        !nonnegative(config.advance_duration_seconds) ||
+        !nonnegative(config.retreat_distance_m) || !nonnegative(config.armor_pass_area_ratio))
         throw std::invalid_argument("前飞或后退参数无效");
     reset();
 }
@@ -343,6 +349,15 @@ void FlightStateMachine::reset() {
     state_started_ = std::chrono::steady_clock::now();
     armor_aiming_.reset(state_started_);
     guide_recovery_active_ = false;
+    forward_handoff_complete_ = false;
+    passage_visual_finished_ = false;
+    passage_last_visible_ = {};
+    frame_front_ready_ = front_proof_valid_ = false;
+    front_proof_ratio_ = front_proof_bearing_rad_ = 0.0f;
+    last_armor_observed_ = {};
+    passage_samples_.clear();
+    passage_started_ = {};
+    frame_alignment_started_ = {};
     resetTrackingHistory();
     motion_heading_rad_ = 0.0f;
     motion_origin_x_m_ = motion_origin_y_m_ = motion_origin_z_m_ = 0.0f;
@@ -388,12 +403,72 @@ bool FlightStateMachine::terminal() const {
     return state_ == FlightState::Finished || state_ == FlightState::Failsafe;
 }
 
+bool FlightStateMachine::needsArmorObservation() const {
+    return state_ == FlightState::Search || state_ == FlightState::Track ||
+           state_ == FlightState::ArmorAlign ||
+           (state_ == FlightState::FlyForward && !passage_visual_finished_);
+}
+
+void FlightStateMachine::updateFrameFront(const FcState& fc, const VisionTarget& guide,
+                                         const ArmorTarget& armor,
+                                         std::chrono::steady_clock::time_point now) {
+    frame_front_ready_ = false;
+    const bool continuous = last_armor_observed_ != std::chrono::steady_clock::time_point{} &&
+        now >= last_armor_observed_ &&
+        now - last_armor_observed_ <= std::chrono::duration<double>(config_.armor.max_sample_gap_seconds);
+    if (!continuous) front_proof_valid_ = false;
+    if (!armor.valid) return;
+    last_armor_observed_ = now;
+    const float threshold = config_.preferred_ellipse_axis_ratio;
+    if (threshold == 0.0f) {
+        frame_front_ready_ = true;
+        return;
+    }
+    const bool guide_known = guide.valid;
+    const bool bars_known = armor.front_geometry_valid;
+    const bool guide_front = guide_known && guide.ellipse_axis_ratio >= threshold;
+    const bool bars_front = bars_known && armor.front_axis_ratio >= threshold;
+    const bool heading_valid = fc.heading_valid && std::isfinite(fc.heading_rad);
+    const float world_bearing = heading_valid ? fc.heading_rad + armor.bearing_error_rad : 0.0f;
+    if (guide_front || bars_front) {
+        frame_front_ready_ = true;
+        front_proof_valid_ = heading_valid;
+        front_proof_bearing_rad_ = world_bearing;
+        front_proof_ratio_ = guide_front && bars_front
+            ? std::min(guide.ellipse_axis_ratio, armor.front_axis_ratio)
+            : (guide_front ? guide.ellipse_axis_ratio : armor.front_axis_ratio);
+        return;
+    }
+    // 入口必须达到门槛，已确认方向仅容忍很小的测量回落。
+    const float margin = std::min(0.02f, threshold * 0.10f);
+    if ((guide_known && guide.ellipse_axis_ratio < threshold - margin) ||
+        (bars_known && armor.front_axis_ratio_upper < threshold - margin) ||
+        !front_proof_valid_ || !heading_valid) {
+        front_proof_valid_ = false;
+        return;
+    }
+    const float bearing_change = std::abs(std::remainder(world_bearing - front_proof_bearing_rad_,
+                                                         static_cast<float>(2.0 * CV_PI)));
+    const float angle_margin = std::max(0.0f,
+        std::acos(std::clamp(threshold, 0.0f, 1.0f)) -
+        std::acos(std::clamp(front_proof_ratio_, 0.0f, 1.0f))) + std::atan(config_.guide_tolerance_x);
+    frame_front_ready_ = bearing_change <= angle_margin;
+    if (!frame_front_ready_) front_proof_valid_ = false;
+}
+
 void FlightStateMachine::changeState(FlightState next,
                                      std::chrono::steady_clock::time_point now) {
     if (state_ == next) return;
     state_ = next;
     state_started_ = now;
+    diagnostics_.shape_probe_active = false;
+    diagnostics_.shape_probe_radius_m = 0.0f;
+    diagnostics_.shape_probe_angular_speed_radps = 0.0f;
+    diagnostics_.shape_probe_speed_mps = 0.0f;
+    diagnostics_.shape_probe_yaw_radps = 0.0f;
     if (next == FlightState::ArmorAlign) {
+        if (frame_alignment_started_ == std::chrono::steady_clock::time_point{})
+            frame_alignment_started_ = now;
         armor_aiming_.reset(now);
         guide_recovery_active_ = false;
     }
@@ -414,9 +489,20 @@ FcCommand FlightStateMachine::zeroCommand() const {
     return FcCommand{};
 }
 
+void FlightStateMachine::captureMotionReference(const FcState& fc) {
+    motion_heading_rad_ = fc.heading_rad;
+    motion_origin_x_m_ = fc.local_x_m;
+    motion_origin_y_m_ = fc.local_y_m;
+    motion_origin_z_m_ = fc.local_z_m;
+}
+
 FcCommand FlightStateMachine::alignArmor(const FcState& fc, const VisionTarget& guide,
                                         const ArmorTarget& armor,
                                         std::chrono::steady_clock::time_point now) {
+    if (armor.valid && !frame_front_ready_) {
+        changeState(FlightState::Track, now);
+        return trackGuide(guide, armor, now);
+    }
     FcCommand command = armor_aiming_.update(armor, now, guide.valid);
     diagnostics_.armor = armor_aiming_.diagnostics();
     if (diagnostics_.armor.timed_out || diagnostics_.armor.target_lost) {
@@ -424,12 +510,16 @@ FcCommand FlightStateMachine::alignArmor(const FcState& fc, const VisionTarget& 
         return zeroCommand();
     }
     if (diagnostics_.armor.complete) {
-        motion_heading_rad_ = fc.heading_rad;
-        motion_origin_x_m_ = fc.local_x_m;
-        motion_origin_y_m_ = fc.local_y_m;
-        motion_origin_z_m_ = fc.local_z_m;
+        captureMotionReference(fc);
+        forward_handoff_complete_ = false;
+        passage_visual_finished_ = false;
+        passage_last_visible_ = {};
+        passage_samples_.clear();
+        passage_started_ = {};
+        motion_last_update_ = motion_last_position_at_ = {};
         changeState(FlightState::FlyForward, now);
-        return moveAlongHeading(fc, now);
+        armor_aiming_.reset(now);
+        return moveAlongHeading(fc, now, armor, guide);
     }
     if (!armor.valid && guide.valid) {
         if (!guide_recovery_active_) resetTrackingHistory();
@@ -440,15 +530,51 @@ FcCommand FlightStateMachine::alignArmor(const FcState& fc, const VisionTarget& 
     return command;
 }
 
+bool FlightStateMachine::passageAreaReady(const FcState& fc, const ArmorTarget& armor,
+                                         std::chrono::steady_clock::time_point now) {
+    if (!armor.valid || armor.area_ratio <= 0.0f) {
+        passage_samples_.clear();
+        return false;
+    }
+    if (!passage_samples_.empty()) {
+        const auto& previous = passage_samples_.back();
+        const float gap = std::chrono::duration<float>(now - previous.time).count();
+        if (gap == 0.0f) return false;
+        if (gap < 0.0f || gap > config_.armor.max_sample_gap_seconds ||
+            armor.area_ratio > previous.area * 4.0f || armor.area_ratio < previous.area * 0.25f)
+            passage_samples_.clear();
+    }
+    passage_samples_.push_back({now, armor.area_ratio, fc.local_x_m, fc.local_y_m, fc.heading_rad});
+    // 保留连续段起点和最近三帧，慢速接近也能累积尺度与实测位移。
+    if (passage_samples_.size() > 4) passage_samples_.erase(passage_samples_.begin() + 1);
+    if (passage_samples_.size() < 4 || armor.area_ratio < config_.armor_pass_area_ratio)
+        return false;
+    unsigned int growing = 0;
+    for (std::size_t i = 1; i < passage_samples_.size(); ++i) {
+        if (passage_samples_[i].area < passage_samples_[i - 1].area * 0.97f) return false;
+        if (passage_samples_[i].area > passage_samples_[i - 1].area) ++growing;
+    }
+    const auto& first = passage_samples_.front();
+    const float forward_m = (fc.local_x_m - first.x_m) * std::cos(first.heading_rad) +
+                             (fc.local_y_m - first.y_m) * std::sin(first.heading_rad);
+    // 面积增长必须伴随实际前进，原地转动或单帧误配不能启动穿越计时。
+    return growing >= 2 && armor.area_ratio >= first.area * 1.02f &&
+           forward_m > kTrackLateralDeadbandM;
+}
+
 FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
-                                              std::chrono::steady_clock::time_point now) {
+                                              std::chrono::steady_clock::time_point now,
+                                              const ArmorTarget& armor, const VisionTarget& guide) {
     if (!fc.local_position_valid || !fc.heading_valid ||
         !std::isfinite(fc.local_x_m) || !std::isfinite(fc.local_y_m) ||
-        !std::isfinite(fc.local_z_m) || !std::isfinite(fc.heading_rad) || now < state_started_ ||
+        !std::isfinite(fc.local_z_m) || !std::isfinite(fc.heading_rad) ||
+        !std::isfinite(fc.local_vx_mps) || !std::isfinite(fc.local_vy_mps) ||
+        !std::isfinite(fc.local_vz_mps) || now < state_started_ ||
         (motion_last_update_ != std::chrono::steady_clock::time_point{} && now < motion_last_update_)) {
         changeState(FlightState::Failsafe, now);
         return zeroCommand();
     }
+    const auto previous_update = motion_last_update_;
     motion_last_update_ = now;
     const float position_change = std::hypot(
         std::hypot(fc.local_x_m - motion_last_x_m_, fc.local_y_m - motion_last_y_m_),
@@ -472,16 +598,83 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
         motion_last_position_at_ = now;
     }
     float elapsed = std::chrono::duration<float>(now - state_started_).count();
-    if (state_ == FlightState::FlyForward && elapsed >= config_.advance_duration_seconds) {
+    FcCommand visual_command;
+    bool visual_updated = false;
+    if (state_ == FlightState::FlyForward && !forward_handoff_complete_) {
+        if (!armor.valid) {
+            passage_samples_.clear();
+            changeState(FlightState::ArmorAlign, now);
+            return zeroCommand();
+        }
+        if (!frame_front_ready_) {
+            passage_samples_.clear();
+            changeState(FlightState::Track, now);
+            return trackGuide(guide, armor, now);
+        }
+        visual_command = armor_aiming_.update(armor, now);
+        visual_updated = true;
+        diagnostics_.armor = armor_aiming_.diagnostics();
+        if (diagnostics_.armor.timed_out) {
+            changeState(FlightState::Land, now);
+            return zeroCommand();
+        }
+        if (passageAreaReady(fc, armor, now) && diagnostics_.armor.complete) {
+            // 面积条件只启动穿越计时，框口仍可见时继续视觉修正。
+            captureMotionReference(fc);
+            passage_started_ = now;
+            passage_last_visible_ = now;
+            passage_visual_finished_ = false;
+            forward_handoff_complete_ = true;
+        }
+    }
+    if (state_ == FlightState::FlyForward && forward_handoff_complete_ &&
+        std::chrono::duration<float>(now - passage_started_).count() >= config_.advance_duration_seconds) {
+        if (!passage_visual_finished_ &&
+            (passage_last_visible_ == previous_update || (armor.valid &&
+             now - passage_last_visible_ <=
+                 std::chrono::duration<double>(config_.armor.max_sample_gap_seconds))))
+            captureMotionReference(fc);
         retreat_origin_x_m_ = fc.local_x_m;
         retreat_origin_y_m_ = fc.local_y_m;
         changeState(FlightState::FlyBackward, now);
         elapsed = 0.0f;
     }
     diagnostics_.motion_elapsed_seconds = elapsed;
+    float visual_weight = 0.0f;
+    float forward_scale = 1.0f;
+    if (state_ == FlightState::FlyForward && !forward_handoff_complete_) {
+        forward_scale = config_.armor.response_seconds > 0.0f
+            ? std::clamp(elapsed / config_.armor.response_seconds, 0.0f, 1.0f) : 1.0f;
+        const float error = std::max(std::abs(armor.error_x_px), std::abs(armor.error_y_px));
+        const float centering_scale = config_.armor.center_tolerance_px > 0.0f
+            ? std::clamp(2.0f - error / config_.armor.center_tolerance_px, 0.0f, 1.0f)
+            : (error == 0.0f ? 1.0f : 0.0f);
+        forward_scale *= centering_scale;
+        visual_weight = 1.0f;
+        captureMotionReference(fc);
+    } else if (state_ == FlightState::FlyForward && !passage_visual_finished_) {
+        const bool expired = now - passage_last_visible_ >
+                std::chrono::duration<double>(config_.armor.max_sample_gap_seconds);
+        if (expired) {
+            if (passage_last_visible_ == previous_update) captureMotionReference(fc);
+            passage_visual_finished_ = true;
+            armor_aiming_.trackCenter({}, now);
+        } else if (armor.valid) {
+            if (!visual_updated) visual_command = armor_aiming_.trackCenter(armor, now);
+            visual_weight = 1.0f;
+            passage_last_visible_ = now;
+            captureMotionReference(fc);
+        } else {
+            armor_aiming_.trackCenter({}, now);
+            if (passage_last_visible_ == previous_update) captureMotionReference(fc);
+            if (now - passage_last_visible_ >
+                std::chrono::duration<double>(config_.armor.max_sample_gap_seconds))
+                passage_visual_finished_ = true;
+        }
+    }
     const float cosine = std::cos(motion_heading_rad_);
     const float sine = std::sin(motion_heading_rad_);
-    float speed = config_.advance_speed_mps;
+    float speed = config_.advance_speed_mps * forward_scale;
     if (state_ == FlightState::FlyBackward) {
         const float travelled = -((fc.local_x_m - retreat_origin_x_m_) * cosine +
                                   (fc.local_y_m - retreat_origin_y_m_) * sine);
@@ -491,18 +684,24 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
         // 小距离任务使用相同比例的容差，避免直接跳过整个后退过程。
         const float tolerance = std::min(config_.distance_tolerance_m,
                                           config_.retreat_distance_m * 0.10f);
-        // 超时同时计入匀速行程与比例减速时间，适用于不同速度和距离。
-        const double timeout = std::max(5.0, 2.0 * (config_.retreat_distance_m /
-            config_.advance_speed_mps + std::log(config_.retreat_distance_m / tolerance) /
-            kTrackPositionGain));
-        diagnostics_.retreat_timed_out = elapsed >= timeout;
-        if (remaining <= tolerance || diagnostics_.retreat_timed_out) {
+        const float effective_speed = std::min(config_.advance_speed_mps,
+                                                config_.max_forward_speed_mps);
+        if (remaining <= tolerance || effective_speed == 0.0f) {
             changeState(FlightState::Land, now);
             return zeroCommand();
         }
-        speed = -std::min(config_.advance_speed_mps, kTrackPositionGain * remaining);
+        // 超时同时计入匀速行程与比例减速时间，适用于不同速度和距离。
+        const double timeout = std::max(5.0, 2.0 * (config_.retreat_distance_m /
+            effective_speed + std::log(config_.retreat_distance_m / tolerance) /
+            kTrackPositionGain));
+        diagnostics_.retreat_timed_out = elapsed >= timeout;
+        if (diagnostics_.retreat_timed_out) {
+            changeState(FlightState::Land, now);
+            return zeroCommand();
+        }
+        speed = -std::min(effective_speed, kTrackPositionGain * remaining);
     }
-    // 保持进入前飞时的航向、高度和直线路径，使用 NED 位置计算横向偏差。
+    // 使用当前参考保持航向、高度和直线路径，NED 位置用于计算横向偏差。
     const float cross_error = -(fc.local_x_m - motion_origin_x_m_) * sine +
                                (fc.local_y_m - motion_origin_y_m_) * cosine;
     const float right_speed = clamp(-kTrackPositionGain * cross_error,
@@ -513,32 +712,40 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
                                right_speed * std::sin(heading_error);
     const float body_right = speed * std::sin(heading_error) +
                              right_speed * std::cos(heading_error);
-    const float scale = std::min({1.0f,
-        config_.max_forward_speed_mps / std::max(std::abs(body_forward), 1e-6f),
-        config_.max_lateral_speed_mps / std::max(std::abs(body_right), 1e-6f)});
+    const auto componentScale = [](float component, float limit) {
+        return std::abs(component) > limit ? limit / std::abs(component) : 1.0f;
+    };
+    const float scale = std::min(componentScale(body_forward, config_.max_forward_speed_mps),
+                                 componentScale(body_right, config_.max_lateral_speed_mps));
     FcCommand command;
     command.vx = -body_forward * scale;
     command.vy = -body_right * scale;
     command.vz = clamp(kTrackVerticalGain * (motion_origin_z_m_ - fc.local_z_m),
                         config_.max_vertical_speed_mps);
     command.vyaw = clamp(-0.8f * heading_error, config_.max_track_yaw_radps);
+    command.vz = clamp(visual_weight * visual_command.vz + (1.0f - visual_weight) * command.vz,
+                        config_.max_vertical_speed_mps);
+    command.vyaw = clamp(visual_weight * visual_command.vyaw + (1.0f - visual_weight) * command.vyaw,
+                          config_.max_track_yaw_radps);
     return command;
 }
 
 FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const ArmorTarget& armor,
                                          std::chrono::steady_clock::time_point now) {
     FcCommand command{};
-    const float armor_height_speed = armor_aiming_.trackHeight(armor, now);
+    const FcCommand armor_command = armor_aiming_.trackCenter(armor, now);
+    const bool armor_needs_centering = armor.valid &&
+        (std::abs(armor.error_x_px) > config_.armor.center_tolerance_px ||
+         std::abs(armor.error_y_px) > config_.armor.center_tolerance_px);
+    const bool center_only = armor_needs_centering && frame_front_ready_;
     diagnostics_.armor_switch_distance_m = config_.target_distance_m;
-    const auto previous_target_time = last_target_seen_;
+    auto previous_target_time = last_target_seen_;
     if (target.valid) {
         const float gap = std::chrono::duration<float>(now - previous_target_time).count();
         if (previous_target_time == std::chrono::steady_clock::time_point{} ||
             gap > config_.armor.max_sample_gap_seconds || gap < 0.0f) {
-            front_stable_started_ = {};
-            front_alignment_complete_ = false;
-            ellipse_ratio_samples_.clear();
-            shape_probe_.pause();
+            resetTrackingHistory();
+            previous_target_time = {};
         }
         const float lateral_error = target.x_m - config_.guide_ray_x * target.z_m;
         const float previous_filtered_error = filtered_lateral_error_m_;
@@ -584,9 +791,8 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
         ellipse_ratio_samples_.clear();
         shape_probe_.pause();
         front_stable_started_ = {};
-        const auto hold_duration = std::chrono::duration_cast<
-            std::chrono::steady_clock::duration>(
-            std::chrono::duration<float>(config_.target_loss_hold_seconds));
+        if (armor.valid) return armor_command;
+        const auto hold_duration = std::chrono::duration<double>(config_.target_loss_hold_seconds);
         if (last_target_seen_ == std::chrono::steady_clock::time_point{} ||
             now - last_target_seen_ > hold_duration) {
             changeState(FlightState::Search, now);
@@ -605,14 +811,11 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
     const float shape_ratio = std::isfinite(active_target.ellipse_axis_ratio)
                                    ? std::max(0.0f, std::min(1.0f, active_target.ellipse_axis_ratio))
                                    : 0.0f;
-    const auto trend_window = std::chrono::duration_cast<
-        std::chrono::steady_clock::duration>(
-        std::chrono::duration<float>(config_.shape_probe_interval_seconds));
+    const auto trend_window = std::chrono::duration<double>(config_.shape_probe_interval_seconds);
     if (target.valid) {
         ellipse_ratio_samples_.emplace_back(now, shape_ratio);
-        const auto oldest_sample = now - trend_window * 2;
         while (!ellipse_ratio_samples_.empty() &&
-               ellipse_ratio_samples_.front().first < oldest_sample) {
+               now - ellipse_ratio_samples_.front().first > trend_window * 2) {
             ellipse_ratio_samples_.pop_front();
         }
     }
@@ -627,10 +830,11 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
     const float alignment_near_distance = config_.target_distance_m;
     const float alignment_span = config_.front_observe_distance_m -
                                  alignment_near_distance;
-    const float alignment_progress = std::max(
-        0.0f, std::min(1.0f, (config_.front_observe_distance_m - active_target.z_m) /
-                                alignment_span));
-    const float required_shape_ratio = config_.front_observe_far_ellipse_ratio +
+    // 没有远近距离跨度时，直接使用目标位置的轴比要求。
+    const float alignment_progress = alignment_span > 0.0f ? std::clamp(
+        (config_.front_observe_distance_m - active_target.z_m) / alignment_span, 0.0f, 1.0f) : 1.0f;
+    const float required_shape_ratio = armor.valid ? config_.preferred_ellipse_axis_ratio :
+        config_.front_observe_far_ellipse_ratio +
         alignment_progress * (config_.preferred_ellipse_axis_ratio -
                               config_.front_observe_far_ellipse_ratio);
     const bool shape_is_satisfactory = shape_ratio >= required_shape_ratio &&
@@ -645,15 +849,15 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
     diagnostics_.average_shape_ratio = average_shape_ratio;
     diagnostics_.required_shape_ratio = required_shape_ratio;
     diagnostics_.front_alignment_active = front_alignment_active;
-    const float shape_scale = std::max(
-        0.25f, std::min(1.0f, average_shape_ratio / required_shape_ratio));
+    const float shape_scale = required_shape_ratio > 0.0f ? std::clamp(
+        average_shape_ratio / required_shape_ratio, 0.25f, 1.0f) : 1.0f;
     command.vx = clamp(-kTrackPositionGain * distance_error * shape_scale -
                            kTrackForwardDampingSeconds * filtered_distance_rate_mps_,
                        config_.max_forward_speed_mps);
     const float bearing_rad = std::atan2(active_target.x_m, active_target.z_m) -
                               std::atan(config_.guide_ray_x);
-    command.vyaw = clamp(-kTrackYawGain * bearing_rad,
-                         config_.max_track_yaw_radps);
+    command.vyaw = armor.valid ? armor_command.vyaw :
+        clamp(-kTrackYawGain * bearing_rad, config_.max_track_yaw_radps);
 
     if (lateral_control_side_ == 0) {
         if (filtered_lateral_error_m_ > kTrackLateralDeadbandM) {
@@ -681,7 +885,7 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
     }
     const float lateral_damping_speed = -kTrackLateralDampingSeconds *
                                         filtered_lateral_rate_mps_;
-    const bool hold_region = target.valid &&
+    const bool hold_region = target.valid && !center_only && (!armor.valid || frame_front_ready_) &&
         std::abs(distance_error) <= kTrackHoldDistanceWindowM &&
         std::abs(lateral_error) <= 2.0f * lateral_tolerance &&
         std::abs(vertical_error) <= 2.0f * vertical_tolerance;
@@ -711,9 +915,9 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
         shape_is_satisfactory) {
         if (front_stable_started_ == std::chrono::steady_clock::time_point{}) {
             front_stable_started_ = now;
-        } else if (now - front_stable_started_ >=
-                   std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                       std::chrono::duration<float>(config_.front_stable_seconds))) {
+        }
+        if (now - front_stable_started_ >=
+            std::chrono::duration<double>(config_.front_stable_seconds)) {
             front_alignment_complete_ = true;
             front_stable_started_ = {};
         }
@@ -732,10 +936,11 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
                            config_.front_observe_forward_speed_mps);
     }
     if (std::abs(distance_error) <= config_.distance_tolerance_m) command.vx = 0.0f;
+    if (armor.valid && !frame_front_ready_ && command.vx < 0.0f) command.vx = 0.0f;
     if (probe_condition) {
         const double x = active_target.x_m;
         const double z = active_target.z_m;
-        const float centering_yaw = clamp(command.vyaw +
+        const float centering_yaw = armor.valid ? armor_command.vyaw : clamp(command.vyaw +
             static_cast<float>(z * lateral_correction / (x * x + z * z)),
             config_.max_track_yaw_radps);
         int probe_direction = shape_probe_.direction();
@@ -761,9 +966,14 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
         command.vy = clamp(lateral_correction + config_.guide_ray_x * command.vx,
                            config_.max_lateral_speed_mps);
     }
-    // 有效气球灯条优先决定高度，其余情况保持引导灯的下移目标。
+    // 正面不足时保留圆周几何；正面成立后由框口中心控制接近方向和高度。
     if (armor.valid) {
-        command.vz = armor_height_speed;
+        command.vz = armor_command.vz;
+        if (center_only) {
+            command.vx = 0.0f;
+            command.vy = 0.0f;
+            command.vyaw = armor_command.vyaw;
+        }
     } else {
         if (std::abs(vertical_error) > vertical_tolerance) {
             command.vz = clamp(kTrackVerticalGain * vertical_error,
@@ -808,8 +1018,23 @@ FcCommand FlightStateMachine::update(const FcState& fc,
         return command;
     }
     if (armor.valid && (!std::isfinite(armor.error_x_px) || !std::isfinite(armor.error_y_px) ||
-        !std::isfinite(armor.bearing_error_rad) || !std::isfinite(armor.elevation_error_rad))) {
+        !std::isfinite(armor.bearing_error_rad) || !std::isfinite(armor.elevation_error_rad) ||
+        !nonnegative(armor.area_ratio) || armor.area_ratio > 1.0f ||
+        (armor.front_geometry_valid && (!nonnegative(armor.front_axis_ratio) || armor.front_axis_ratio > 1.0f ||
+         !nonnegative(armor.front_axis_ratio_upper) || armor.front_axis_ratio_upper > 1.0f ||
+         armor.front_axis_ratio_upper < armor.front_axis_ratio)))) {
         changeState(FlightState::Failsafe, now);
+        return command;
+    }
+    updateFrameFront(fc, target, armor, now);
+    if ((state_ == FlightState::Search || state_ == FlightState::Track || state_ == FlightState::ArmorAlign ||
+         (state_ == FlightState::FlyForward && !forward_handoff_complete_)) &&
+        frame_alignment_started_ != std::chrono::steady_clock::time_point{} &&
+        now - frame_alignment_started_ >= std::chrono::duration<double>(config_.armor.timeout_seconds)) {
+        diagnostics_.armor.timed_out = true;
+        diagnostics_.armor.elapsed_seconds =
+            std::chrono::duration<float>(now - frame_alignment_started_).count();
+        changeState(FlightState::Land, now);
         return command;
     }
 
@@ -832,15 +1057,20 @@ FcCommand FlightStateMachine::update(const FcState& fc,
         }
 
         case FlightState::Search: {
+            if (armor.valid && frame_front_ready_) {
+                changeState(FlightState::ArmorAlign, now);
+                command = alignArmor(fc, target, armor, now);
+                break;
+            }
             if (target.valid) {
                 last_target_ = target;
                 last_target_seen_ = now;
                 changeState(FlightState::Track, now);
+                command = trackGuide(target, armor, now);
                 break;
             }
             if (now - state_started_ >=
-                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                    std::chrono::duration<float>(config_.search_timeout_seconds))) {
+                std::chrono::duration<double>(config_.search_timeout_seconds)) {
                 changeState(FlightState::Land, now);
                 break;
             }
@@ -849,6 +1079,11 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             const float height = fc.height_valid ? fc.height_m : fc.optical_flow_distance_m;
             if (!std::isfinite(height) || height < 0.0f) {
                 changeState(FlightState::Failsafe, now);
+                break;
+            }
+            const FcCommand armor_command = armor_aiming_.trackCenter(armor, now);
+            if (armor.valid) {
+                command = armor_command;
                 break;
             }
             const float height_error = config_.flight_height_m - height;
@@ -866,7 +1101,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
 
         case FlightState::Track: {
             command = trackGuide(target, armor, now);
-            if (state_ == FlightState::Track && diagnostics_.armor_switch_distance_reached) {
+            if (state_ == FlightState::Track && armor.valid && frame_front_ready_) {
                 changeState(FlightState::ArmorAlign, now);
                 command = alignArmor(fc, target, armor, now);
             }
@@ -880,7 +1115,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
 
         case FlightState::FlyForward:
         case FlightState::FlyBackward:
-            command = moveAlongHeading(fc, now);
+            command = moveAlongHeading(fc, now, armor, target);
             break;
 
         case FlightState::Land: {

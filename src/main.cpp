@@ -259,6 +259,7 @@ int main(int argc, char** argv) {
 
     FlightStateMachine state_machine(config.flight);
     LightTracker light_tracker;
+    ArmorTracker armor_tracker;
     cv::Mat frame;
     auto last_log = std::chrono::steady_clock::now();
     unsigned int fps_frame_count = 0;
@@ -280,19 +281,21 @@ int main(int argc, char** argv) {
             break;
         }
         LightResult light;
+        const auto observation_at = std::chrono::steady_clock::now();
         if (state_machine.state() == FlightState::Takeoff ||
             state_machine.state() == FlightState::Search ||
             state_machine.state() == FlightState::Track ||
-            state_machine.state() == FlightState::ArmorAlign) {
+            state_machine.state() == FlightState::ArmorAlign ||
+            (state_machine.state() == FlightState::FlyForward && !state_machine.passageCommitted())) {
             light = light_tracker.detect(frame, config.light, config.light_diameter_m,
                                          config.focal_x_px);
         }
         const VisionTarget target = makeVisionTarget(light, config);
         ArmorResult armor_result;
         ArmorTarget armor_target;
-        if (state_machine.state() == FlightState::Track ||
-            state_machine.state() == FlightState::ArmorAlign) {
-            armor_result = detectArmor(frame, config.armor);
+        if (state_machine.needsArmorObservation()) {
+            armor_result = armor_tracker.detect(frame, config.armor, observation_at,
+                                                config.flight.armor.max_sample_gap_seconds);
             armor_target = makeArmorTarget(armor_result, frame.size(), config.camera_matrix,
                                           config.dist_coeffs);
         }

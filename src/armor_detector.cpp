@@ -9,6 +9,7 @@
 #include <cmath>
 #include <limits>
 #include <iostream>
+#include <stdexcept>
 #include <utility>
 
 namespace {
@@ -126,16 +127,54 @@ bool quadrilateralCenter(const std::vector<cv::Point2f>& corners, const cv::Size
     for (const auto& point : corners)
         if (!std::isfinite(point.x) || !std::isfinite(point.y) || point.x < 0.0f || point.y < 0.0f ||
             point.x >= image_size.width || point.y >= image_size.height) return false;
-    if (!cv::isContourConvex(corners) || cv::contourArea(corners, true) <= 0.0) return false;
-    // 两条灯条中心的中点等于四个中心线端点的均值。
-    center = cv::Point2f(0.0f, 0.0f);
-    for (const auto& point : corners) center += point * 0.25f;
-    return std::isfinite(center.x) && std::isfinite(center.y) && center.x >= 0.0f && center.y >= 0.0f &&
-           center.x < image_size.width && center.y < image_size.height &&
-           cv::pointPolygonTest(corners, center, false) >= 0.0;
+    return armorQuadrilateralCenter(corners, center) && center.x >= 0.0f && center.y >= 0.0f &&
+           center.x < image_size.width && center.y < image_size.height;
+}
+
+bool trackingError(const ArmorResult& current, const ArmorResult& previous,
+                   const cv::Point2f& previous_center, double& error) {
+    const double width = (cv::norm(previous.corners[1] - previous.corners[0]) +
+                           cv::norm(previous.corners[2] - previous.corners[3])) * 0.5;
+    const double height = (cv::norm(previous.corners[3] - previous.corners[0]) +
+                            cv::norm(previous.corners[2] - previous.corners[1])) * 0.5;
+    const double area_ratio = cv::contourArea(current.corners) / cv::contourArea(previous.corners);
+    // 相邻有效观测保持框口重叠，线性尺度限制等价于面积的四倍范围。
+    if (area_ratio < 0.25 || area_ratio > 4.0 ||
+        cv::pointPolygonTest(previous.corners, current.pixel_center, false) < 0.0) return false;
+    const double center_x = (current.pixel_center.x - previous_center.x) / width;
+    const double center_y = (current.pixel_center.y - previous_center.y) / height;
+    error = center_x * center_x + center_y * center_y;
+    for (std::size_t i = 0; i < current.corners.size(); ++i) {
+        const double dx = (current.corners[i].x - previous.corners[i].x) / width;
+        const double dy = (current.corners[i].y - previous.corners[i].y) / height;
+        if (std::abs(dx) > 1.0 || std::abs(dy) > 1.0) return false;
+        error += (dx * dx + dy * dy) * 0.25;
+    }
+    const double scale_change = std::log(area_ratio) * 0.5;
+    error += scale_change * scale_change;
+    return true;
 }
 
 }  // namespace
+
+bool armorQuadrilateralCenter(const std::vector<cv::Point2f>& corners, cv::Point2f& center) {
+    if (corners.size() != 4) return false;
+    for (const auto& point : corners)
+        if (!std::isfinite(point.x) || !std::isfinite(point.y)) return false;
+    if (!cv::isContourConvex(corners) || cv::contourArea(corners, true) <= 0.0) return false;
+    const cv::Point2d first = cv::Point2d(corners[2]) - cv::Point2d(corners[0]);
+    const cv::Point2d second = cv::Point2d(corners[3]) - cv::Point2d(corners[1]);
+    const cv::Point2d offset = cv::Point2d(corners[1]) - cv::Point2d(corners[0]);
+    const double denominator = first.cross(second);
+    if (std::abs(denominator) <= std::numeric_limits<double>::epsilon() *
+                                    cv::norm(first) * cv::norm(second)) return false;
+    // 矩形对角线交点经过透视投影后仍为框口中心。
+    const cv::Point2d intersection = cv::Point2d(corners[0]) +
+                                      first * (offset.cross(second) / denominator);
+    center = cv::Point2f(intersection);
+    return std::isfinite(center.x) && std::isfinite(center.y) &&
+           cv::pointPolygonTest(corners, center, false) >= 0.0;
+}
 
 bool loadArmorParams(const std::string& path, ArmorParams& params) {
     cv::FileStorage file(path, cv::FileStorage::READ);
@@ -173,22 +212,25 @@ bool loadArmorParams(const std::string& path, ArmorParams& params) {
         if (!std::isfinite(*entry.second)) return false;
     }
     return (params.color == "red" || params.color == "blue") &&
-        params.red_h1_min >= 0 && params.red_h1_min <= params.red_h1_max && params.red_h1_max <= 179 &&
-        params.red_h2_min >= 0 && params.red_h2_min <= params.red_h2_max && params.red_h2_max <= 179 &&
-        params.blue_h_min >= 0 && params.blue_h_min <= params.blue_h_max && params.blue_h_max <= 179 &&
-        params.saturation_min >= 0 && params.saturation_min <= 255 &&
-        params.value_min >= 0 && params.value_min <= 255 &&
-        params.min_area >= 0 && params.max_area > 0 && params.max_area >= params.min_area &&
-        params.min_aspect_ratio >= 1.0f && params.max_aspect_ratio > params.min_aspect_ratio &&
-        params.max_bar_angle_deg >= 0.0f && params.max_bar_angle_deg <= 90.0f &&
+        params.red_h1_min <= params.red_h1_max &&
+        params.red_h2_min <= params.red_h2_max &&
+        params.blue_h_min <= params.blue_h_max &&
+        params.min_area >= 0 && params.max_area >= params.min_area &&
+        params.min_aspect_ratio >= 0.0f && params.max_aspect_ratio >= params.min_aspect_ratio &&
+        params.max_bar_angle_deg >= 0.0f &&
         params.max_pair_angle_diff_deg >= 0.0f && params.max_length_ratio_diff >= 0.0f &&
         params.max_vertical_offset_ratio >= 0.0f && params.min_center_spacing_ratio >= 0.0f &&
-        params.max_center_spacing_ratio > params.min_center_spacing_ratio;
+        params.max_center_spacing_ratio >= params.min_center_spacing_ratio;
 }
 
-ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params) {
+ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params,
+                        const ArmorResult* previous) {
     ArmorResult result;
     if (image.empty() || image.type() != CV_8UC3) return result;
+    const bool tracking = previous != nullptr && previous->found;
+    cv::Point2f previous_center;
+    if (tracking && !quadrilateralCenter(previous->corners, image.size(), previous_center))
+        throw std::invalid_argument("Armor 历史四边形无效");
 
     cv::Mat hsv;
     cv::cvtColor(image, hsv, cv::COLOR_BGR2HSV);
@@ -216,7 +258,8 @@ ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params) {
     std::vector<cv::Mat> hsv_channels;
     cv::split(hsv, hsv_channels);
     cv::Mat bright, labels, statistics, centers;
-    cv::threshold(hsv_channels[2], bright, params.value_min - 1, 255, cv::THRESH_BINARY);
+    cv::threshold(hsv_channels[2], bright, static_cast<double>(params.value_min) - 1.0,
+                  255, cv::THRESH_BINARY);
     const cv::Mat dim_color = colorMask(std::max(1, params.saturation_min / 2),
                                         std::max(1, params.value_min / 2));
     cv::bitwise_or(bright, dim_color, bright);
@@ -268,6 +311,7 @@ ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params) {
     }
 
     float best_score = -std::numeric_limits<float>::infinity();
+    double best_tracking_error = std::numeric_limits<double>::infinity();
     for (std::size_t i = 0; i < lights.size(); ++i) {
         for (std::size_t j = i + 1; j < lights.size(); ++j) {
             const LightBar* left = &lights[i].light;
@@ -289,13 +333,50 @@ ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params) {
             candidate.corners = {left->top, right->top, right->bottom, left->bottom};
             if (!quadrilateralCenter(candidate.corners, image.size(), candidate.pixel_center)) continue;
             candidate.found = true;
+            candidate.bar_axes_reliable = left->length >= 12.0f && right->length >= 12.0f &&
+                left->length / left->width >= 2.0f && right->length / right->width >= 2.0f;
             const float color_score = (lights[i].color_fraction + lights[j].color_fraction) * 0.5f;
             const float score = std::log1p(mean_length) + color_score - 2.0f * length_difference -
                                 2.0f * vertical_offset - angle_difference / 90.0f;
-            if (score > best_score) {
+            double tracking_error = 0.0;
+            if (tracking && !trackingError(candidate, *previous, previous_center, tracking_error)) continue;
+            if ((!tracking && score > best_score) ||
+                (tracking && (tracking_error < best_tracking_error ||
+                 (tracking_error == best_tracking_error && score > best_score)))) {
                 best_score = score;
+                best_tracking_error = tracking_error;
                 result = std::move(candidate);
             }
+        }
+    }
+    return result;
+}
+
+void ArmorTracker::reset() {
+    previous_ = {};
+    last_seen_ = {};
+    last_frame_ = {};
+    image_size_ = {};
+    timestamp_valid_ = false;
+}
+
+ArmorResult ArmorTracker::detect(const cv::Mat& image, const ArmorParams& params,
+                                 Clock::time_point now, float max_gap_seconds) {
+    if (!std::isfinite(max_gap_seconds) || max_gap_seconds <= 0.0f)
+        throw std::invalid_argument("Armor 连续观测间隔无效");
+    if ((timestamp_valid_ && now < last_frame_) ||
+        (!image.empty() && image_size_ != image.size())) reset();
+    if (!image.empty()) image_size_ = image.size();
+    if (previous_.found && std::chrono::duration<double>(now - last_seen_).count() > max_gap_seconds)
+        previous_ = {};
+    const bool new_timestamp = !timestamp_valid_ || now > last_frame_;
+    ArmorResult result = detectArmor(image, params, previous_.found ? &previous_ : nullptr);
+    if (new_timestamp) {
+        last_frame_ = now;
+        timestamp_valid_ = true;
+        if (result.found) {
+            previous_ = result;
+            last_seen_ = now;
         }
     }
     return result;

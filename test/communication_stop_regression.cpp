@@ -34,6 +34,8 @@ int main() {
 
     CommunicateConfig config;
     config.device = device;
+    config.send_rate_hz = 200;
+    config.command_timeout_ms = 6000;
     std::atomic<bool> keep_running{false};
     Communicate fc;
     if (fc.init(config, &keep_running) || fc.isOpen())
@@ -54,6 +56,8 @@ int main() {
 
     // 丢弃上次关闭设备时写入的零速度指令，重新检查周期输出。
     if (::tcflush(master, TCIFLUSH) != 0) return fail("清除伪终端残留数据失败");
+    config.send_rate_hz = 1;
+    config.command_timeout_ms = 1;
     if (!fc.init(config) || !receiveOutput(master)) return fail("通信重新启动后未收到串口输出");
     fc.shutdown();
     ::close(master);

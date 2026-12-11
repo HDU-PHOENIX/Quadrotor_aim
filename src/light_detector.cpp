@@ -9,17 +9,11 @@
 #endif
 
 bool validLightDetectorParams(const LightDetectorParams& p) {
-    return p.binary_threshold >= 0 && p.binary_threshold <= 255 &&
-           p.min_area >= 0 && p.max_area >= p.min_area &&
-           std::isfinite(p.min_circularity) && p.min_circularity >= 0.0f && p.min_circularity <= 1.0f &&
+    return p.min_area >= 0 && p.max_area >= p.min_area &&
+           std::isfinite(p.min_circularity) && p.min_circularity >= 0.0f &&
            std::isfinite(p.max_aspect_ratio_diff) && p.max_aspect_ratio_diff >= 0.0f &&
-           p.max_aspect_ratio_diff <= 1.0f &&
-           p.green_hue_min >= 0 && p.green_hue_min <= 179 &&
-           p.green_hue_max >= 0 && p.green_hue_max <= 179 &&
            p.green_hue_min <= p.green_hue_max &&
-           p.green_saturation_min >= 0 && p.green_saturation_min <= 255 &&
-           p.green_value_min >= 0 && p.green_value_min <= 255 &&
-           std::isfinite(p.min_green_ratio) && p.min_green_ratio >= 0.0f && p.min_green_ratio <= 1.0f;
+           std::isfinite(p.min_green_ratio) && p.min_green_ratio >= 0.0f;
 }
 
 namespace {

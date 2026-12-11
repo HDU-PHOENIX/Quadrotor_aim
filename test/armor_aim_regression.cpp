@@ -2,6 +2,14 @@
 #include "state_machine.hpp"
 #include "camera_intrinsics.hpp"
 
+#include <opencv2/imgproc.hpp>
+#if CV_VERSION_MAJOR >= 5
+#include <opencv2/geometry.hpp>
+#include <opencv2/geometry/2d.hpp>
+#else
+#include <opencv2/calib3d.hpp>
+#endif
+
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -27,7 +35,9 @@ bool stopped(const FcCommand& command) {
 
 // 像素与视线角误差的数学输入，控制回归不依赖实体尺寸。
 ArmorTarget observation(float x, float y) {
-    return ArmorTarget{true, x, y, std::atan(x / 185.0f), std::atan(y / 185.0f)};
+    ArmorTarget target{true, x, y, std::atan(x / 185.0f), std::atan(y / 185.0f)};
+    target.area_ratio = 0.10f;
+    return target;
 }
 
 double enterArmor(FlightStateMachine& machine, const FcState& fc,
@@ -41,23 +51,56 @@ double enterArmor(FlightStateMachine& machine, const FcState& fc,
         if (machine.state() == FlightState::ArmorAlign) {
             check(command.vx == 0.0f && command.vy == 0.0f && command.vz < 0.0f &&
                       command.vyaw < 0.0f,
-                  "Armor 调整当帧只通过 yaw 和升降修正二维中心");
+                  "框口调整当帧通过 yaw 和升降修正二维中心");
             return offset + i * 0.05;
         }
     }
     throw std::runtime_error("可见 Armor 且引导灯距离与轴比到位后未进入调整");
 }
 
-void checkSingleFrameCompletion(const ArmorAimConfig& config) {
+double confirmCenter(FlightStateMachine& machine, const FcState& fc,
+                     const VisionTarget& guide, const ArmorTarget& target, double offset) {
+    for (int frame = 1; frame <= 20; ++frame) {
+        const double seconds = offset + frame * 0.05;
+        const auto command = machine.update(fc, guide, timeAt(seconds), target);
+        if (machine.state() == FlightState::FlyForward) {
+            check(command.vx == 0.0f && command.vy == 0.0f,
+                  "确认完成的当帧从零前飞速度起步");
+            return seconds;
+        }
+        check(machine.state() == FlightState::ArmorAlign,
+              "连续居中确认期间保持中心调整状态");
+    }
+    throw std::runtime_error("低速居中未能在短时窗口内进入前飞");
+}
+
+void checkMotionCompletion(const ArmorAimConfig& config) {
+    for (float response : {-0.1f, std::numeric_limits<float>::infinity(),
+                            std::numeric_limits<float>::quiet_NaN()}) {
+        auto invalid = config;
+        invalid.response_seconds = response;
+        bool rejected = false;
+        try {
+            ArmorAiming invalid_aiming(invalid);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        check(rejected, "无效的预测响应时间在初始化时被拒绝");
+    }
     ArmorAiming aiming(config);
     const float tolerance = config.center_tolerance_px;
     for (float x : {-tolerance, 0.0f, tolerance}) {
         for (float y : {-tolerance, 0.0f, tolerance}) {
             aiming.reset(timeAt(1.0));
-            const auto command = aiming.update(observation(x, y), timeAt(1.05));
-            check(stopped(command) && aiming.diagnostics().target_valid &&
-                      aiming.diagnostics().centered && aiming.diagnostics().complete,
-                  "单帧中心及容差边界立即完成");
+            for (int frame = 1; frame <= 5; ++frame) {
+                const auto command = aiming.update(observation(x, y), timeAt(1.0 + frame * 0.05));
+                check(stopped(command) && aiming.diagnostics().target_valid &&
+                          aiming.diagnostics().centered,
+                      "静止中心及容差边界保持零修正");
+                if (frame < 5) check(!aiming.diagnostics().complete, "首次居中需要独立观测确认");
+            }
+            check(aiming.diagnostics().complete && aiming.diagnostics().motion_settled,
+                  "静止中心在零点二秒观测窗口后完成");
         }
     }
     const float outside = tolerance + 0.01f;
@@ -72,10 +115,77 @@ void checkSingleFrameCompletion(const ArmorAimConfig& config) {
     aiming.reset(timeAt(2.0));
     aiming.update(observation(80.0f, -80.0f), timeAt(2.05));
     auto command = aiming.update(observation(0.0f, 0.0f), timeAt(2.10));
-    check(stopped(command) && aiming.diagnostics().complete &&
-              std::abs(aiming.diagnostics().filtered_x_px) > tolerance &&
-              std::abs(aiming.diagnostics().filtered_y_px) > tolerance,
-          "当前中心帧直接完成，滤波残留不阻止切换");
+    check(!aiming.diagnostics().complete,
+          "检测中心跳变进入中央后重新建立运动估计");
+
+    aiming.reset(timeAt(2.5));
+    for (int frame = 0; frame <= 8; ++frame) {
+        const float error = tolerance * (-2.0f + frame * 0.5f);
+        aiming.update(observation(error, 0.0f), timeAt(2.5 + frame * 0.05));
+        check(!aiming.diagnostics().complete, "快速穿过中心区域时继续制动");
+    }
+
+    aiming.reset(timeAt(4.0));
+    for (int frame = 0; frame <= 4; ++frame)
+        command = aiming.update(observation(tolerance * (2.0f - frame * 0.5f),
+                                           tolerance * (2.0f - frame * 0.5f)),
+                                timeAt(4.0 + frame * 0.05));
+    check(aiming.diagnostics().centered && !aiming.diagnostics().complete &&
+              command.vyaw > 0.0f && command.vz < 0.0f,
+          "中心仍向左上快速移动时在中央区域内输出反向制动");
+
+    aiming.reset(timeAt(5.0));
+    for (int frame = 0; frame < 4; ++frame) {
+        const float speed = 0.4f * tolerance / config.response_seconds;
+        const float error = 0.85f * tolerance - speed * (3 - frame) * 0.05f;
+        aiming.update(observation(error, 0.0f), timeAt(5.0 + frame * 0.05));
+    }
+    check(aiming.diagnostics().centered &&
+              std::abs(aiming.diagnostics().predicted_x_px) > tolerance &&
+              !aiming.diagnostics().complete,
+          "当前位置居中但预测位置出界时拒绝切换");
+
+    aiming.reset(timeAt(6.0));
+    bool slow_complete = false;
+    for (int frame = 0; frame <= 10; ++frame) {
+        aiming.update(observation(tolerance * (-0.20f + frame * 0.02f), 0.0f),
+                      timeAt(6.0 + frame * 0.05));
+        if (aiming.diagnostics().complete) {
+            slow_complete = true;
+            break;
+        }
+    }
+    check(slow_complete, "中心缓慢漂移时仍能在半秒内完成短窗口确认");
+
+    aiming.reset(timeAt(7.0));
+    for (int frame = 0; frame < 3; ++frame)
+        aiming.update(observation(0.0f, 0.0f), timeAt(7.0 + frame * 0.05));
+    const auto count_before_repeat = aiming.diagnostics().confirmation_count;
+    for (int repeat = 0; repeat < 20; ++repeat)
+        aiming.update(observation(0.0f, 0.0f), timeAt(7.10));
+    check(!aiming.diagnostics().complete &&
+              aiming.diagnostics().confirmation_count == count_before_repeat,
+          "相同时间戳的重复观测不能累积确认票");
+    aiming.update({}, timeAt(7.15));
+    aiming.update(observation(0.0f, 0.0f), timeAt(7.20));
+    check(!aiming.diagnostics().complete && aiming.diagnostics().confirmation_count == 0,
+          "气球丢失后首次重获需要重新确认");
+    for (int frame = 1; frame <= 4; ++frame)
+        aiming.update(observation(0.0f, 0.0f), timeAt(7.20 + frame * 0.05));
+    check(aiming.diagnostics().complete, "重新建立连续低速观测后可再次完成");
+    aiming.update(observation(0.0f, 0.0f),
+                  timeAt(7.40 + config.max_sample_gap_seconds + 0.01));
+    check(!aiming.diagnostics().complete && aiming.diagnostics().confirmation_count == 0,
+          "观测间隔过长后清空已完成的确认历史");
+
+    aiming.reset(timeAt(8.0));
+    for (int frame = 0; frame < 6; ++frame) {
+        const float error = frame == 3 ? tolerance * 0.9f : 0.0f;
+        aiming.update(observation(error, 0.0f), timeAt(8.0 + frame * 0.05));
+        if (frame == 3) check(!aiming.diagnostics().complete, "短时检测偏移保留最新帧约束");
+    }
+    check(aiming.diagnostics().complete,
+          "最近四帧允许一次短时检测扰动并在最新帧稳定时完成");
 
     for (int invalid = 0; invalid < 5; ++invalid) {
         aiming.reset(timeAt(3.0));
@@ -100,17 +210,83 @@ void checkSingleFrameCompletion(const ArmorAimConfig& config) {
           "持续丢失触发保护");
 }
 
+void checkConfigurationBoundaries(const ArmorAimConfig& config) {
+    cv::FileStorage output("", cv::FileStorage::WRITE | cv::FileStorage::MEMORY);
+    output << "center_tolerance_px" << 0.0f
+           << "armor_align_timeout_seconds" << 1.0f
+           << "armor_loss_timeout_seconds" << 20.0f
+           << "armor_center_filter_seconds" << 0.0f
+           << "armor_response_seconds" << 50.0f;
+    cv::FileStorage input(output.releaseAndGetString(),
+                          cv::FileStorage::READ | cv::FileStorage::MEMORY);
+    ArmorAimConfig loaded = config;
+    check(loadArmorAimConfig(input, loaded) && loaded.center_tolerance_px == 0.0f &&
+              loaded.filter_seconds == 0.0f && loaded.loss_timeout_seconds == 20.0f &&
+              loaded.response_seconds == 50.0f,
+          "配置解析允许零容差、零滤波及独立的超时和响应时间");
+
+    auto direct = config;
+    direct.filter_seconds = 0.0f;
+    direct.response_seconds = 0.0f;
+    ArmorAiming current(direct);
+    current.reset(timeAt(120.0));
+    for (int frame = 0; frame < 5; ++frame) {
+        const float error = config.center_tolerance_px * (-0.4f + frame * 0.2f);
+        current.update(observation(error, -error), timeAt(120.0 + frame * 0.05));
+        const auto& diagnostics = current.diagnostics();
+        check(diagnostics.filtered_x_px == error && diagnostics.filtered_y_px == -error &&
+                  diagnostics.predicted_x_px == error && diagnostics.predicted_y_px == -error,
+              "零滤波和零响应时间直接使用当前中心");
+    }
+    check(current.diagnostics().complete && current.diagnostics().motion_settled,
+          "零响应时间关闭中心速度约束并保留短窗口确认");
+
+    direct.center_tolerance_px = 0.0f;
+    ArmorAiming exact(direct);
+    exact.reset(timeAt(121.0));
+    for (int frame = 0; frame < 5; ++frame)
+        exact.update(observation(0.0f, 0.0f), timeAt(121.0 + frame * 0.05));
+    check(exact.diagnostics().complete, "零容差允许精确中心完成确认");
+    exact.update(observation(0.01f, 0.0f), timeAt(121.25));
+    check(!exact.diagnostics().centered && !exact.diagnostics().complete,
+          "零容差拒绝任何非零中心偏差");
+
+    direct.max_vertical_speed_mps = 0.0f;
+    direct.max_yaw_radps = 0.0f;
+    ArmorAiming disabled(direct);
+    disabled.reset(timeAt(122.0));
+    const auto command = disabled.update(observation(30.0f, -30.0f), timeAt(122.05));
+    check(stopped(command) && !disabled.diagnostics().complete,
+          "零轴速度上限关闭旋转和高度修正");
+
+    direct.timeout_seconds = 0.0f;
+    ArmorAiming immediate(direct);
+    immediate.reset(timeAt(123.0));
+    check(stopped(immediate.update(observation(0.0f, 0.0f), timeAt(123.0))) &&
+              immediate.diagnostics().timed_out && !immediate.diagnostics().complete,
+          "零总超时时间立即结束中心调整");
+    direct.timeout_seconds = config.timeout_seconds;
+    direct.loss_timeout_seconds = 0.0f;
+    ArmorAiming lost(direct);
+    lost.reset(timeAt(124.0));
+    check(stopped(lost.update({}, timeAt(124.0))) && lost.diagnostics().target_lost,
+          "零丢失超时时间立即处理当前丢失");
+}
+
 void checkObservation() {
     cv::FileStorage camera("config/camera_config.yaml", cv::FileStorage::READ);
     cv::Mat matrix;
     check(readScaledCameraMatrix(camera, cv::Size(320, 180), matrix), "读取实际相机内参");
     ArmorResult result;
     result.found = true;
+    result.corners = {{130.0f, 70.0f}, {190.0f, 70.0f}, {190.0f, 110.0f}, {130.0f, 110.0f}};
     result.pixel_center = cv::Point2f(160.0f, 90.0f);
     const auto centered = makeArmorTarget(result, cv::Size(320, 180), matrix);
-    check(centered.valid && centered.error_x_px == 0.0f && centered.error_y_px == 0.0f &&
+    check(centered.valid && std::abs(centered.error_x_px) < 1e-4f &&
+              std::abs(centered.error_y_px) < 1e-4f &&
               std::abs(centered.bearing_error_rad) < 1e-6f &&
-              std::abs(centered.elevation_error_rad) < 1e-6f,
+              std::abs(centered.elevation_error_rad) < 1e-6f &&
+              std::abs(centered.area_ratio - 2400.0f / (320.0f * 180.0f)) < 1e-6f,
           "二维中心观测以画面几何中心为目标");
     cv::Mat shifted = matrix.clone();
     shifted.at<double>(0, 2) = 123.0;
@@ -120,19 +296,201 @@ void checkObservation() {
               std::abs(shifted_center.elevation_error_rad) < 1e-6f,
           "标定主点偏移时画面中心仍具有零视线角误差");
     result.pixel_center = cv::Point2f(180.0f, 70.0f);
+    result.corners = {{150.0f, 50.0f}, {210.0f, 50.0f}, {210.0f, 90.0f}, {150.0f, 90.0f}};
     const auto measured = makeArmorTarget(result, cv::Size(320, 180), matrix);
-    check(measured.valid && measured.error_x_px == 20.0f && measured.error_y_px == -20.0f &&
+    check(measured.valid && std::abs(measured.error_x_px - 20.0f) < 1e-4f &&
+              std::abs(measured.error_y_px + 20.0f) < 1e-4f &&
               measured.bearing_error_rad > 0.0f && measured.elevation_error_rad < 0.0f,
           "右上方中心转换为正水平角和负垂直角");
     result.found = false;
     check(!makeArmorTarget(result, cv::Size(320, 180), matrix).valid, "未识别结果无效");
     result.found = true;
+    const auto valid_corners = result.corners;
     for (const auto& point : {cv::Point2f(-1.0f, 90.0f), cv::Point2f(160.0f, 180.0f),
                               cv::Point2f(std::numeric_limits<float>::quiet_NaN(), 90.0f)}) {
-        result.pixel_center = point;
+        result.corners = valid_corners;
+        result.corners[0] = point;
         check(!makeArmorTarget(result, cv::Size(320, 180), matrix).valid,
-              "拒绝画面外及非有限中心");
+              "拒绝画面外及非有限框口端点");
     }
+}
+
+cv::Matx33d frameRotation(double yaw, double pitch, double roll) {
+    const cv::Matx33d around_y(std::cos(yaw), 0.0, std::sin(yaw),
+                              0.0, 1.0, 0.0,
+                              -std::sin(yaw), 0.0, std::cos(yaw));
+    const cv::Matx33d around_x(1.0, 0.0, 0.0,
+                              0.0, std::cos(pitch), -std::sin(pitch),
+                              0.0, std::sin(pitch), std::cos(pitch));
+    const cv::Matx33d around_z(std::cos(roll), -std::sin(roll), 0.0,
+                              std::sin(roll), std::cos(roll), 0.0,
+                              0.0, 0.0, 1.0);
+    return around_z * around_y * around_x;
+}
+
+ArmorResult projectedFrame(const cv::Mat& matrix, const cv::Mat& distortion,
+                           const cv::Matx33d& rotation, const cv::Vec3d& center,
+                           double half_width, double half_height, bool reliable = true) {
+    std::vector<cv::Point3d> camera_points;
+    for (const cv::Vec3d& point : {cv::Vec3d(-half_width, -half_height, 0.0),
+                                  cv::Vec3d(half_width, -half_height, 0.0),
+                                  cv::Vec3d(half_width, half_height, 0.0),
+                                  cv::Vec3d(-half_width, half_height, 0.0)}) {
+        const cv::Vec3d camera_point = rotation * point + center;
+        check(camera_point[2] > 0.0, "投影框的四个端点位于相机前方");
+        camera_points.emplace_back(camera_point);
+    }
+    ArmorResult result;
+    std::vector<cv::Point2d> projected;
+    cv::projectPoints(camera_points, cv::Vec3d::all(0.0), cv::Vec3d::all(0.0),
+                      matrix, distortion, projected);
+    for (const auto& pixel : projected) result.corners.emplace_back(pixel);
+    check(armorQuadrilateralCenter(result.corners, result.pixel_center),
+          "已知矩形的真实投影产生有效四边形");
+    result.found = true;
+    result.bar_axes_reliable = reliable;
+    return result;
+}
+
+void checkFrontGeometry() {
+    cv::FileStorage camera("config/camera_config.yaml", cv::FileStorage::READ);
+    cv::Mat matrix, distortion;
+    check(readScaledCameraMatrix(camera, cv::Size(320, 180), matrix) &&
+              readDistortionCoefficients(camera, distortion), "正面几何使用实际相机标定");
+    const auto observe = [&](const cv::Matx33d& rotation, const cv::Vec3d& center,
+                              double half_width = 0.25, double half_height = 0.20,
+                              bool reliable = true) {
+        const auto result = projectedFrame(matrix, distortion, rotation, center,
+                                            half_width, half_height, reliable);
+        const auto target = makeArmorTarget(result, cv::Size(320, 180), matrix, distortion);
+        check(target.valid && std::isfinite(target.front_axis_ratio) &&
+                  std::isfinite(target.front_axis_ratio_upper) &&
+                  target.front_axis_ratio >= 0.0f &&
+                  target.front_axis_ratio <= target.front_axis_ratio_upper &&
+                  target.front_axis_ratio_upper <= 1.0f,
+              "中心观测和方向评分保持有限有效数值");
+        return target;
+    };
+    const auto front = observe(cv::Matx33d::eye(), {0.0, 0.0, 1.0});
+    check(front.front_geometry_valid && front.front_axis_ratio >= 0.87f,
+          "清晰正面矩形经像素误差检验后提供正面证据");
+    const auto oblique = observe(frameRotation(50.0 * CV_PI / 180.0, 0.0, 0.0), {0.0, 0.0, 1.0});
+    check(oblique.front_geometry_valid && oblique.front_axis_ratio_upper < 0.85f &&
+              oblique.front_axis_ratio <= std::cos(50.0 * CV_PI / 180.0) + 1e-4,
+          "可靠斜视保留有效方向和较低评分");
+    const auto rolled = observe(frameRotation(0.0, 0.0, 30.0 * CV_PI / 180.0), {0.0, 0.0, 1.0});
+    check(rolled.front_geometry_valid && rolled.front_axis_ratio >= 0.87f,
+          "相机横滚不改变框面正视判定");
+    const auto tilted_rotation = frameRotation(20.0 * CV_PI / 180.0,
+                                                12.0 * CV_PI / 180.0, 20.0 * CV_PI / 180.0);
+    const auto tilted = observe(tilted_rotation, {0.0, 0.0, 1.0});
+    check(tilted.front_geometry_valid && tilted.front_axis_ratio > 0.70f &&
+              tilted.front_axis_ratio <= std::abs(tilted_rotation(2, 2)) + 1e-4,
+          "横滚与俯仰同时存在时保留法向观测及保守评分");
+
+    const cv::Vec3d off_axis_center(0.60, 0.0, 1.0);
+    const double looking_angle = std::atan2(off_axis_center[0], off_axis_center[2]);
+    const auto off_axis = observe(frameRotation(looking_angle, 0.0, 0.0),
+                                   off_axis_center, 0.16, 0.24);
+    check(off_axis.front_geometry_valid && off_axis.front_axis_ratio >= 0.87f &&
+              std::cos(looking_angle) < 0.87,
+          "提前看见光轴外框口时按框中心视线判断正面");
+    const auto short_bar = observe(cv::Matx33d::eye(), {0.0, 0.0, 1.0}, 0.20, 0.012, false);
+    check(!short_bar.front_geometry_valid && short_bar.front_axis_ratio == 0.0f,
+          "短灯条保留中心但不提供方向证据");
+    const auto uncertain = observe(cv::Matx33d::eye(), {0.0, 0.0, 1.0}, 0.25, 0.04);
+    check(!uncertain.front_geometry_valid && uncertain.front_axis_ratio == 0.0f,
+          "一个像素误差足以改变法向的灯条不提供方向证据");
+    const auto threshold_crossing = observe(frameRotation(35.0 * CV_PI / 180.0, 0.0, 0.0),
+                                             {0.0, 0.0, 1.0});
+    check(threshold_crossing.front_geometry_valid && threshold_crossing.front_axis_ratio < 0.87f &&
+              threshold_crossing.front_axis_ratio_upper >= 0.87f,
+          "评分区间跨越门槛时保留完整区间，避免将不确定观测作为明确方向证据");
+    const auto square_axes = observe(cv::Matx33d::eye(), {0.0, 0.0, 1.0}, 0.25, 0.20, false);
+    check(!square_axes.front_geometry_valid && square_axes.front_axis_ratio == 0.0f,
+          "缺少可靠灯条轴向时正常中心不能自动满足正面条件");
+}
+
+cv::Mat gateImage(int left, int right, const cv::Scalar& color, int top = 65, int bottom = 115) {
+    cv::Mat image = cv::Mat::zeros(180, 320, CV_8UC3);
+    cv::rectangle(image, cv::Point(left - 3, top), cv::Point(left + 3, bottom), color, cv::FILLED);
+    cv::rectangle(image, cv::Point(right - 3, top), cv::Point(right + 3, bottom), color, cv::FILLED);
+    return image;
+}
+
+void checkGateDetectionAndTracking() {
+    ArmorParams params;
+    check(loadArmorParams("config/armor_config.yaml", params), "读取真实灯条识别配置");
+    const int hue = params.color == "blue" ? (params.blue_h_min + params.blue_h_max) / 2 :
+                                             (params.red_h1_min + params.red_h1_max) / 2;
+    const cv::Mat hsv(1, 1, CV_8UC3, cv::Scalar(hue, 255, 255));
+    cv::Mat bgr;
+    cv::cvtColor(hsv, bgr, cv::COLOR_HSV2BGR);
+    const auto sample = bgr.at<cv::Vec3b>(0, 0);
+    const cv::Scalar color(sample[0], sample[1], sample[2]);
+    const std::vector<cv::Point2f> unit{{-1.0f, -1.0f}, {1.0f, -1.0f},
+                                         {1.0f, 1.0f}, {-1.0f, 1.0f}};
+    const std::vector<cv::Point2f> quad{{85.0f, 50.0f}, {230.0f, 70.0f},
+                                         {200.0f, 150.0f}, {100.0f, 130.0f}};
+    const cv::Mat perspective = cv::getPerspectiveTransform(unit, quad);
+    std::vector<cv::Point2f> expected;
+    cv::perspectiveTransform(std::vector<cv::Point2f>{{0.0f, 0.0f}}, expected, perspective);
+    cv::Point2f center;
+    check(armorQuadrilateralCenter(quad, center) && cv::norm(center - expected[0]) < 1e-4,
+          "斜视矩形对角线交点保持真实中心的透视投影");
+    cv::Point2f mean;
+    for (const auto& point : quad) mean += point * 0.25f;
+    check(cv::norm(center - mean) > 2.0,
+          "斜视矩形中心计算覆盖四端点均值产生偏差的场景");
+    check(!armorQuadrilateralCenter({quad[0], quad[2], quad[1], quad[3]}, center) &&
+              !armorQuadrilateralCenter({quad[0], quad[0], quad[0], quad[0]}, center),
+          "交叉和退化四边形不产生有效中心");
+    cv::Mat tilted = cv::Mat::zeros(180, 320, CV_8UC3);
+    cv::line(tilted, quad[0], quad[3], color, 5, cv::LINE_AA);
+    cv::line(tilted, quad[1], quad[2], color, 5, cv::LINE_AA);
+    const auto detected = detectArmor(tilted, params);
+    check(detected.found && cv::norm(detected.pixel_center - expected[0]) < 2.0,
+          "真实灯条图像经生产检测得到透视框口中心");
+
+    const cv::Mat initial = gateImage(75, 135, color);
+    cv::Mat scene = gateImage(80, 140, color);
+    const cv::Mat background = gateImage(215, 285, color, 35, 145);
+    cv::bitwise_or(scene, background, scene);
+    const auto untracked = detectArmor(scene, params);
+    check(untracked.found && untracked.pixel_center.x > 200.0f,
+          "多框图像包含原始评分更高的背景灯条组合");
+    ArmorTracker tracker;
+    constexpr float gap = 0.20f;
+    const auto first = tracker.detect(initial, params, timeAt(150.0), gap);
+    const auto continued = tracker.detect(scene, params, timeAt(150.05), gap);
+    check(first.found && first.bar_axes_reliable && continued.found &&
+              std::abs(continued.pixel_center.x - 110.0f) < 1.0f,
+          "连续识别保持原框并拒绝评分更高的背景组合");
+    cv::Mat short_blocks = cv::Mat::zeros(180, 320, CV_8UC3);
+    cv::rectangle(short_blocks, cv::Point(125, 82), cv::Point(135, 97), color, cv::FILLED);
+    cv::rectangle(short_blocks, cv::Point(185, 82), cv::Point(195, 97), color, cv::FILLED);
+    const auto square_pair = detectArmor(short_blocks, params);
+    check(square_pair.found && !square_pair.bar_axes_reliable,
+          "真实近方块灯光可检出中心但不能提供可靠方向");
+    const cv::Mat blank = cv::Mat::zeros(180, 320, CV_8UC3);
+    check(!tracker.detect(blank, params, timeAt(150.10), gap).found &&
+              !tracker.detect(background, params, timeAt(150.15), gap).found,
+          "短时丢失输出无效检测并保持原框关联");
+    const auto expired = tracker.detect(background, params, timeAt(150.30), gap);
+    check(expired.found && expired.pixel_center.x > 200.0f,
+          "连续观测间隔超时后允许重新识别当前目标");
+
+    tracker.reset();
+    check(tracker.detect(initial, params, timeAt(151.0), gap).found,
+          "重置后建立新的框口历史");
+    const auto reversed = tracker.detect(background, params, timeAt(150.95), gap);
+    check(reversed.found && reversed.pixel_center.x > 200.0f,
+          "时间倒退时清理历史并按当前图像重新识别");
+    tracker.reset();
+    tracker.detect(initial, params, timeAt(152.0), gap);
+    check(tracker.detect(gateImage(100, 160, color), params, timeAt(152.0), gap).found &&
+              tracker.detect(gateImage(50, 110, color), params, timeAt(152.05), gap).found,
+          "重复时间戳能够检测但不会覆盖连续观测历史");
 }
 }  // namespace
 
@@ -141,7 +499,10 @@ int main() {
     cv::FileStorage fly("config/fly_config.yaml", cv::FileStorage::READ);
     check(fly.isOpened() && loadArmorAimConfig(fly, aiming_config), "读取实际飞行配置");
     checkObservation();
-    checkSingleFrameCompletion(aiming_config);
+    checkFrontGeometry();
+    checkGateDetectionAndTracking();
+    checkMotionCompletion(aiming_config);
+    checkConfigurationBoundaries(aiming_config);
 
     ArmorAiming aiming(aiming_config);
     aiming.reset(timeAt(0.0));
@@ -155,9 +516,9 @@ int main() {
     check(command.vx == 0.0f && command.vy == 0.0f && command.vyaw > 0.0f && command.vz > 0.0f,
           "越过中心后立即改变旋转和升降方向");
     command = aiming.update(observation(0.0f, 20.0f), timeAt(0.15));
-    check(command.vyaw == 0.0f && command.vz > 0.0f, "水平进入区域后停止 yaw 修正");
+    check(command.vyaw < 0.0f && command.vz > 0.0f, "水平进入区域后保留运动方向的制动");
     command = aiming.update(observation(20.0f, 0.0f), timeAt(0.20));
-    check(command.vyaw < 0.0f && command.vz == 0.0f, "垂直进入区域后停止升降修正");
+    check(command.vyaw < 0.0f && command.vz < 0.0f, "垂直进入区域后保留升降制动");
     command = aiming.update({}, timeAt(0.25));
     check(stopped(command) && !aiming.diagnostics().complete, "目标丢失立即停止");
 
@@ -169,18 +530,21 @@ int main() {
     fc.local_position_valid = fc.heading_valid = true;
     fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
     FlightStateMachine machine(config);
-    enterArmor(machine, fc, config, 10.0);
-    command = machine.update(fc, {}, timeAt(11.1), observation(30.0f, -30.0f));
+    const double first_alignment = enterArmor(machine, fc, config, 10.0);
+    const double first_center_sample = first_alignment + 0.05;
+    command = machine.update(fc, {}, timeAt(first_center_sample), observation(30.0f, -30.0f));
     check(machine.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy == 0.0f &&
               command.vyaw < 0.0f && command.vz < 0.0f,
-          "调整状态只使用 Armor 二维中心");
-    command = machine.update(fc, {}, timeAt(11.15), observation(0.0f, 0.0f));
+          "调整状态使用框口二维中心控制 yaw 和升降");
+    const double first_forward = confirmCenter(machine, fc, {}, observation(0.0f, 0.0f),
+                                                first_center_sample);
+    check(first_forward <= first_center_sample + 0.5, "低速居中后快速开始前飞");
+    command = machine.update(fc, {}, timeAt(first_forward + 0.05), observation(0.0f, 0.0f));
     check(machine.state() == FlightState::FlyForward && command.vx < 0.0f,
-          "当前中心帧当帧开始前飞");
-    command = machine.update(fc, {}, timeAt(15.0));
-    check(machine.state() == FlightState::FlyBackward && command.vx > 0.0f, "前飞到期后进入后退");
+          "框口面积尚小时继续接近并等待穿越触发");
     fc.heartbeat_valid = false;
-    check(stopped(machine.update(fc, {}, timeAt(15.1))) && machine.state() == FlightState::Failsafe,
+    check(stopped(machine.update(fc, {}, timeAt(first_forward + 0.10))) &&
+              machine.state() == FlightState::Failsafe,
           "直线运动持续检查飞控心跳");
     fc.heartbeat_valid = true;
 
@@ -230,7 +594,7 @@ int main() {
                                 observation(-30.0f, 30.0f));
     check(reacquired.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
               command.vy == 0.0f && command.vyaw > 0.0f && command.vz > 0.0f,
-          "气球重新出现当帧优先使用其中心修正并停止引导灯平移");
+          "框口重新出现当帧优先使用其中心控制 yaw 和升降");
     command = reacquired.update(fc, opposite_guide, timeAt(reacquire_time + 0.10));
     check(reacquired.state() == FlightState::ArmorAlign && command.vy > 0.0f &&
               command.vz > 0.0f && command.vyaw > 0.0f,
@@ -239,17 +603,15 @@ int main() {
                                 observation(-30.0f, 30.0f));
     check(reacquired.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
               command.vy == 0.0f && command.vyaw > 0.0f && command.vz > 0.0f,
-          "两类观测反复切换时重新检出的气球当帧接管中心控制");
+          "两类观测切换时重新检出的框口接管中心控制");
     const float tolerance = config.armor.center_tolerance_px;
     command = reacquired.update(fc, recovery_guide, timeAt(reacquire_time + 0.20),
                                 observation(tolerance + 0.01f, 0.0f));
     check(reacquired.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
-              command.vy == 0.0f && command.vyaw < 0.0f && command.vz == 0.0f,
+              command.vy == 0.0f,
           "重新识别后任一方向仍超出中心区域时继续调整");
-    command = reacquired.update(fc, recovery_guide, timeAt(reacquire_time + 0.25),
-                                observation(tolerance, -tolerance));
-    check(reacquired.state() == FlightState::FlyForward && command.vx < 0.0f,
-          "恢复识别后当前单帧中心处于容差边界即开始前飞");
+    confirmCenter(reacquired, fc, recovery_guide, observation(tolerance, -tolerance),
+                  reacquire_time + 0.20);
 
     FlightStateMachine guide_timeout(config);
     const double guide_timeout_started = enterArmor(guide_timeout, fc, config, 60.0);
@@ -275,8 +637,10 @@ int main() {
         FcState navigation = fc;
         if (missing_heading) navigation.heading_valid = false;
         else navigation.local_position_valid = false;
-        command = invalid_navigation.update(navigation, recovery_guide, timeAt(navigation_started + 0.10),
-                                            observation(0.0f, 0.0f));
+        for (int frame = 2; frame <= 20 && invalid_navigation.state() == FlightState::ArmorAlign; ++frame)
+            command = invalid_navigation.update(navigation, recovery_guide,
+                                                timeAt(navigation_started + frame * 0.05),
+                                                observation(0.0f, 0.0f));
         check(invalid_navigation.state() == FlightState::Failsafe && stopped(command),
               "恢复后的中心帧仍要求有效本地位置和航向才能前飞");
     }
@@ -293,12 +657,13 @@ int main() {
     FlightStateMachine timeout(config);
     enterArmor(timeout, fc, config, 30.0);
     for (int i = 0; i <= 260 && timeout.state() == FlightState::ArmorAlign; ++i)
-        command = timeout.update(fc, {}, timeAt(30.5 + i * 0.05), observation(30.0f, -30.0f));
+        command = timeout.update(fc, recovery_guide, timeAt(30.5 + i * 0.05),
+                                  observation(30.0f, -30.0f));
     check(timeout.state() == FlightState::Land && stopped(command), "调整总超时进入降落保护");
     FlightStateMachine invalid_fc(config);
     enterArmor(invalid_fc, fc, config, 50.0);
     fc.optical_flow_distance_valid = false;
     command = invalid_fc.update(fc, {}, timeAt(51.1), observation(0.0f, 0.0f));
     check(invalid_fc.state() == FlightState::Failsafe && stopped(command), "光流失效时中心帧立即停止");
-    std::cout << "通过：二维中心观测、偏航升降、单帧完成、目标丢失与运动保护\n";
+    std::cout << "通过：二维中心观测、运动预测与短窗口确认、目标丢失及运动保护\n";
 }

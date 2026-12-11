@@ -134,18 +134,18 @@ int main() {
     FlightStateMachine sm(config);
     sm.update(fc, target, time(0));
     check(sm.state() == FlightState::Track, "enter Track");
-    target.z_m = config.target_distance_m;
-    for (int i = 0; i < 20 && sm.state() == FlightState::Track; ++i)
-        sm.update(fc, target, time(0.1 + i * 0.05), visible_armor);
-    check(sm.state() == FlightState::ArmorAlign,
-          "正面距离到位且可见 Armor 后进入中心调整");
-    check(sm.diagnostics().armor_switch_distance_reached,
-          "记录 Armor 切换条件");
-    auto command = sm.update(fc, VisionTarget{}, time(1.2));
+    target.z_m = config.target_distance_m + 0.5f;
+    auto command = sm.update(fc, target, time(0.1), visible_armor);
+    check(sm.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
+              command.vy == 0.0f && command.vz < 0.0f,
+          "远处可见 Armor 且轴比达标时立即调整框口中心");
+    check(!sm.diagnostics().armor_switch_distance_reached,
+          "提前接管时保留实际距离条件");
+    command = sm.update(fc, VisionTarget{}, time(1.2));
     check(sm.state() == FlightState::ArmorAlign && command.vx == 0 && command.vy == 0 &&
               command.vz == 0 && command.vyaw == 0,
           "Armor 调整等待识别时保持停止");
-    std::cout << "PASS: 引导灯进入接近距离后直接切换 Armor 调整\n";
+    std::cout << "PASS: 可见框口正面达标后立即进入 Armor 调整\n";
 
     sm.reset();
     target.z_m = config.target_distance_m + 0.01f;
@@ -165,7 +165,7 @@ int main() {
     for (int i = 0; i < 80 && sm.state() == FlightState::Track; ++i)
         sm.update(fc, target, time(10.25 + i * 0.05), visible_armor);
     check(sm.state() == FlightState::ArmorAlign, "引导灯大致正对后通过可见 Armor 接管中心控制");
-    std::cout << "PASS: 切换同时检查距离、轴比和 Armor 可见性\n";
+    std::cout << "PASS: 通过引导灯轴比与 Armor 可见性判断接管条件\n";
 
     sm.reset();
     target = {true, 0.2f, 0.1f, 1.0f};

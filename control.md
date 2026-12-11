@@ -7,15 +7,20 @@ flowchart LR
     TAKEOFF -->|达到起飞高度，发现引导灯| TRACK
     TAKEOFF -->|达到起飞高度，等待引导灯| SEARCH
     SEARCH -->|识别引导灯| TRACK
-    TRACK -->|引导灯距离与正面观察满足要求且Armor可见| ARMOR_ALIGN
+    SEARCH -->|Armor可见且已大致正对| ARMOR_ALIGN
+    TRACK -->|Armor可见且已大致正对| ARMOR_ALIGN
     TRACK -->|目标丢失超时| SEARCH
-    ARMOR_ALIGN -->|当前有效Armor原始中心进入容差| FLY_FORWARD
-    ARMOR_ALIGN -->|气球丢失且引导灯有效时修正位置和高度| ARMOR_ALIGN
-    FLY_FORWARD -->|前飞时间达到配置值| FLY_BACKWARD
+    ARMOR_ALIGN -->|当前中心与预测运动满足短窗口确认| FLY_FORWARD
+    ARMOR_ALIGN -->|框口丢失且引导灯有效时修正位置和高度| ARMOR_ALIGN
+    ARMOR_ALIGN -->|正面依据明确不达标| TRACK
+    FLY_FORWARD -->|面积确认前丢失框口| ARMOR_ALIGN
+    FLY_FORWARD -->|面积确认前正面依据不达标| TRACK
+    FLY_FORWARD -->|面积持续增大达到门槛后计时结束| FLY_BACKWARD
     FLY_BACKWARD -->|实测后退距离满足要求或后退超时| LAND
     LAND -->|光流达到停桨高度| FINISHED
     SEARCH -->|搜索超时| LAND
     ARMOR_ALIGN -->|两种视觉参考同时丢失超时或调整总超时| LAND
+    FLY_FORWARD -->|面积确认前调整总超时| LAND
 ```
 
 各状态持续检查飞控心跳及光流距离有效性，失效进入 `FAILSAFE`。前飞与后退额外检查本地位置和航向，任一无效时立即发送零速度并进入 `FAILSAFE`。
@@ -37,13 +42,13 @@ flowchart LR
 
 `TAKEOFF` 优先完成 `flight_height_m` 高度目标，容差使用 `height_tolerance_m`。起飞过程中即使发现引导灯，也继续完成起飞高度。达到高度后，有有效引导灯则进入 `TRACK`，其余情况进入 `SEARCH`。
 
-`SEARCH` 按配置偏航速度搜索目标，并根据高度误差发送 `vertical_speed_mps` 限定的升降速度。高度优先使用有效的飞控相对高度，其余情况使用有效光流距离。搜索达到 `search_timeout_seconds` 后进入 `LAND`。
+`SEARCH` 同时检测框口和引导灯。框口有效且已大致正对时直接进入 `ARMOR_ALIGN`；方向尚未确认时保持框口中心，发现引导灯后进入 `TRACK` 修正。没有框口时按配置旋转并修正搜索高度，搜索超时进入降落。
 
 ## 引导灯接近
 
-引导灯目标像素为 `(image_width / 2, image_height * (0.5 + light_target_y_offset_ratio))`。当前下移比例为 `0.40`，目标像素为 `(160,162)`，为上方 Armor 留出画面空间。允许比例为 `0..0.40`。相机内参根据实际处理尺寸缩放，目标像素与检测中心均通过 OpenCV 去畸变，得到相机坐标射线。控制误差为目标三维位置减去目标射线乘以当前深度。
+引导灯目标像素为 `(image_width / 2, image_height * (0.5 + light_target_y_offset_ratio))`。当前下移比例为 `0.35`，目标像素为 `(160,153)`，为上方框口留出画面空间。比例允许任意有限数值，负值表示向上偏移。相机内参根据实际处理尺寸缩放，目标像素与检测中心均通过 OpenCV 去畸变，得到相机坐标射线。控制误差为目标三维位置减去目标射线乘以当前深度。
 
-`TRACK` 同时计算前后、左右、上下与偏航速度。距离控制使用比例项、距离变化阻尼及到位积分项，水平位置控制使用滤波、方向滞回、阻尼及积分项。当前帧有有效气球灯条观测时，高度优先跟随其垂直中心误差，复用 Armor 的 EMA、垂直增益和速度上限，垂直中心进入 `center_tolerance_px` 后输出零升降速度。当前帧没有有效气球观测时，高度使用引导灯下移目标射线的误差和接近补偿。引导灯的位置容差由 `center_tolerance_px`、当前深度和焦距计算。距离误差进入 `distance_tolerance_m` 后停止径向距离修正，圆周切向运动与水平居中补偿仍按几何关系计算。
+`TRACK` 没有框口时通过引导灯粗接近，距离控制使用比例、阻尼和积分，水平位置使用滤波、方向滞回、阻尼和积分。框口出现后立即判断正面：已经达标时进入中心调整，距离尚远也可以转换；未达标时以最终轴比要求继续圆周修正，暂停径向前进，距离过近时仍允许后退。Armor yaw 输入圆周居中反馈，高度持续采用框口反馈。引导灯缺失且灯条方向未知时原地居中，等待有效正面依据。
 
 椭圆轴比要求随距离从 `front_observe_far_ellipse_ratio` 提高到 `track_min_ellipse_ratio`。轴比不足时进行圆周观察。`shape_probe_angular_speed_radps` 设置圆周角速度，单位弧度/秒，配置位置在 `front_stable_seconds` 后、轴比趋势参数前。当前设定为 `0.50`。
 
@@ -57,7 +62,7 @@ yaw_feedforward = -d * omega
 
 目标位于相机水平光轴上时，切向平移表现为横向速度 `R * omega`，圆周 yaw 前馈为反向的同一角速度。目标偏离光轴时，前后与横向分量共同形成切向速度。
 
-水平位置修正换算为视线角速度反馈。偏航上限扣除该反馈需要的余量后，再与前后、横向速度上限共同限制有效圆周角速度。前后切向分量受 `min(forward_speed_mps, front_observe_forward_speed_mps)` 限制，横向切向分量受 `lateral_speed_mps` 限制。
+框口有效而尚未正对时，圆周居中反馈使用 Armor yaw，中心偏差不关闭圆周；其余情况将引导灯水平位置修正换算为视线角速度反馈。偏航上限扣除居中反馈所需余量后，再与平移上限共同限制有效圆周角速度。前后切向分量受 `min(forward_speed_mps, front_observe_forward_speed_mps)` 限制，横向切向分量受 `lateral_speed_mps` 限制。
 
 径向接近与圆周切向运动叠加，径向分量按剩余平移速度余量整体缩放，保持切向速度和圆周 yaw 的对应关系。叠加后的平移满足 `(z_m * vy - x_m * vx) / R² = d * omega`，与圆周 yaw 前馈相加为零；水平视线变化由居中反馈控制。圆周方向反转时，前后、横向切向分量及 yaw 前馈同时反转。居中反馈用尽偏航余量时暂停圆周与轴比方向比较，恢复圆周运动后重新建立比较基准。
 
@@ -67,27 +72,37 @@ yaw_feedforward = -d * omega
 
 轴比连续满足对应距离的要求达到 `front_stable_seconds` 后，完成正面观察。轴比不足时立即重新启动修正，位置偏移由原有位置控制持续修正。
 
-切换 `ARMOR_ALIGN` 需要当前引导灯有效、距离处于 `target_distance_m ± distance_tolerance_m`、正面观察已通过、当前轴比和窗口平均轴比均达到 `track_min_ellipse_ratio`，并且当前 Armor 二维观测有效。当前距离为 `0.40±0.10` 米，轴比下限为 `0.87`，形状稳定时间为 `0.15` 秒。引导灯中心由位置反馈持续调整；切换判定使用距离、轴比、正面观察状态和当前 Armor 可见性。满足条件的当帧立即运行 Armor 中心控制。短暂丢失的历史引导灯观测只参与 `target_loss_hold_seconds` 内的位置保持。
+切换 `ARMOR_ALIGN` 需要当前框口有效，并且引导灯当前轴比或可靠灯条的正面评分达到 `track_min_ellipse_ratio`，当前门槛为 `0.87`。固定接近距离、距离容差、平均轴比和粗接近的稳定时间均不阻止这个提前转换。没有框口时继续保留原有引导灯粗接近流程。
+
+灯条正面评分使用去畸变的四端点估计平面两个消失方向，叉积得到法向，再计算法向与框中心视线的夹角余弦。两条灯条均需长度至少 12 像素、长宽比至少 2；所有端点各变化一个像素的组合都需保持有效几何，得到评分下限和上限。下限达到门槛即可确认正面，上限明确低于门槛才作为不正的证据；跨越门槛的区间保留为不确定。整个计算不使用 PnP 或框的物理尺寸。
+
+正面证明绑定连续同一框的观测和世界水平视线 `heading + bearing_error_rad`。门槛附近允许最多 `min(0.02, 0.1 * threshold)` 的回落；来源暂时不可用时，连续观测与剩余角度余量继续约束证明。观测中断超过 `4 / send_rate_hz`、世界视线变化过大或新证据明确不正时清除；中心调整及计时前接近阶段退回 `TRACK` 修正。缺少可靠证据的初次框口不能直接进入前飞。
 
 ## Armor 二维中心控制
 
-`TRACK` 每帧同时检测引导灯与 Armor，使状态机可以使用当前图像中的 Armor 观测完成切换。检测器提取灯条四个端点，检查配对形状和四边形有效性，以两根灯条中心的中点作为 Armor 图像中心，等价于四个端点的均值。
+Armor 表示两侧安装灯条的穿越框。`TRACK` 每帧同时检测引导灯与框口，使用当前框口观测完成切换。检测器提取灯条四个端点，检查配对形状和四边形有效性。中心采用去畸变后四角的对角线交点，再投影回原图得到像素偏差，无需 PnP。`ArmorTracker` 根据前一框的中心、四角和面积连续性保持识别，丢失时不输出历史结果，间隔超过 `4 / send_rate_hz` 后重新选择目标。
 
-目标像素为 `(160,90)`。检测中心与目标中心通过缩放后的相机内参及畸变系数转换成去畸变射线，再计算水平、垂直方向的角误差。气球观测有效且中心尚未到位时，水平角误差用于 yaw 负反馈，垂直角误差用于升降反馈，此时 `vx=vy=0`。两个速度分别受 `yaw_max_radps` 和 `vertical_speed_mps` 限制。
+目标像素为 `(160,90)`。框中心与目标中心通过缩放后的相机内参及畸变系数转换成去畸变射线，再计算水平、垂直方向的角误差。`ARMOR_ALIGN` 中水平角误差用于 yaw 负反馈，垂直角误差用于升降反馈，此时 `vx=vy=0`。两个速度分别受 `yaw_max_radps` 和 `vertical_speed_mps` 限制。
 
-中心反馈采用 `armor_center_filter_seconds` 指定时间常数的 EMA，当前为 `0.10` 秒。反馈采样间隔限制为 `4 / send_rate_hz`，超出后以当前观测重新初始化滤波。单个方向进入像素容差后，该方向停止修正；越过目标中心时采用当前误差方向。
+中心位置反馈采用 `armor_center_filter_seconds` 指定时间常数的 EMA，当前为 `0.05` 秒。最近至多四个连续有效观测按实际时间戳进行最小二乘估计，得到中心像素和视线角误差的移动速度。每个方向的修正包含位置项和 `armor_response_seconds` 乘以角误差变化速度的制动项，位置进入容差后继续保留速度反馈。`armor_response_seconds` 当前为 `0.20` 秒，缺少该配置项时使用 `0.15` 秒。
 
-当前有效二维 `ArmorTarget` 的原始中心误差满足 `abs(error_x_px) <= center_tolerance_px` 且 `abs(error_y_px) <= center_tolerance_px` 时，该帧标记 `centered` 和 `complete`，状态机立即进入 `FLY_FORWARD` 并输出前飞指令。当前容差为 5 像素，到位区域包含 `x=155..165、y=85..95` 的边界。
+至少取得三个连续有效观测后，才判断运动是否满足切换条件。每个方向都要求当前原始中心偏差和预测偏差 `e + armor_response_seconds * velocity` 在 `center_tolerance_px` 内，且响应时间内的预测移动量不超过半个容差，即 `abs(velocity) * armor_response_seconds <= 0.5 * center_tolerance_px`。当前容差为 10 像素，位置区域包含 `x=150..170、y=80..100` 的边界。
 
-`ARMOR_ALIGN` 每帧检测两种视觉参考。气球不可见而引导灯有效时，使用共用的引导灯控制函数修正前后、横向、升降和 yaw，并保持当前状态。引导灯的高度目标使用配置的下移位置。恢复引导灯控制时重新建立其滤波和积分历史，重新识别气球后从当前中心建立气球反馈。两种参考同时不可见时输出零速度，连续达到 `armor_loss_timeout_seconds`（当前 2 秒）后进入 `LAND`。整个阶段仍受 `armor_align_timeout_seconds`（当前 12 秒）约束，视觉来源切换不会重新开始该计时。
+最近四次确认至少三次通过，且最新一次通过时设置 `complete` 并进入 `FLY_FORWARD`。20 Hz 下，首帧静止居中后最早在第五帧完成，约 `0.20` 秒。重复时间戳不会增加确认次数。观测丢失、时间倒退、相邻观测间隔超过 `4 / send_rate_hz`，或中心跳变超过四倍容差时，速度估计和确认历史重新建立。
+
+`ARMOR_ALIGN` 每帧检测两种视觉参考，当前框口的正面依据不成立时回到 `TRACK`。框口不可见而引导灯有效时，使用共用引导灯控制函数修正位置、升降和 yaw；恢复识别后继续中心反馈。两种参考同时不可见时输出零速度，连续达到 `armor_loss_timeout_seconds` 后降落。首次中心调整开始后的搜索、正面修正、居中及视觉接近共用 `armor_align_timeout_seconds` 总期限，阶段切换不会重新计时。
 
 ## 前飞、后退与降落
 
-`advance_speed_mps` 指定前飞速度及后退速度上限，当前为 `0.20` 米/秒；`advance_duration_seconds` 指定前飞时间，当前为 `1.0` 秒；`retreat_distance_m` 指定从后退开始位置计算的后退距离，当前为 `0.40` 米。三项必须为正值，运动速度不得超过 `forward_speed_mps`。
+`advance_speed_mps` 指定前飞目标速度及后退速度上限，当前为 `1.0` 米/秒，必须大于零；当前前后输出受 `forward_speed_mps=0.60` 限制。`armor_pass_area_ratio` 指定框口面积占整幅图像的比例门槛，当前为 `0.18`。`advance_duration_seconds` 指定面积条件通过后的穿越时间，当前为 `0.5` 秒；零值表示面积条件满足后立即后退。`retreat_distance_m` 指定从后退开始位置计算的后退距离，当前为 `0.40` 米；零值跳过后退。
 
-进入前飞时记录本地 NED 位置、高度及航向。平移速度先在固定航向的直线路径中计算，再转换到当前机体方向；偏航反馈保持进入时的航向，横向与垂直反馈保持路径和高度。平移速度共同限幅，视觉观测不再参与这两个状态的运动控制。前飞时间使用单调时钟，到期当帧记录后退起点并进入 `FLY_BACKWARD`。
+进入前飞时以 `armor_response_seconds` 为起步加速时间。面积条件通过前持续检测框口和引导灯，检查正面并修正中心；偏差较大时降低前进速度，达到两倍容差时停止前进。框口丢失先返回 `ARMOR_ALIGN`，明确不正则返回 `TRACK` 修正。
 
-后退完成距离为本地位置相对后退起点的位移，在原航向反方向上的投影。接近目标时按每秒 `0.55` 的比例增益减速，速度上限复用 `advance_speed_mps`。剩余距离进入 `tolerance = min(distance_tolerance_m, 0.10 * retreat_distance_m)` 后发送零速度并进入 `LAND`。后退超时由匀速行程和比例减速时间共同计算：`max(5秒, 2 * (retreat_distance_m / advance_speed_mps + ln(retreat_distance_m / tolerance) / 0.55))`。达到超时时间后进入 `LAND`，遥测同时标记超时。
+面积采用两根灯条围成四边形的像素面积除以整幅图像面积。连续段保留首帧及最近三帧，至少有两次增长、相对首帧总增长不少于 2%、允许回落不超过 3%，并且本地位置沿首帧航向实际前进超过 5 毫米；慢速运动可以连续累积。面积达到门槛且中心短窗口确认通过后，记录当前航向、高度与路径，锁存计时起点。重复时间戳、观测中断、面积突跳均不能重复确认。`armor_pass_area_ratio=0` 取消大小门槛，连续增长与实际前进要求继续执行。
+
+面积条件通过后只锁存计时起点，完整框仍可见时继续视觉 yaw 和升降，并同步更新航向、高度与水平路径参考。暂时漏检时使用导航保持，未超过 `4 / send_rate_hz` 可以重新使用同一框；超过该间隔后固定参考并停止重新选择背景框。正常出画不重启计时或返回引导灯。计时结束当帧，视觉仍活跃时捕获当前参考，再记录后退起点并进入 `FLY_BACKWARD`；已经固定导航时保留原路径。
+
+后退完成距离为本地位置相对后退起点的位移，在原航向反方向上的投影。接近目标时按每秒 `0.55` 的比例增益减速，有效速度上限为 `min(advance_speed_mps, forward_speed_mps)`。剩余距离进入 `tolerance = min(distance_tolerance_m, 0.10 * retreat_distance_m)` 后发送零速度并进入 `LAND`。后退距离或有效速度上限为零时直接进入 `LAND`。正距离及正速度情况下，后退超时由匀速行程和比例减速时间共同计算：`max(5秒, 2 * (retreat_distance_m / effective_speed + ln(retreat_distance_m / tolerance) / 0.55))`。达到超时时间后进入 `LAND`，遥测同时标记超时。
 
 前飞和后退期间，位置变化超出配置平移速度所允许的两倍位移，加上两倍距离容差时进入 `FAILSAFE`；计算采用位置实际变化之间的时间，并将时间上限限制为 `4 / send_rate_hz`，避免长时间位置不变扩大跳变许可。时间倒退同样进入 `FAILSAFE`。指令的时间切换精度受实际控制循环周期限制。
 
@@ -95,7 +110,7 @@ yaw_feedforward = -d * omega
 
 ## 配置与验证
 
-正式程序与 `main_test` 共用 `state_machine.cpp` 中的配置读取函数读取三个配置文件，参数缺失、类型错误或范围无效会在初始化硬件前终止启动。轴比趋势判断及目标射线换算也集中在 `state_machine.hpp/.cpp`。主控制循环、MAVLink 发送频率及录像帧率使用 `send_rate_hz`。
+正式程序与 `main_test` 共用 `state_machine.cpp` 中的配置读取函数读取三个配置文件，参数缺失、类型错误或计算定义无效会在初始化硬件前终止启动。调试参数没有经验上限，各类超时、速度和观察距离之间独立配置。时间、距离和速度大小允许非负有限数值；`advance_speed_mps`、`distance_tolerance_m` 和 `light_diameter_m` 必须大于零。`armor_center_filter_seconds=0` 直接使用当前观测；`armor_response_seconds=0` 关闭预测、速度制动与起步渐变，中心短窗口确认继续执行。远距离参考点不大于目标距离时，始终使用近距离轴比要求；轴比要求为零时关闭相应门槛。识别阈值保留有限性、非负几何量和上下限顺序，HSV 与二值化整数阈值允许超出像素域。主控制循环、MAVLink 发送频率及录像帧率使用 `send_rate_hz`，其正整数值必须能够表示非零微秒周期；串口波特率及 MAVLink 标识保留协议支持范围。
 
 启动时请求 `OPTICAL_FLOW_RAD`、`LOCAL_POSITION_NED` 与 `ATTITUDE`，并要求心跳、光流、本地位置及航向连续有效达到预检时间。航向使用 `ATTITUDE.yaw`，本地运动控制无需全局 GPS 位置；`GLOBAL_POSITION_INT` 仅在有效时提供相对高度。本地位置有效期为 `500` 毫秒，航向有效期为 `1` 秒；预检总等待上限为 `preflight_stable_seconds + message_timeout_ms / 1000` 秒，超时或串口通信停止时结束启动。预检完成后才能切换 Offboard 并解锁。
 
