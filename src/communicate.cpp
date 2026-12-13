@@ -598,6 +598,9 @@ void Communicate::consumeBytes(const uint8_t* data, size_t size) {
 
 void Communicate::workerLoop() {
     const auto period = std::chrono::microseconds(1000000 / config_.send_rate_hz);
+    // 视觉循环中断时限制旧速度指令的持续时间，飞控命令应答仍使用配置超时。
+    const auto setpoint_timeout = std::min<Clock::duration>(
+        4 * period, std::chrono::milliseconds(config_.command_timeout_ms));
     auto next_tx = std::chrono::steady_clock::now();
     while (running_.load() && !stopRequested()) {
         pollfd descriptor{fd_, POLLIN, 0};
@@ -632,7 +635,7 @@ void Communicate::workerLoop() {
             FcCommand command{};
             {
                 std::lock_guard<std::mutex> lock(command_mutex_);
-                if (isFresh(command_received_at_, now, std::chrono::milliseconds(config_.command_timeout_ms))) {
+                if (isFresh(command_received_at_, now, setpoint_timeout)) {
                     command = latest_command_;
                 }
             }

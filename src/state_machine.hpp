@@ -42,7 +42,7 @@ public:
     void reset();
     void pause();
     int direction() const { return direction_; }
-    int update(float ratio, Clock::time_point now, bool active);
+    int update(float ratio, Clock::time_point now, bool active, int suggested_direction = 0);
 
 private:
     float interval_seconds_;
@@ -50,14 +50,21 @@ private:
     float max_sample_gap_seconds_;
     Clock::time_point window_started_{};
     Clock::time_point last_sample_{};
+    Clock::time_point last_hint_seen_{};
     double ratio_sum_ = 0.0;
     std::size_t sample_count_ = 0;
     float best_average_ = 0.0f;
     bool baseline_valid_ = false;
     int direction_ = 1;
+    int pending_hint_direction_ = 0;
+    int applied_hint_direction_ = 0;
+    unsigned int hint_confirmations_ = 0;
 };
 
 struct StateMachineConfig {
+    // 飞行控制和圆周运动预览共用的位置增益。
+    static constexpr float kTrackPositionGain = 0.55f;
+
     // 起飞与搜索共同使用的目标高度，单位米。
     float flight_height_m = 1.0f;
     // 搜索阶段目标高度的上下允许误差，单位米。
@@ -94,7 +101,7 @@ struct StateMachineConfig {
     float shape_probe_angular_speed_radps = 0.04f;
     float shape_probe_interval_seconds = 1.0f;
     float shape_probe_min_improvement = 0.02f;
-    // 面积确认后计时穿越，前飞和后退共用平移速度。
+    // 前进与后退共用速度上限，面积确认后按配置时长前飞。
     float advance_speed_mps = 0.10f;
     float advance_duration_seconds = 1.0f;
     float retreat_distance_m = 0.40f;
@@ -102,7 +109,7 @@ struct StateMachineConfig {
 
     ArmorAimConfig armor;
     ArmorAimConfig armorAimConfig() const;
-
+    float guideYawRate(const VisionTarget& target) const;
 };
 
 struct ShapeProbeMotion {
@@ -176,22 +183,20 @@ public:
                      const ArmorTarget& armor = {});
 
 private:
-    void resetTrackingHistory();
+    void resetTrackingHistory(bool reset_probe_direction = true);
     void changeState(FlightState next, std::chrono::steady_clock::time_point now);
     float clamp(float value, float limit) const;
     bool freshAndUsable(const FcState& fc) const;
     FcCommand zeroCommand() const;
     void captureMotionReference(const FcState& fc);
     FcCommand trackGuide(const VisionTarget& target, const ArmorTarget& armor,
-                         std::chrono::steady_clock::time_point now);
+                         std::chrono::steady_clock::time_point now, bool correct_oblique = false);
     FcCommand alignArmor(const FcState& fc, const VisionTarget& guide, const ArmorTarget& armor,
                          std::chrono::steady_clock::time_point now);
     FcCommand moveAlongHeading(const FcState& fc, std::chrono::steady_clock::time_point now,
                                const ArmorTarget& armor = {}, const VisionTarget& guide = {});
     bool passageAreaReady(const FcState& fc, const ArmorTarget& armor,
                           std::chrono::steady_clock::time_point now);
-    void updateFrameFront(const FcState& fc, const VisionTarget& guide, const ArmorTarget& armor,
-                           std::chrono::steady_clock::time_point now);
 
     StateMachineConfig config_;
     ArmorAiming armor_aiming_;
@@ -208,27 +213,27 @@ private:
     float hold_integral_lateral_ = 0.0f;
     int lateral_control_side_ = 0;
     bool front_alignment_complete_ = false;
-    bool guide_recovery_active_ = false;
+    unsigned int single_bar_samples_ = 0;
+    std::chrono::steady_clock::time_point last_single_bar_{};
+    std::chrono::steady_clock::time_point last_frontal_guide_{};
+    bool pair_was_visible_ = false;
+    bool correcting_oblique_ = false;
     bool forward_handoff_complete_ = false;
     bool passage_visual_finished_ = false;
     std::chrono::steady_clock::time_point passage_last_visible_{};
-    bool frame_front_ready_ = false;
-    bool front_proof_valid_ = false;
-    float front_proof_ratio_ = 0.0f;
-    float front_proof_bearing_rad_ = 0.0f;
-    std::chrono::steady_clock::time_point last_armor_observed_{};
     struct PassageSample {
         std::chrono::steady_clock::time_point time;
         float area;
         float x_m;
         float y_m;
         float heading_rad;
+
+        float progress(const FcState& fc) const;
     };
     std::deque<PassageSample> passage_samples_;
+    float passage_peak_area_ = 0.0f;
     std::chrono::steady_clock::time_point passage_started_{};
     std::chrono::steady_clock::time_point frame_alignment_started_{};
-    bool lateral_filter_initialized_ = false;
-    bool distance_filter_initialized_ = false;
     VisionTarget last_target_{};
     float motion_heading_rad_ = 0.0f;
     float motion_origin_x_m_ = 0.0f;

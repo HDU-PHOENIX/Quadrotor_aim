@@ -36,11 +36,13 @@ struct Scenario {
     double seconds = 0.0;
     double forward_started = 0.0;
     double approach_started = 0.0;
-    double align_started = 0.0;
+    double near_started = 0.0;
     float gate_depth_m = 0.40f;
     float gate_area_scale = 0.0f;
     float approach_x_m = 0.0f;
     float approach_y_m = 0.0f;
+    float approach_heading_rad = 0.0f;
+    double yaw_speed = 0.0;
 
     explicit Scenario(StateMachineConfig parameters, float heading = 0.0f, bool commit = true)
         : config(parameters), machine(config) {
@@ -57,10 +59,8 @@ struct Scenario {
         const VisionTarget guide{true, config.guide_ray_x * depth,
                                   config.guide_ray_y * depth, depth, 1.0f};
         command = machine.update(fc, guide, timeAt(seconds));
-        for (int i = 0; i < 100 && machine.state() == FlightState::Track; ++i) {
-            seconds += 0.05;
-            command = machine.update(fc, guide, timeAt(seconds));
-        }
+        update(seconds + 0.05, {}, guide);
+        near_started = seconds;
         check(machine.state() == FlightState::Track, "Armor 尚不可见时保持引导灯跟踪");
         ArmorTarget armor;
         armor.valid = true;
@@ -70,13 +70,9 @@ struct Scenario {
         armor.area_ratio = gate_area_scale / (gate_depth_m * gate_depth_m);
         armor.error_x_px = config.armor.center_tolerance_px + 10.0f;
         armor.bearing_error_rad = 0.10f;
-        for (int i = 0; i < 100 && machine.state() == FlightState::Track; ++i) {
-            seconds += 0.05;
-            command = machine.update(fc, guide, timeAt(seconds), armor);
-        }
+        update(seconds + 0.05, armor, guide);
         check(machine.state() == FlightState::ArmorAlign,
               "引导灯距离和正面观察满足且 Armor 可见时进入调整");
-        align_started = seconds;
         armor.error_x_px = 0.0f;
         armor.bearing_error_rad = 0.0f;
         for (int frame = 0; frame < 20 && machine.state() == FlightState::ArmorAlign; ++frame) {
@@ -90,6 +86,7 @@ struct Scenario {
         approach_started = seconds;
         approach_x_m = fc.local_x_m;
         approach_y_m = fc.local_y_m;
+        approach_heading_rad = fc.heading_rad;
         const float expected_speed = config.armor.response_seconds == 0.0f
             ? -std::min(config.advance_speed_mps, config.max_forward_speed_mps) : 0.0f;
         check(std::abs(command.vx - expected_speed) < 1e-6f,
@@ -103,10 +100,13 @@ struct Scenario {
         return command;
     }
 
+    float forwardDistance() const {
+        return (fc.local_x_m - approach_x_m) * std::cos(approach_heading_rad) +
+               (fc.local_y_m - approach_y_m) * std::sin(approach_heading_rad);
+    }
+
     ArmorTarget projectedGate() const {
-        const float travelled = (fc.local_x_m - approach_x_m) * std::cos(fc.heading_rad) +
-                                 (fc.local_y_m - approach_y_m) * std::sin(fc.heading_rad);
-        const float depth = gate_depth_m - travelled;
+        const float depth = gate_depth_m - forwardDistance();
         check(depth > 0.0f, "面积观测使用相机前方的固定平面");
         ArmorTarget armor;
         armor.valid = true;
@@ -128,29 +128,50 @@ struct Scenario {
         }
         check(machine.passageCommitted(), "实际前进与连续扩大的框面积共同启动穿越计时");
         forward_started = seconds;
-        const FlightState expected = config.advance_duration_seconds == 0.0f
-            ? (config.retreat_distance_m == 0.0f ? FlightState::Land : FlightState::FlyBackward)
-            : FlightState::FlyForward;
-        check(machine.state() == expected, "面积确认后的计时按配置结束并进入后续状态");
+        if (config.advance_duration_seconds > 0.0f)
+            check(machine.state() == FlightState::FlyForward && command.vx < 0.0f,
+                  "面积确认当帧开始计时，持续时间大于零时继续前飞");
     }
 
-    void enterBackward() {
+    // 使用 NED 刚体平移与航向运动方程，并加入 0.15 秒速度响应延迟。
+    void stepMotion(double dt) {
+        const double cosine = std::cos(fc.heading_rad);
+        const double sine = std::sin(fc.heading_rad);
+        const double north = -command.vx * cosine + command.vy * sine;
+        const double east = -command.vx * sine - command.vy * cosine;
+        const double alpha = 1.0 - std::exp(-dt / 0.15);
+        fc.local_vx_mps += static_cast<float>(alpha * (north - fc.local_vx_mps));
+        fc.local_vy_mps += static_cast<float>(alpha * (east - fc.local_vy_mps));
+        fc.local_vz_mps += static_cast<float>(alpha * (command.vz - fc.local_vz_mps));
+        yaw_speed += alpha * (-command.vyaw - yaw_speed);
+        fc.local_x_m += static_cast<float>(fc.local_vx_mps * dt);
+        fc.local_y_m += static_cast<float>(fc.local_vy_mps * dt);
+        fc.local_z_m += static_cast<float>(fc.local_vz_mps * dt);
+        fc.heading_rad += static_cast<float>(yaw_speed * dt);
+        fc.heading_rad = std::fmod(fc.heading_rad + 6.283185307f, 6.283185307f);
+        update(seconds + dt);
+    }
+
+    void finishPassage() {
         update(forward_started + config.advance_duration_seconds);
-        check(machine.state() == FlightState::FlyBackward && command.vx > 0.0f,
-              "前飞到期后当帧进入后退");
+        if (config.retreat_distance_m > 0.0f)
+            check(machine.state() == FlightState::FlyBackward && command.vx > 0.0f,
+                  "面积确认后的前飞计时到期当帧立即开始后退");
+        else
+            check(machine.state() == FlightState::Land && stopped(command),
+                  "后退距离为零时计时到期直接降落");
     }
 };
 
 void checkStateBoundaries(const StateMachineConfig& config) {
     Scenario ramped(config, 0.0f, false);
     const float ramp_interval = config.armor.response_seconds;
+    const float speed_limit = std::min(config.advance_speed_mps, config.max_forward_speed_mps);
     ramped.update(ramped.approach_started + ramp_interval * 0.5, ramped.projectedGate());
-    check(ramped.command.vx < 0.0f &&
-              std::abs(ramped.command.vx) < config.advance_speed_mps,
-          "前飞起步过程中速度平滑增加且保持配置上限");
+    check(std::abs(ramped.command.vx + 0.5f * speed_limit) < 1e-6f,
+          "起步时间过半时前飞速度为有效上限的一半");
     ramped.update(ramped.approach_started + config.armor.response_seconds, ramped.projectedGate());
-    check(std::abs(ramped.command.vx + std::min(config.advance_speed_mps,
-                                               config.max_forward_speed_mps)) < 1e-6f,
+    check(std::abs(ramped.command.vx + speed_limit) < 1e-6f,
           "起步结束后达到全局速度上限允许的前飞速度");
 
     Scenario visual(config, 0.0f, false);
@@ -169,6 +190,53 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     visual.update(visual.approach_started + ramp_interval * 0.5);
     check(visual.machine.state() == FlightState::ArmorAlign && stopped(visual.command),
           "未开始穿越计时前丢失框口时停止前进并恢复识别");
+
+    Scenario single_recovery(config, 0.0f, false);
+    const float recovery_depth = config.target_distance_m + 0.80f;
+    const VisionTarget single_guide{true, 0.0f, config.guide_ray_y * recovery_depth,
+        recovery_depth, config.preferred_ellipse_axis_ratio * 0.70f};
+    ArmorTarget right;
+    right.single_bar_valid = true;
+    right.single_bar_left_ray_x = 0.20f;
+    right.single_bar_right_ray_x = 0.24f;
+    single_recovery.update(single_recovery.seconds + 0.05, right, single_guide);
+    check(single_recovery.machine.state() == FlightState::ArmorAlign &&
+              stopped(single_recovery.command) && !single_recovery.machine.diagnostics().shape_probe_active,
+          "首次丢失完整框口时停止前进并暂停圆周修正");
+    for (int frame = 0; frame < 3; ++frame) {
+        single_recovery.update(single_recovery.seconds + 0.05, right, single_guide);
+        const double radial = single_guide.z_m * single_recovery.command.vx +
+                              single_guide.x_m * single_recovery.command.vy;
+        check(single_recovery.machine.state() == FlightState::ArmorAlign &&
+                  single_recovery.machine.diagnostics().shape_probe_active &&
+                  std::abs(radial) < 1e-6 && !single_recovery.machine.passageCommitted(),
+              "连续丢失完整框口后恢复单灯条圆周修正，距离变大也不重新径向前进");
+    }
+    check(single_recovery.machine.diagnostics().shape_probe_direction == -1 &&
+              single_recovery.command.vy < 0.0f && single_recovery.command.vyaw > 0.0f,
+          "预提交恢复中连续右灯条使实际平移和偏航采用向右圆周方向");
+    const float guide_depth = config.target_distance_m;
+    const VisionTarget recovery_guide{true, config.guide_ray_x * guide_depth,
+        config.guide_ray_y * guide_depth, guide_depth, 1.0f};
+    for (int frame = 0; frame < 12 && single_recovery.machine.state() == FlightState::ArmorAlign; ++frame) {
+        single_recovery.update(single_recovery.seconds + 0.05,
+                               single_recovery.projectedGate(), recovery_guide);
+        check(!single_recovery.machine.diagnostics().shape_probe_active,
+              "恢复完整框口后立刻停止圆周，中心稳定确认只使用当前框口");
+        if (frame < 2)
+            check(single_recovery.machine.state() == FlightState::ArmorAlign,
+                  "预提交恢复后重新积累连续的完整中心观测");
+    }
+    check(single_recovery.machine.state() == FlightState::FlyForward &&
+              !single_recovery.machine.passageCommitted(),
+          "预提交失配恢复后需要再次中心稳定，面积增长条件继续独立检查");
+    single_recovery.update(single_recovery.seconds + 0.05, right, single_guide);
+    check(stopped(single_recovery.command), "完成居中后再次丢失一帧仍暂停圆周");
+    single_recovery.update(single_recovery.seconds + 0.05, right, single_guide);
+    check(single_recovery.machine.state() == FlightState::ArmorAlign &&
+              single_recovery.machine.diagnostics().shape_probe_active &&
+              single_recovery.machine.diagnostics().shape_probe_direction == -1,
+          "再次失配恢复时保留已经确认的圆周方向");
 
     Scenario constant_area(config, 0.0f, false);
     for (int sample = 1; sample <= 20; ++sample)
@@ -192,12 +260,19 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     visible_drift.error_y_px = -config.armor.center_tolerance_px * 1.5f;
     visible_drift.bearing_error_rad = std::atan(visible_drift.error_x_px / 185.0f);
     visible_drift.elevation_error_rad = std::atan(visible_drift.error_y_px / 185.0f);
+    auto approach_drift = visible_drift;
+    approach_drift.area_ratio = ramped.projectedGate().area_ratio;
+    ramped.update(ramped.seconds + 0.05, approach_drift);
+    check(ramped.machine.state() == FlightState::FlyForward && !ramped.machine.passageCommitted() &&
+              std::abs(ramped.command.vx + 0.5f * speed_limit) < 1e-6f,
+          "面积确认前偏差达到容差的 1.5 倍时前飞速度减至有效上限的一半");
     const double committed_at = continued.forward_started;
     continued.update(committed_at + 0.05, visible_drift);
-    check(continued.machine.state() == FlightState::FlyForward && continued.command.vx < 0.0f &&
+    check(continued.machine.state() == FlightState::FlyForward && continued.machine.passageCommitted() &&
+              std::abs(continued.command.vx + 0.5f * speed_limit) < 1e-6f &&
               continued.command.vyaw < 0.0f && continued.command.vz < 0.0f &&
               continued.machine.needsArmorObservation(),
-          "穿越计时中框口仍可见时，继续精确修正朝向和高度");
+          "面积确认后偏差达到容差的 1.5 倍时前飞速度减半，并修正朝向和高度");
     continued.update(committed_at + 0.10, visible_drift);
     continued.update(committed_at + 0.15);
     check(continued.machine.state() == FlightState::FlyForward && continued.command.vx < 0.0f &&
@@ -219,9 +294,33 @@ void checkStateBoundaries(const StateMachineConfig& config) {
               !continued.machine.needsArmorObservation() &&
               std::abs(continued.command.vyaw) < 1e-6f && std::abs(continued.command.vz) < 1e-6f,
           "正常出画超过有效间隔后锁定导航，并忽略随后出现的背景候选");
-    continued.enterBackward();
+    continued.finishPassage();
     check(continued.machine.state() == FlightState::FlyBackward,
           "短暂漏检、重获和出画均不重新开始穿越计时");
+
+    Scenario cropped(config);
+    auto partial = visible_drift;
+    partial.area_ratio = cropped.projectedGate().area_ratio * 0.75f;
+    cropped.update(cropped.seconds + 0.05, partial);
+    check(cropped.machine.needsArmorObservation() && cropped.command.vyaw == 0.0f &&
+              cropped.command.vz == 0.0f && cropped.command.vy == 0.0f,
+          "穿越中面积骤减的残缺灯条不会改变航向和高度");
+    cropped.update(cropped.seconds + 0.05, visible_drift);
+    check(cropped.command.vyaw < 0.0f && cropped.command.vz < 0.0f,
+          "在观测有效期内重新识别完整框口时立即恢复修正");
+
+    Scenario committed_single(continued_parameters);
+    committed_single.update(committed_single.forward_started + 0.05, right, single_guide);
+    check(committed_single.machine.state() == FlightState::FlyForward &&
+              !committed_single.machine.diagnostics().shape_probe_active &&
+              committed_single.command.vx < 0.0f && committed_single.machine.needsArmorObservation(),
+          "穿越计时开始后单灯条不会重新启动圆周，短暂失配继续导航前飞");
+    committed_single.update(committed_single.forward_started + config.armor.max_sample_gap_seconds + 0.06,
+                            right, single_guide);
+    check(committed_single.machine.state() == FlightState::FlyForward &&
+              !committed_single.machine.diagnostics().shape_probe_active &&
+              !committed_single.machine.needsArmorObservation(),
+          "穿越计时中的单灯条持续出现仍按完整框口失配处理，超时后保持导航");
 
     Scenario delayed(continued_parameters);
     const double delayed_start = delayed.forward_started;
@@ -241,17 +340,14 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     check(!fixed_navigation.machine.needsArmorObservation(), "框口出画后已经固定导航参考");
     fixed_navigation.fc.heading_rad += 0.04f;
     fixed_navigation.fc.local_z_m += 0.01f;
-    fixed_navigation.enterBackward();
+    fixed_navigation.finishPassage();
     check(fixed_navigation.command.vz != 0.0f && fixed_navigation.command.vyaw != 0.0f,
           "已经固定导航时，进入后退继续恢复原有航向和高度");
 
     auto recovery_config = config;
     recovery_config.armor.timeout_seconds = 2.0f;
     Scenario intermittent(recovery_config, 0.0f, false);
-    const double deadline = intermittent.align_started + recovery_config.armor.timeout_seconds;
-    const float guide_depth = recovery_config.target_distance_m;
-    const VisionTarget recovery_guide{true, recovery_config.guide_ray_x * guide_depth,
-        recovery_config.guide_ray_y * guide_depth, guide_depth, 1.0f};
+    const double deadline = intermittent.near_started + recovery_config.armor.timeout_seconds;
     int recoveries = 0;
     bool guide_recovery = false;
     while (intermittent.seconds < deadline + 0.5 &&
@@ -268,18 +364,18 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     }
     check(recoveries >= 2 && intermittent.machine.state() == FlightState::Land &&
               stopped(intermittent.command) && intermittent.seconds <= deadline + 0.051,
-          "未提交穿越前反复丢失和恢复识别仍遵守首次调整开始的总超时");
+          "穿越前反复丢失和恢复识别仍遵守首次确认近处开始的总超时");
 
     Scenario timed(config);
     auto short_config = config;
-    short_config.advance_duration_seconds = config.armor.response_seconds * 0.5f;
+    short_config.advance_duration_seconds = 0.125f;
     Scenario short_handoff(short_config);
     short_handoff.fc.heading_rad += 0.04f;
     short_handoff.fc.local_z_m += 0.01f;
-    short_handoff.enterBackward();
+    short_handoff.finishPassage();
     check(std::abs(short_handoff.command.vz) < 1e-6f && std::abs(short_handoff.command.vyaw) < 1e-6f &&
               !short_handoff.machine.needsArmorObservation(),
-          "视觉仍有效的计时结束当帧，以当前航向和高度进入后退");
+          "到期当帧失去框口时采用当前航向和高度开始后退");
     timed.update(timed.forward_started + config.advance_duration_seconds - 0.001);
     check(timed.machine.state() == FlightState::FlyForward && timed.command.vx < 0.0f,
           "前飞时间未到时持续前飞");
@@ -289,7 +385,7 @@ void checkStateBoundaries(const StateMachineConfig& config) {
           repeated.vz == before_repeat.vz && repeated.vyaw == before_repeat.vyaw &&
           timed.machine.state() == FlightState::FlyForward,
           "重复时间输入保持前飞状态");
-    timed.enterBackward();
+    timed.finishPassage();
     const double backward_started = timed.seconds;
     timed.update(backward_started + 1.0);
     check(timed.machine.state() == FlightState::FlyBackward &&
@@ -300,9 +396,29 @@ void checkStateBoundaries(const StateMachineConfig& config) {
           timed.machine.diagnostics().retreat_timed_out,
           "位置持续没有变化时按后退超时进入降落");
 
+    Scenario visible(short_config);
+    visible.fc.local_vx_mps = 0.0f;
+    const double expires = visible.forward_started + short_config.advance_duration_seconds;
+    visible.update(expires - 0.001, visible_drift);
+    check(visible.machine.state() == FlightState::FlyForward && visible.command.vx < 0.0f &&
+              visible.command.vyaw < 0.0f && visible.command.vz < 0.0f,
+          "到期前一毫秒仍按偏离中心的框口修正前飞");
+    visible.update(expires, visible_drift);
+    check(visible.machine.state() == FlightState::FlyBackward && visible.command.vx > 0.0f &&
+              visible.command.vy == 0.0f && visible.command.vz == 0.0f && visible.command.vyaw == 0.0f &&
+              !visible.machine.needsArmorObservation(),
+          "确认后位置未变且框口仍可见时，到期当帧退出视觉修正并发出后退指令");
+
+    Scenario delayed_expiry(config);
+    delayed_expiry.update(delayed_expiry.forward_started + config.advance_duration_seconds +
+                          config.armor.timeout_seconds + 0.05);
+    check(delayed_expiry.machine.state() == FlightState::FlyBackward &&
+              delayed_expiry.command.vx > 0.0f && delayed_expiry.machine.diagnostics().retreat_travelled_m == 0.0f,
+          "控制循环跨过计时终点时，首次更新直接后退并记录后退起点");
+
     for (int invalid = 0; invalid < 5; ++invalid) {
         Scenario failure(config);
-        if (invalid % 2) failure.enterBackward();
+        if (invalid % 2) failure.finishPassage();
         if (invalid == 0) failure.fc.local_position_valid = false;
         if (invalid == 1) failure.fc.heading_valid = false;
         if (invalid == 2) failure.fc.local_x_m = std::numeric_limits<float>::quiet_NaN();
@@ -319,14 +435,14 @@ void checkStateBoundaries(const StateMachineConfig& config) {
           "运动状态拒绝早于状态起始时间的更新");
 
     Scenario reset_position(config);
-    reset_position.enterBackward();
+    reset_position.finishPassage();
     reset_position.fc.local_x_m -= 2.0f;
     reset_position.update(reset_position.seconds + 0.05);
     check(reset_position.machine.state() == FlightState::Failsafe && stopped(reset_position.command),
           "本地坐标突然跳变时停止，防止将坐标重置计为后退距离");
 
     Scenario stationary_reset(config);
-    stationary_reset.enterBackward();
+    stationary_reset.finishPassage();
     const double stationary_started = stationary_reset.seconds;
     for (int sample = 1; sample <= 40; ++sample)
         stationary_reset.update(stationary_started + sample * 0.05);
@@ -339,14 +455,12 @@ void checkStateBoundaries(const StateMachineConfig& config) {
           "静止后半米坐标重置不得被计为后退完成距离");
 }
 
-// 使用 NED 刚体平移与航向运动方程，并加入 0.15 秒速度响应延迟。
 void checkMotionModel(StateMachineConfig config, float heading, bool disturb) {
     Scenario scenario(config, heading);
     const double cosine = std::cos(heading), sine = std::sin(heading);
     const double original_x = scenario.fc.local_x_m;
     const double original_y = scenario.fc.local_y_m;
     const double original_z = scenario.fc.local_z_m;
-    double north_speed = 0.0, east_speed = 0.0, down_speed = 0.0, yaw_speed = 0.0;
     double backward_x = 0.0, backward_y = 0.0;
     bool backward_seen = false, disturbance_applied = false;
     double maximum_cross_error = 0.0;
@@ -361,27 +475,8 @@ void checkMotionModel(StateMachineConfig config, float heading, bool disturb) {
             scenario.fc.heading_rad = std::fmod(scenario.fc.heading_rad, 6.283185307f);
             disturbance_applied = true;
         }
-        const double current_cosine = std::cos(scenario.fc.heading_rad);
-        const double current_sine = std::sin(scenario.fc.heading_rad);
-        const double requested_north = -scenario.command.vx * current_cosine +
-                                       scenario.command.vy * current_sine;
-        const double requested_east = -scenario.command.vx * current_sine -
-                                      scenario.command.vy * current_cosine;
-        const double alpha = 1.0 - std::exp(-dt / 0.15);
-        north_speed += alpha * (requested_north - north_speed);
-        east_speed += alpha * (requested_east - east_speed);
-        down_speed += alpha * (scenario.command.vz - down_speed);
-        yaw_speed += alpha * (-scenario.command.vyaw - yaw_speed);
-        scenario.fc.local_x_m += static_cast<float>(north_speed * dt);
-        scenario.fc.local_y_m += static_cast<float>(east_speed * dt);
-        scenario.fc.local_z_m += static_cast<float>(down_speed * dt);
-        scenario.fc.heading_rad += static_cast<float>(yaw_speed * dt);
-        scenario.fc.heading_rad = std::fmod(scenario.fc.heading_rad + 6.283185307f, 6.283185307f);
-        scenario.fc.local_vx_mps = static_cast<float>(north_speed);
-        scenario.fc.local_vy_mps = static_cast<float>(east_speed);
-        scenario.fc.local_vz_mps = static_cast<float>(down_speed);
         const auto previous = scenario.machine.state();
-        scenario.update(scenario.seconds + dt);
+        scenario.stepMotion(dt);
         check(scenario.machine.state() != FlightState::Failsafe,
               "连续运动学反馈保持位置有效");
         check(std::abs(scenario.command.vx) <= config.max_forward_speed_mps + 1e-6f &&
@@ -390,8 +485,10 @@ void checkMotionModel(StateMachineConfig config, float heading, bool disturb) {
               std::abs(scenario.command.vyaw) <= config.max_track_yaw_radps + 1e-6f,
               "航向变化和位置扰动期间各分量保持限速");
         if (previous == FlightState::FlyForward && scenario.machine.state() == FlightState::FlyBackward) {
-            check(scenario.seconds - scenario.forward_started >= config.advance_duration_seconds,
-                  "运动模型中的前飞持续时间达到配置值");
+            const double elapsed = scenario.seconds - scenario.forward_started;
+            check(elapsed + 1e-6 >= config.advance_duration_seconds &&
+                      elapsed - dt < config.advance_duration_seconds && scenario.command.vx > 0.0f,
+                  "控制间隔变化时在首次达到前飞时长的周期开始后退");
             backward_x = scenario.fc.local_x_m;
             backward_y = scenario.fc.local_y_m;
             backward_seen = true;
@@ -502,19 +599,16 @@ void checkConfiguration(const StateMachineConfig& parameters) {
 
     auto skipped = parameters;
     skipped.advance_duration_seconds = 0.0f;
-    Scenario backward_only(skipped);
-    check(backward_only.command.vx > 0.0f &&
-              backward_only.machine.state() == FlightState::FlyBackward,
-          "零前飞时长直接进入后退");
+    Scenario no_wait(skipped);
+    check(no_wait.machine.state() == FlightState::FlyBackward && no_wait.command.vx > 0.0f,
+          "前飞时间为零时在面积确认当帧立即后退");
     skipped.retreat_distance_m = 0.0f;
-    Scenario no_motion(skipped);
-    check(no_motion.machine.state() == FlightState::Land && stopped(no_motion.command),
-          "零前飞时长和零后退距离直接进入降落");
-    skipped.advance_duration_seconds = parameters.advance_duration_seconds;
+    Scenario direct_landing(skipped);
+    check(direct_landing.machine.state() == FlightState::Land && stopped(direct_landing.command),
+          "前飞时间和后退距离都为零时在面积确认当帧直接降落");
+    skipped.advance_duration_seconds = 1.5f;
     Scenario no_retreat(skipped);
-    no_retreat.update(no_retreat.forward_started + skipped.advance_duration_seconds);
-    check(no_retreat.machine.state() == FlightState::Land && stopped(no_retreat.command),
-          "前飞完成后零后退距离直接进入降落");
+    no_retreat.finishPassage();
 }
 
 void checkRuntimeConfiguration() {
@@ -572,7 +666,7 @@ void checkRuntimeConfiguration() {
     check(zero.communication.send_rate_hz == 200 &&
               zero.communication.command_timeout_ms == 6000 &&
               zero.flight.max_forward_speed_mps == 0.0f && zero.flight.retreat_distance_m == 0.0f &&
-              zero.flight.armor_pass_area_ratio == 0.0f &&
+              zero.flight.armor_pass_area_ratio == 0.0f && zero.flight.advance_duration_seconds == 0.0f &&
               std::isfinite(zero.flight.guide_ray_y),
           "真实加载保留零参数与放宽后的通信和目标偏移配置");
     const auto independent = load({

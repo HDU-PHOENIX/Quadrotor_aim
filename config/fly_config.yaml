@@ -30,12 +30,12 @@ search_timeout_seconds: 20.0
 target_loss_hold_seconds: 0.50                                                       
 # 搜索阶段的偏航旋转速度                                                             
 search_yaw_speed_deg_s: 60.0                                                         
-# 尚未取得框口正面依据时的引导灯粗接近距离；框口可见且正面达标可提前进入中心调整。
+# 引导灯粗接近的距离目标；进入目标距离加容差以内或看到可靠灯条后，停止径向前进。
 target_distance_m: 0.40                                                              
 # 引导灯接近位置的距离容差，单位：米
 distance_tolerance_m: 0.1
 # 引导灯目标位置相对画面中心向下偏移的高度比例；0.35 在 320x180 画面对应 (160,153)
-# 比例允许任意有限数值，负值表示向上偏移；TRACK 没有有效 Armor 时使用此位置控制高度。
+# 比例允许任意有限数值，负值表示向上偏移。引导灯跟踪与圆周修正期间使用此高度目标。
 light_target_y_offset_ratio: 0.35
 # 超出 flight_height_m ± height_tolerance_m 时，使用 vertical_speed_mps 的速度大小修正
 # 在误差范围内不发送垂直速度（vz 为 0）                                              
@@ -49,8 +49,8 @@ lateral_speed_mps: 0.30
 vertical_speed_mps: 0.10                                                             
 # 引导灯跟踪及 Armor 调整共用的偏航角速度上限，单位：弧度/秒
 yaw_max_radps: 0.50
-# 大致正面的评分门槛；引导灯采用椭圆轴比，可靠灯条采用框面法向与中心视线的夹角余弦。
-# 任一路达到门槛即可提前进入中心调整，0 表示关闭正面要求。
+# 近处引导灯轴比和框口正面评分的共同门槛，0 表示关闭方向检查。
+# 可靠单灯条可见时继续圆周修正；完整双灯条可见时立即停止圆周并调整框口中心。
 track_min_ellipse_ratio: 0.87
 # 远距离正面观察时椭圆轴比目标下限，接近过程中会逐步提高到 track_min_ellipse_ratio   
 front_observe_far_ellipse_ratio: 0.50                                                
@@ -59,7 +59,7 @@ front_observe_forward_speed_mps: 0.5
 # 正面观察的远距离参考点；从此距离向目标距离接近时插值轴比要求，单位：米。
 # 此距离不大于 target_distance_m 时，始终使用 track_min_ellipse_ratio。
 front_observe_distance_m: 1.8                                                        
-# 引导灯粗接近阶段轴比连续满足要求的时间，单位：秒；框口正面达标时可提前转换。
+# 引导灯粗接近阶段轴比连续满足要求的时间，单位：秒；完整框口可见时立即进入中心调整。
 front_stable_seconds: 0.15                                                           
 # 圆周观察参数
 # 设定圆周角速度，单位：弧度/秒；切向速度为当前水平距离乘以角速度。
@@ -73,7 +73,7 @@ shape_probe_min_improvement: 0.02
 # 引导灯目标像素及 Armor 画面中心共用的水平、垂直允许偏差，单位：像素。
 # 当前中心、短时预测中心和移动速度满足条件，并通过短窗口确认后进入 FLY_FORWARD。
 center_tolerance_px: 10.0
-# 从进入 ARMOR_ALIGN 起居中与视觉接近的总期限，恢复识别不重新计时，单位：秒。
+# 从到达近处、连续确认单灯条或首次看见双灯条起，等待框口、居中和视觉接近的总期限，单位：秒。
 armor_align_timeout_seconds: 12.0
 # ARMOR_ALIGN 中 ARMOR 和引导灯同时连续不可见的最长时间，超时进入降落，单位：秒
 armor_loss_timeout_seconds: 5.0
@@ -83,16 +83,15 @@ armor_center_filter_seconds: 0.05
 # 0 表示关闭预测、速度制动和起步渐变，保留中心位置及短窗口确认。
 armor_response_seconds: 0.20
 
-# Armor 已大致正对时居中并接近，达到面积增长条件后开始穿越计时。
-# 计时期间框口可见就持续修正 yaw 和高度；正常出画后按最后参考继续通过。
+# 大致正对、框口中心稳定且机体余速足够低时开始前飞接近。
+# 框口可见时持续修正横移、yaw 和高度，出画后按最后参考继续通过。
 # 前飞速度及后退速度上限，单位：米/秒，必须大于零；最终指令受各方向速度上限限制。
 advance_speed_mps: 1.0
 # 两根灯条围成的框口面积占整幅图像的比例；达到此值且连续增长、中心稳定时启动计时。
 # 0 表示取消面积大小门槛，仍要求连续增长及实际前进；面积为 1 表示占满整幅画面。
-armor_pass_area_ratio: 0.18
-# 达到面积条件后的穿越持续时间，单位：秒；0 表示条件满足后立即后退。
-# 达到面积条件以前持续视觉修正，最长时间复用 armor_align_timeout_seconds。
-advance_duration_seconds: 0.5
+armor_pass_area_ratio: 1
+# 面积确认后继续前飞的时间，单位：秒。到时立即后退，设为 0 时在确认当帧后退。
+advance_duration_seconds: 1.0
 # 从进入后退时的位置开始，沿原航向反方向后退的距离，单位：米；0 表示跳过后退。
 # 使用 LOCAL_POSITION_NED 实测位移，接近目标时减速，完成后进入 LAND。
 # forward_speed_mps 为 0 时关闭前后运动，进入后退阶段后直接降落。

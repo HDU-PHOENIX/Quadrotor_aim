@@ -12,6 +12,7 @@
 #endif
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -160,41 +161,32 @@ bool readFloat(const cv::FileStorage& file, const char* key, float& value) {
     return std::isfinite(value);
 }
 
-struct ShapeProbeConfig {
-    float target_distance_m = 0.0f;
-    float preferred_ratio = 0.0f;
-    float interval_seconds = 0.0f;
-    float min_improvement = 0.0f;
-    float target_y_offset_ratio = 0.0f;
-    StateMachineConfig motion;
-};
-
-bool loadShapeProbeConfig(ShapeProbeConfig& config) {
+bool loadShapeProbeConfig(RuntimeConfig& config) {
     cv::FileStorage file("config/fly_config.yaml", cv::FileStorage::READ);
     if (!file.isOpened()) {
         std::cerr << "[配置] 无法打开 config/fly_config.yaml。\n";
         return false;
     }
-    const bool ok = readFloat(file, "target_distance_m", config.target_distance_m) &&
-        readFloat(file, "track_min_ellipse_ratio", config.preferred_ratio) &&
-        readFloat(file, "shape_probe_interval_seconds", config.interval_seconds) &&
-        readFloat(file, "shape_probe_min_improvement", config.min_improvement) &&
-        readFloat(file, "shape_probe_angular_speed_radps", config.motion.shape_probe_angular_speed_radps) &&
-        readFloat(file, "light_target_y_offset_ratio", config.target_y_offset_ratio) &&
-        readFloat(file, "lateral_speed_mps", config.motion.max_lateral_speed_mps) &&
-        readFloat(file, "yaw_max_radps", config.motion.max_track_yaw_radps) &&
-        readFloat(file, "forward_speed_mps", config.motion.max_forward_speed_mps) &&
-        readFloat(file, "front_observe_forward_speed_mps", config.motion.front_observe_forward_speed_mps);
-    if (!ok || config.target_distance_m <= 0.0f ||
-        config.preferred_ratio <= 0.0f ||
-        config.preferred_ratio > 1.0f || config.interval_seconds <= 0.0f ||
-        config.min_improvement <= 0.0f || config.min_improvement > 1.0f ||
-        config.motion.shape_probe_angular_speed_radps <= 0.0f ||
-        config.target_y_offset_ratio < 0.0f || config.target_y_offset_ratio > 0.40f ||
-        config.motion.max_lateral_speed_mps <= 0.0f ||
-        config.motion.max_track_yaw_radps <= 0.0f || config.motion.max_forward_speed_mps <= 0.0f ||
-        config.motion.front_observe_forward_speed_mps <= 0.0f ||
-        config.motion.front_observe_forward_speed_mps > config.motion.max_forward_speed_mps) {
+    auto& flight = config.flight;
+    const bool ok = readFloat(file, "target_distance_m", flight.target_distance_m) &&
+        readFloat(file, "track_min_ellipse_ratio", flight.preferred_ellipse_axis_ratio) &&
+        readFloat(file, "shape_probe_interval_seconds", flight.shape_probe_interval_seconds) &&
+        readFloat(file, "shape_probe_min_improvement", flight.shape_probe_min_improvement) &&
+        readFloat(file, "shape_probe_angular_speed_radps", flight.shape_probe_angular_speed_radps) &&
+        readFloat(file, "light_target_y_offset_ratio", config.light_target_y_offset_ratio) &&
+        readFloat(file, "lateral_speed_mps", flight.max_lateral_speed_mps) &&
+        readFloat(file, "yaw_max_radps", flight.max_track_yaw_radps) &&
+        readFloat(file, "forward_speed_mps", flight.max_forward_speed_mps) &&
+        readFloat(file, "front_observe_forward_speed_mps", flight.front_observe_forward_speed_mps);
+    if (!ok || flight.target_distance_m <= 0.0f ||
+        flight.preferred_ellipse_axis_ratio <= 0.0f || flight.preferred_ellipse_axis_ratio > 1.0f ||
+        flight.shape_probe_interval_seconds <= 0.0f ||
+        flight.shape_probe_min_improvement <= 0.0f || flight.shape_probe_min_improvement > 1.0f ||
+        flight.shape_probe_angular_speed_radps <= 0.0f ||
+        config.light_target_y_offset_ratio < 0.0f || config.light_target_y_offset_ratio > 0.40f ||
+        flight.max_lateral_speed_mps <= 0.0f || flight.max_track_yaw_radps <= 0.0f ||
+        flight.max_forward_speed_mps <= 0.0f || flight.front_observe_forward_speed_mps <= 0.0f ||
+        flight.front_observe_forward_speed_mps > flight.max_forward_speed_mps) {
         std::cerr << "[配置] fly_config.yaml 中形状探测参数缺失或无效。\n";
         return false;
     }
@@ -203,47 +195,43 @@ bool loadShapeProbeConfig(ShapeProbeConfig& config) {
 
 class ShapeProbePreview {
 public:
-    ShapeProbePreview(ShapeProbeConfig config, const cv::Mat& camera_matrix,
+    ShapeProbePreview(const RuntimeConfig& config, const cv::Mat& camera_matrix,
                       const cv::Mat& dist_coeffs, cv::Size image_size)
-        : config_(config), trend_(config.interval_seconds, config.min_improvement,
-                                  4.0f / kStreamFps) {
-        vision_.camera_matrix = camera_matrix;
-        vision_.dist_coeffs = dist_coeffs;
+        : config_(config), trend_(config.flight.shape_probe_interval_seconds,
+                                  config.flight.shape_probe_min_improvement, 4.0f / kStreamFps) {
+        config_.camera_matrix = camera_matrix;
+        config_.dist_coeffs = dist_coeffs;
         std::vector<cv::Point2f> reference;
         cv::undistortPoints(std::vector<cv::Point2f>{{image_size.width * 0.5f,
-            image_size.height * (0.5f + config.target_y_offset_ratio)}}, reference,
+            image_size.height * (0.5f + config.light_target_y_offset_ratio)}}, reference,
             camera_matrix, dist_coeffs);
-        config_.motion.guide_ray_x = reference[0].x;
+        config_.flight.guide_ray_x = reference[0].x;
     }
 
     void update(const LightResult& result, std::chrono::steady_clock::time_point now) {
-        target_ = makeVisionTarget(result, vision_);
+        target_ = makeVisionTarget(result, config_);
         motion_ = {};
-        if (!target_.valid || result.ellipse_axis_ratio >= config_.preferred_ratio) {
+        if (!target_.valid || result.ellipse_axis_ratio >= preferredRatio()) {
             trend_.pause();
             return;
         }
         const int orbit_direction = trend_.direction();
-        const float bearing = std::atan2(target_.x_m, target_.z_m) -
-                              std::atan(config_.motion.guide_ray_x);
-        const float center_yaw = -0.15f * bearing;
-        const float distance_error = target_.z_m - config_.target_distance_m;
-        const float shape_scale = std::max(0.25f, std::min(
-            1.0f, target_.ellipse_axis_ratio / config_.preferred_ratio));
-        constexpr float kPositionGain = 0.55f;
-        const float forward_command = -kPositionGain * distance_error;
-        const float vx = std::max(-config_.motion.max_forward_speed_mps,
-            std::min(config_.motion.max_forward_speed_mps, forward_command)) * shape_scale;
-        motion_ = makeShapeProbeMotion(
-            config_.motion, target_, orbit_direction, vx, center_yaw);
+        const auto& flight = config_.flight;
+        const float center_yaw = flight.guideYawRate(target_);
+        const float distance_error = target_.z_m - flight.target_distance_m;
+        const float shape_scale = std::clamp(target_.ellipse_axis_ratio / preferredRatio(), 0.25f, 1.0f);
+        const float forward_command = -StateMachineConfig::kTrackPositionGain * distance_error;
+        const float vx = std::clamp(forward_command, -flight.max_forward_speed_mps,
+                                    flight.max_forward_speed_mps) * shape_scale;
+        motion_ = makeShapeProbeMotion(flight, target_, orbit_direction, vx, center_yaw);
         const int next_direction = trend_.update(
             result.ellipse_axis_ratio, now, motion_.angular_speed_radps > 0.0f);
         if (next_direction != orbit_direction)
-            motion_ = makeShapeProbeMotion(config_.motion, target_, next_direction, vx, center_yaw);
+            motion_ = makeShapeProbeMotion(flight, target_, next_direction, vx, center_yaw);
     }
 
     std::string direction() const {
-        if (target_.valid && target_.ellipse_axis_ratio >= config_.preferred_ratio)
+        if (target_.valid && target_.ellipse_axis_ratio >= preferredRatio())
             return "RATIO OK: no orbit correction";
         if (!target_.valid) return "WAIT: no valid orbit observation";
         char text[160];
@@ -253,11 +241,10 @@ public:
         return text;
     }
 
-    float preferredRatio() const { return config_.preferred_ratio; }
+    float preferredRatio() const { return config_.flight.preferred_ellipse_axis_ratio; }
 
 private:
-    ShapeProbeConfig config_;
-    RuntimeConfig vision_;
+    RuntimeConfig config_;
     VisionTarget target_;
     ShapeProbeMotion motion_;
     AxisRatioProbe trend_;
@@ -345,59 +332,57 @@ bool loadScaledCameraModel(int width, int height, cv::Mat& camera_matrix, cv::Ma
     return cv::checkRange(camera_matrix) && cv::checkRange(dist_coeffs);
 }
 
-void drawArmorOverlay(cv::Mat& frame, const ArmorResult& armor,
-                      const ArmorParams& params, bool draw_text) {
-    if (armor.found && armor.corners.size() == 4) {
-        for (std::size_t i = 0; i < armor.corners.size(); ++i) {
-            cv::line(frame, armor.corners[i], armor.corners[(i + 1) % armor.corners.size()],
-                     cv::Scalar(0, 165, 255), 2, cv::LINE_AA);
-            cv::circle(frame, armor.corners[i], 3, cv::Scalar(255, 255, 0), -1, cv::LINE_AA);
-        }
-        cv::drawMarker(frame, armor.pixel_center, cv::Scalar(0, 0, 255), cv::MARKER_CROSS, 12, 2);
-        if (!draw_text) return;
-        char line[128];
-        std::snprintf(line, sizeof(line), "ARMOR %s CENTER=(%.1f,%.1f)",
-                      params.color.c_str(), armor.pixel_center.x, armor.pixel_center.y);
-        cv::putText(frame, line, cv::Point(8, frame.rows - 30), cv::FONT_HERSHEY_SIMPLEX,
-                    0.42, cv::Scalar(0, 165, 255), 1, cv::LINE_AA);
-    } else {
-        if (!draw_text) return;
-        char line[64];
-        std::snprintf(line, sizeof(line), "ARMOR %s NOT FOUND", params.color.c_str());
-        cv::putText(frame, line, cv::Point(8, frame.rows - 30), cv::FONT_HERSHEY_SIMPLEX,
-                    0.42, cv::Scalar(0, 165, 255), 1, cv::LINE_AA);
-    }
-}
-
-void drawOverlay(cv::Mat& frame, const LightResult& result, double fps,
-                 const ShapeProbePreview& shape_probe, bool draw_text) {
+void drawPreview(const cv::Mat& frame, cv::Mat& preview, const LightResult& light,
+                 const ArmorResult& armor, const ArmorParams& params,
+                 const ShapeProbePreview& shape_probe, double fps, bool show_details) {
+    // 识别使用原始画面，文字只绘制在下方独立区域。
+    cv::copyMakeBorder(frame, preview, 0, show_details ? 92 : 28, 0, 0,
+                       cv::BORDER_CONSTANT, cv::Scalar(30, 23, 18));
+    cv::Mat image = preview.rowRange(0, frame.rows);
+    cv::Mat panel = preview.rowRange(frame.rows, preview.rows);
     const cv::Point center(frame.cols / 2, frame.rows / 2);
-    cv::drawMarker(frame, center, cv::Scalar(255, 255, 0), cv::MARKER_CROSS, 18, 1);
-    if (result.found) {
-        cv::rectangle(frame, result.bounding_box, cv::Scalar(0, 255, 0), 2);
-        cv::drawMarker(frame, result.center, cv::Scalar(0, 0, 255), cv::MARKER_CROSS, 18, 2);
+    cv::drawMarker(image, center, cv::Scalar(255, 255, 0), cv::MARKER_CROSS, 18, 1);
+    if (light.found) {
+        cv::rectangle(image, light.bounding_box, cv::Scalar(0, 255, 0), 2);
+        cv::drawMarker(image, light.center, cv::Scalar(0, 0, 255), cv::MARKER_CROSS, 18, 2);
     }
-    if (!draw_text) return;
-    if (result.found) {
-        cv::putText(frame, "GREEN FOUND", cv::Point(8, 24), cv::FONT_HERSHEY_SIMPLEX,
-                    0.6, cv::Scalar(0, 255, 0), 2);
-        char info[128];
-        std::snprintf(info, sizeof(info), "ratio=%.3f / %.3f  center=(%.0f,%.0f)",
-                      result.ellipse_axis_ratio, shape_probe.preferredRatio(),
-                      result.center.x, result.center.y);
-        cv::putText(frame, info, cv::Point(8, 48), cv::FONT_HERSHEY_SIMPLEX,
-                    0.48, cv::Scalar(255, 255, 0), 1);
+    const bool found = armor.found && armor.corners.size() == 4;
+    if (found) {
+        for (std::size_t i = 0; i < armor.corners.size(); ++i) {
+            cv::line(image, armor.corners[i], armor.corners[(i + 1) % armor.corners.size()],
+                     cv::Scalar(0, 165, 255), 2, cv::LINE_AA);
+            cv::circle(image, armor.corners[i], 3, cv::Scalar(255, 255, 0), -1, cv::LINE_AA);
+        }
+        cv::drawMarker(image, armor.pixel_center, cv::Scalar(0, 0, 255), cv::MARKER_CROSS, 12, 2);
+    }
+
+    const auto row = [&](const std::string& text, int y, double scale, const cv::Scalar& color) {
+        const int width = cv::getTextSize(text, cv::FONT_HERSHEY_SIMPLEX, scale, 1, nullptr).width;
+        if (width > panel.cols - 16) scale *= (panel.cols - 16.0) / width;
+        cv::putText(panel, text, {8, y}, cv::FONT_HERSHEY_SIMPLEX, scale, color, 1, cv::LINE_AA);
+    };
+    const cv::Scalar amber(105, 211, 255), white(247, 242, 234), muted(179, 166, 153);
+    if (found) {
+        const double area = cv::contourArea(armor.corners);
+        const double ratio = area / frame.total();
+        row(cv::format("ARMOR AREA   %.0f px^2   %.2f%%  (%.4f)", area, ratio * 100.0, ratio),
+            19, 0.43, amber);
     } else {
-        cv::putText(frame, "GREEN NOT FOUND", cv::Point(8, 24), cv::FONT_HERSHEY_SIMPLEX,
-                    0.6, cv::Scalar(0, 0, 255), 2);
+        row("ARMOR AREA   --", 19, 0.43, muted);
     }
-    const std::string direction = "SHAPE: " + shape_probe.direction();
-    cv::putText(frame, direction, cv::Point(8, 72), cv::FONT_HERSHEY_SIMPLEX,
-                0.36, cv::Scalar(255, 255, 0), 1);
-    char fps_text[48];
-    std::snprintf(fps_text, sizeof(fps_text), "FPS %.1f", fps);
-    cv::putText(frame, fps_text, cv::Point(8, frame.rows - 10), cv::FONT_HERSHEY_SIMPLEX,
-                0.5, cv::Scalar(255, 255, 0), 1);
+    if (!show_details) return;
+    cv::line(panel, {8, 27}, {panel.cols - 9, 27}, cv::Scalar(72, 61, 51));
+    const std::string armor_center = found
+        ? cv::format("(%.1f,%.1f)", armor.pixel_center.x, armor.pixel_center.y) : "--";
+    row(cv::format("ARMOR %s  %s    FPS %.1f", params.color.c_str(), armor_center.c_str(), fps),
+        44, 0.40, white);
+    if (light.found) {
+        row(cv::format("GREEN  (%.0f,%.0f)   ratio %.3f / %.3f", light.center.x, light.center.y,
+                       light.ellipse_axis_ratio, shape_probe.preferredRatio()), 63, 0.40, cv::Scalar(160, 235, 137));
+    } else {
+        row("GREEN  --", 63, 0.40, muted);
+    }
+    row(shape_probe.direction(), 82, 0.38, white);
 }
 }  // namespace
 
@@ -416,7 +401,7 @@ int main() {
         std::cerr << "[配置] 无法加载 Armor 检测参数或相机标定数据。\n";
         return 2;
     }
-    ShapeProbeConfig shape_config;
+    RuntimeConfig shape_config;
     if (!loadShapeProbeConfig(shape_config)) return 2;
     ShapeProbePreview shape_probe(shape_config, armor_camera_matrix, armor_dist_coeffs,
                                   cv::Size(width, height));
@@ -447,10 +432,10 @@ int main() {
     }
     std::cout << "[测试] 分辨率=" << width << 'x' << height
               << "，引导灯参数来自 camera_config.yaml，Armor 参数来自 armor_config.yaml；"
-              << "文字参数显示=" << (draw_text_overlay ? "开启" : "关闭")
-              << "，识别框始终显示；仅检测并发送预览，不连接飞控。\n";
+              << "附加参数显示=" << (draw_text_overlay ? "开启" : "关闭")
+              << "，识别框和面积栏始终显示，仅发送预览，不连接飞控。\n";
 
-    cv::Mat frame;
+    cv::Mat frame, preview;
     std::vector<std::uint8_t> jpeg;
     std::uint64_t frames = 0, failures = 0;
     auto report_time = std::chrono::steady_clock::now();
@@ -472,11 +457,10 @@ int main() {
         shape_probe.update(result, std::chrono::steady_clock::now());
         const double elapsed = std::chrono::duration<double>(start - last_report).count();
         const double fps = elapsed > 0.0 ? 1.0 / elapsed : 0.0;
-        drawOverlay(frame, result, fps, shape_probe, draw_text_overlay);
-        drawArmorOverlay(frame, armor_result, armor_params, draw_text_overlay);
+        drawPreview(frame, preview, result, armor_result, armor_params, shape_probe, fps, draw_text_overlay);
         last_report = start;
 
-        if (!encodeJpeg(frame, jpeg)) {
+        if (!encodeJpeg(preview, jpeg)) {
             ++failures;
             std::cerr << "[传输] JPEG 编码失败。\n";
         } else {

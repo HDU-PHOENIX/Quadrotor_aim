@@ -138,14 +138,14 @@ int main() {
     auto command = sm.update(fc, target, time(0.1), visible_armor);
     check(sm.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
               command.vy == 0.0f && command.vz < 0.0f,
-          "远处可见 Armor 且轴比达标时立即调整框口中心");
+          "远处完整 Armor 可见时立即停止水平平移并调整框口中心");
     check(!sm.diagnostics().armor_switch_distance_reached,
           "提前接管时保留实际距离条件");
     command = sm.update(fc, VisionTarget{}, time(1.2));
     check(sm.state() == FlightState::ArmorAlign && command.vx == 0 && command.vy == 0 &&
               command.vz == 0 && command.vyaw == 0,
           "Armor 调整等待识别时保持停止");
-    std::cout << "PASS: 可见框口正面达标后立即进入 Armor 调整\n";
+    std::cout << "PASS: 完整框口可见后立即进入 Armor 调整\n";
 
     sm.reset();
     target.z_m = config.target_distance_m + 0.01f;
@@ -154,18 +154,22 @@ int main() {
     target.ellipse_axis_ratio = 0.1f;
     target.x_m = 0.3f;
     target.y_m = 0.3f;
-    sm.update(fc, target, time(10.1), visible_armor);
-    check(sm.state() == FlightState::Track, "Armor 可见但引导灯轴比不足时继续正面调整");
+    command = sm.update(fc, target, time(10.1), visible_armor);
+    check(sm.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy == 0.0f &&
+              command.vz < 0.0f && !sm.diagnostics().shape_probe_active,
+          "完整 Armor 可见时停止圆周并开始居中，引导灯低轴比不覆盖框口控制");
     target.z_m = config.target_distance_m;
-    sm.update(fc, target, time(10.2), visible_armor);
-    check(sm.state() == FlightState::Track, "距离到位后继续修正引导灯位置和观察方向");
+    command = sm.update(fc, target, time(10.2), visible_armor);
+    check(sm.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy == 0.0f &&
+              command.vz < 0.0f && !sm.diagnostics().shape_probe_active,
+          "居中阶段距离变化保持框口高度反馈并停止水平平移");
     target.x_m = 0.08f;
     target.y_m = -0.05f;
     target.ellipse_axis_ratio = 1.0f;
-    for (int i = 0; i < 80 && sm.state() == FlightState::Track; ++i)
+    for (int i = 0; i < 8; ++i)
         sm.update(fc, target, time(10.25 + i * 0.05), visible_armor);
-    check(sm.state() == FlightState::ArmorAlign, "引导灯大致正对后通过可见 Armor 接管中心控制");
-    std::cout << "PASS: 通过引导灯轴比与 Armor 可见性判断接管条件\n";
+    check(sm.state() == FlightState::ArmorAlign, "框口尚未居中时保持中心调整状态");
+    std::cout << "PASS: 完整框口居中阶段的控制来源与水平停止\n";
 
     sm.reset();
     target = {true, 0.2f, 0.1f, 1.0f};

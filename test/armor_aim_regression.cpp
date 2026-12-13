@@ -74,6 +74,27 @@ double confirmCenter(FlightStateMachine& machine, const FcState& fc,
     throw std::runtime_error("低速居中未能在短时窗口内进入前飞");
 }
 
+void checkResidualVelocity(const StateMachineConfig& config, FcState fc, const VisionTarget& guide) {
+    const auto centered = observation(0.0f, 0.0f);
+    // 机头朝东时，NED 北向速度对应机体的横向速度。
+    fc.heading_rad = static_cast<float>(CV_PI * 0.5);
+    for (bool vertical : {false, true}) {
+        FlightStateMachine machine(config);
+        machine.update(fc, guide, timeAt(90.0));
+        float& speed = vertical ? fc.local_vz_mps : fc.local_vx_mps;
+        speed = vertical ? -0.25f : 0.25f;
+        for (int frame = 1; frame <= 8; ++frame) {
+            const auto command = machine.update(fc, guide, timeAt(90.0 + frame * 0.05), centered);
+            check(machine.state() == FlightState::ArmorAlign && command.vx == 0.0f,
+                  "框口中心稳定时，机体仍然快速横移或升降则禁止前飞");
+        }
+        check(machine.diagnostics().armor.centered && machine.diagnostics().armor.motion_settled,
+              "静止框口已经满足图像中心和像素速度要求");
+        speed = 0.0f;
+        confirmCenter(machine, fc, guide, centered, 90.40);
+    }
+}
+
 void checkMotionCompletion(const ArmorAimConfig& config) {
     for (float response : {-0.1f, std::numeric_limits<float>::infinity(),
                             std::numeric_limits<float>::quiet_NaN()}) {
@@ -169,7 +190,7 @@ void checkMotionCompletion(const ArmorAimConfig& config) {
     aiming.update({}, timeAt(7.15));
     aiming.update(observation(0.0f, 0.0f), timeAt(7.20));
     check(!aiming.diagnostics().complete && aiming.diagnostics().confirmation_count == 0,
-          "气球丢失后首次重获需要重新确认");
+          "框口丢失后首次重获需要重新确认");
     for (int frame = 1; frame <= 4; ++frame)
         aiming.update(observation(0.0f, 0.0f), timeAt(7.20 + frame * 0.05));
     check(aiming.diagnostics().complete, "重新建立连续低速观测后可再次完成");
@@ -449,8 +470,81 @@ void checkGateDetectionAndTracking() {
     cv::line(tilted, quad[0], quad[3], color, 5, cv::LINE_AA);
     cv::line(tilted, quad[1], quad[2], color, 5, cv::LINE_AA);
     const auto detected = detectArmor(tilted, params);
-    check(detected.found && cv::norm(detected.pixel_center - expected[0]) < 2.0,
+    check(detected.found && !detected.single_bar_found &&
+              cv::norm(detected.pixel_center - expected[0]) < 2.0,
           "真实灯条图像经生产检测得到透视框口中心");
+
+    const auto single_image = [&](int x, int top = 60, int bottom = 120, int half_width = 3) {
+        cv::Mat image = cv::Mat::zeros(180, 320, CV_8UC3);
+        cv::rectangle(image, cv::Point(x - half_width, top), cv::Point(x + half_width, bottom),
+                        color, cv::FILLED);
+        return image;
+    };
+    cv::Mat ray_camera = cv::Mat::eye(3, 3, CV_64F);
+    ray_camera.at<double>(0, 0) = 185.0;
+    ray_camera.at<double>(1, 1) = 190.0;
+    ray_camera.at<double>(0, 2) = 123.0;
+    ray_camera.at<double>(1, 2) = 74.0;
+    for (int x : {100, 220}) {
+        const auto single = detectArmor(single_image(x), params);
+        const auto target = makeArmorTarget(single, cv::Size(320, 180), ray_camera);
+        check(!single.found && single.single_bar_found && single.corners.empty() &&
+                  !target.valid && !target.front_geometry_valid && target.area_ratio == 0.0f &&
+                  target.single_bar_valid,
+              "左右单灯条只提供遮挡方向线索，完整框口观测保持无效");
+        check(std::abs(target.single_bar_left_ray_x - (x - 3.0f - 123.0f) / 185.0f) < 1e-5f &&
+                  std::abs(target.single_bar_right_ray_x - (x + 3.0f - 123.0f) / 185.0f) < 1e-5f,
+              "单灯条横向范围使用标定主点对应的原始射线");
+    }
+    cv::FileStorage camera("config/camera_config.yaml", cv::FileStorage::READ);
+    cv::Mat calibrated, distortion;
+    check(readScaledCameraMatrix(camera, cv::Size(320, 180), calibrated) &&
+              readDistortionCoefficients(camera, distortion), "单灯条使用实际相机标定");
+    const auto single = detectArmor(single_image(220), params);
+    const auto corrected = makeArmorTarget(single, cv::Size(320, 180), calibrated, distortion);
+    check(corrected.single_bar_valid &&
+              corrected.single_bar_left_ray_x < corrected.single_bar_right_ray_x,
+          "实际畸变标定下输出有限且有序的单灯条射线范围");
+    cv::Mat collinear;
+    cv::bitwise_or(single_image(120, 20, 65), single_image(120, 115, 160), collinear);
+    const auto ambiguous = detectArmor(collinear, params);
+    check(!ambiguous.found && !ambiguous.single_bar_found,
+          "多个未配对灯条不产生唯一灯条方向线索");
+    for (const cv::Mat& low_quality : {single_image(100, 80, 88, 2),
+                                       single_image(100, 80, 95, 5)}) {
+        const auto rejected = detectArmor(low_quality, params);
+        check(!rejected.found && !rejected.single_bar_found,
+              "短小和接近方块的单灯光不提供遮挡方向线索");
+    }
+    for (const cv::Mat& invalid_camera : std::vector<cv::Mat>{cv::Mat(), cv::Mat::eye(2, 2, CV_64F),
+                                                            cv::Mat::zeros(3, 3, CV_64F)})
+        check(!makeArmorTarget(single, cv::Size(320, 180), invalid_camera).single_bar_valid,
+              "单灯条拒绝缺失及无效相机内参");
+    for (int fault = 0; fault < 6; ++fault) {
+        auto invalid = single;
+        if (fault == 0) invalid.single_bar.length = std::numeric_limits<float>::quiet_NaN();
+        if (fault == 1) invalid.single_bar.width = 0.0f;
+        if (fault == 2) invalid.single_bar.top.x = -1.0f;
+        if (fault == 3) invalid.single_bar.rect.center.x = 319.0f;
+        if (fault == 4) invalid.single_bar.rect.angle = std::numeric_limits<float>::infinity();
+        if (fault == 5) invalid.single_bar.rect.size.height = -1.0f;
+        check(!makeArmorTarget(invalid, cv::Size(320, 180), ray_camera).single_bar_valid,
+              "单灯条拒绝非有限、退化以及超出画面的几何数据");
+    }
+    auto complete_with_single = detected;
+    complete_with_single.single_bar_found = true;
+    complete_with_single.single_bar = single.single_bar;
+    const auto complete_target = makeArmorTarget(complete_with_single, cv::Size(320, 180), ray_camera);
+    check(complete_target.valid && !complete_target.single_bar_valid,
+          "完整双灯条结果优先提供框口中心与正面几何");
+
+    ArmorTracker single_tracker;
+    check(single_tracker.detect(single_image(220), params, timeAt(149.0), 0.20f).single_bar_found,
+          "连续检测器输出当前单灯条");
+    const auto no_single = single_tracker.detect(cv::Mat::zeros(180, 320, CV_8UC3), params,
+                                                timeAt(149.30), 0.20f);
+    check(!no_single.found && !no_single.single_bar_found,
+          "单灯条消失及间隔超时后不会输出历史线索");
 
     const cv::Mat initial = gateImage(75, 135, color);
     cv::Mat scene = gateImage(80, 140, color);
@@ -529,6 +623,8 @@ int main() {
     fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
     fc.local_position_valid = fc.heading_valid = true;
     fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+    const VisionTarget front_guide{true, 0.0f, 0.0f, config.target_distance_m, 1.0f};
+    checkResidualVelocity(config, fc, front_guide);
     FlightStateMachine machine(config);
     const double first_alignment = enterArmor(machine, fc, config, 10.0);
     const double first_center_sample = first_alignment + 0.05;
@@ -536,7 +632,7 @@ int main() {
     check(machine.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy == 0.0f &&
               command.vyaw < 0.0f && command.vz < 0.0f,
           "调整状态使用框口二维中心控制 yaw 和升降");
-    const double first_forward = confirmCenter(machine, fc, {}, observation(0.0f, 0.0f),
+    const double first_forward = confirmCenter(machine, fc, front_guide, observation(0.0f, 0.0f),
                                                 first_center_sample);
     check(first_forward <= first_center_sample + 0.5, "低速居中后快速开始前飞");
     command = machine.update(fc, {}, timeAt(first_forward + 0.05), observation(0.0f, 0.0f));
@@ -560,10 +656,16 @@ int main() {
     for (int frame = 1; frame <= recovery_frames; ++frame) {
         last_guide_time = recovery_started + frame * 0.05;
         command = lost.update(fc, recovery_guide, timeAt(last_guide_time));
-        check(lost.state() == FlightState::ArmorAlign && command.vx < 0.0f &&
+        if (frame == 1) {
+            check(lost.state() == FlightState::ArmorAlign && stopped(command),
+                  "框口单帧丢失时暂停运动，等待下一次观测");
+            continue;
+        }
+        check(lost.state() == FlightState::ArmorAlign && command.vx >= 0.0f &&
                   command.vy < 0.0f && command.vz < 0.0f && command.vyaw < 0.0f &&
+                  recovery_guide.z_m * command.vx + recovery_guide.x_m * command.vy >= -1e-6f &&
                   !lost.diagnostics().armor.target_lost,
-              "气球丢失期间用当前引导灯持续修正前后、横向、高度和航向");
+              "框口丢失期间通过当前引导灯修正横向、高度和航向，并保持非负径向速度");
     }
     command = lost.update(fc, {}, timeAt(last_guide_time + 0.05));
     check(lost.state() == FlightState::ArmorAlign && stopped(command),
@@ -587,8 +689,9 @@ int main() {
     const double reacquire_started = enterArmor(reacquired, fc, config, 40.0);
     for (int frame = 1; frame <= recovery_frames; ++frame)
         command = reacquired.update(fc, recovery_guide, timeAt(reacquire_started + frame * 0.05));
-    check(reacquired.state() == FlightState::ArmorAlign && command.vx < 0.0f,
-          "重新识别前通过引导灯恢复位置");
+    check(reacquired.state() == FlightState::ArmorAlign &&
+              recovery_guide.z_m * command.vx + recovery_guide.x_m * command.vy >= -1e-6f,
+          "重新识别前通过引导灯恢复位置并保持停止接近");
     const double reacquire_time = reacquire_started + recovery_frames * 0.05;
     command = reacquired.update(fc, recovery_guide, timeAt(reacquire_time + 0.05),
                                 observation(-30.0f, 30.0f));
@@ -596,9 +699,8 @@ int main() {
               command.vy == 0.0f && command.vyaw > 0.0f && command.vz > 0.0f,
           "框口重新出现当帧优先使用其中心控制 yaw 和升降");
     command = reacquired.update(fc, opposite_guide, timeAt(reacquire_time + 0.10));
-    check(reacquired.state() == FlightState::ArmorAlign && command.vy > 0.0f &&
-              command.vz > 0.0f && command.vyaw > 0.0f,
-          "气球再次丢失时按当前引导灯反馈方向重新控制");
+    check(reacquired.state() == FlightState::ArmorAlign && stopped(command),
+          "重新识别框口后再次单帧丢失时暂停运动");
     command = reacquired.update(fc, recovery_guide, timeAt(reacquire_time + 0.15),
                                 observation(-30.0f, 30.0f));
     check(reacquired.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
@@ -622,7 +724,7 @@ int main() {
                                        timeAt(guide_timeout_started + frame * 0.05));
         check(guide_timeout.state() == FlightState::ArmorAlign &&
                   !guide_timeout.diagnostics().armor.target_lost,
-              "引导灯持续有效时继续恢复气球识别");
+              "引导灯持续有效时继续恢复框口识别");
     }
     command = guide_timeout.update(fc, recovery_guide,
                                    timeAt(guide_timeout_started + config.armor.timeout_seconds + 0.01));

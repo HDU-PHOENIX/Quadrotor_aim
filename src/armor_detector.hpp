@@ -45,6 +45,9 @@ struct ArmorResult {
     cv::Point2f pixel_center{0.0f, 0.0f};
     // 短灯块仍可提供中心，方向证据要求两根清晰细长灯条。
     bool bar_axes_reliable = false;
+    // 唯一可见的可靠灯条单独输出，完整框口仍由 found 表示。
+    bool single_bar_found = false;
+    LightBar single_bar;
 };
 
 bool loadArmorParams(const std::string& path, ArmorParams& params);

@@ -29,6 +29,14 @@ struct ArmorTarget {
     bool front_geometry_valid = false;
     float front_axis_ratio = 0.0f;
     float front_axis_ratio_upper = 1.0f;
+    // 单灯条完整横向范围去畸变后的射线，用于和引导灯判断左右关系。
+    bool single_bar_valid = false;
+    float single_bar_left_ray_x = 0.0f;
+    float single_bar_right_ray_x = 0.0f;
+    // 框口中心相对相机光轴的归一化射线，用于前飞时的平移补偿。
+    cv::Point2f center_ray{};
+    // 同高灯条的透视长度差给出的绕行方向，无法区分时为零。
+    int orbit_hint = 0;
 };
 
 struct ArmorAimDiagnostics {
@@ -61,10 +69,7 @@ public:
     void reset(std::chrono::steady_clock::time_point now);
     FcCommand update(const ArmorTarget& target,
                      std::chrono::steady_clock::time_point now,
-                     bool guide_visible = false);
-    // 跟踪阶段的高度反馈使用同一组滤波参数、增益和速度限制。
-    float trackHeight(const ArmorTarget& target,
-                      std::chrono::steady_clock::time_point now);
+                     bool guide_visible = false, bool flying_forward = false);
     FcCommand trackCenter(const ArmorTarget& target,
                           std::chrono::steady_clock::time_point now);
     const ArmorAimDiagnostics& diagnostics() const { return diagnostics_; }
@@ -83,7 +88,7 @@ private:
 
     bool updateFilter(const ArmorTarget& target, std::chrono::steady_clock::time_point now);
     void clearMotionHistory();
-    FcCommand centerCommand(const ArmorTarget& target) const;
+    FcCommand centerCommand(const ArmorTarget& target, float deadband_px) const;
     ArmorAimConfig config_;
     ArmorAimDiagnostics diagnostics_{};
     std::chrono::steady_clock::time_point started_{};

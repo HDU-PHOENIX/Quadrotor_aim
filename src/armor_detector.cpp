@@ -20,6 +20,10 @@ float normalizedAngle(float angle) {
     return angle;
 }
 
+bool reliableBarAxis(const LightBar& bar) {
+    return bar.length >= 12.0f && bar.width > 0.0f && bar.length / bar.width >= 2.0f;
+}
+
 LightBar makeLightBar(const std::vector<cv::Point>& contour) {
     const cv::RotatedRect rect = cv::minAreaRect(contour);
     cv::Vec4f fitted;
@@ -333,8 +337,7 @@ ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params,
             candidate.corners = {left->top, right->top, right->bottom, left->bottom};
             if (!quadrilateralCenter(candidate.corners, image.size(), candidate.pixel_center)) continue;
             candidate.found = true;
-            candidate.bar_axes_reliable = left->length >= 12.0f && right->length >= 12.0f &&
-                left->length / left->width >= 2.0f && right->length / right->width >= 2.0f;
+            candidate.bar_axes_reliable = reliableBarAxis(*left) && reliableBarAxis(*right);
             const float color_score = (lights[i].color_fraction + lights[j].color_fraction) * 0.5f;
             const float score = std::log1p(mean_length) + color_score - 2.0f * length_difference -
                                 2.0f * vertical_offset - angle_difference / 90.0f;
@@ -348,6 +351,10 @@ ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params,
                 result = std::move(candidate);
             }
         }
+    }
+    if (!result.found && lights.size() == 1 && reliableBarAxis(lights.front().light)) {
+        result.single_bar_found = true;
+        result.single_bar = lights.front().light;
     }
     return result;
 }
