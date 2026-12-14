@@ -60,7 +60,8 @@ struct ArmorAimDiagnostics {
 bool loadArmorAimConfig(const cv::FileStorage& file, ArmorAimConfig& config);
 ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
                            const cv::Mat& camera_matrix,
-                           const cv::Mat& dist_coeffs = {});
+                           const cv::Mat& dist_coeffs = {},
+                           float armor_target_y_offset_ratio = 0.0f);
 
 // 通过中心位置与移动速度控制 yaw 和高度，短窗口确认后完成。
 class ArmorAiming {

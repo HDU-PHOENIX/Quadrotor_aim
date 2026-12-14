@@ -181,7 +181,8 @@ int main(int argc, char** argv) {
             armor_target = makeArmorTarget(
                 armor_tracker.detect(frame, config.armor, observation_at,
                                      config.flight.armor.max_sample_gap_seconds),
-                frame.size(), config.camera_matrix, config.dist_coeffs);
+                frame.size(), config.camera_matrix, config.dist_coeffs,
+                config.armor_target_y_offset_ratio);
         }
 
         const FcState flight_state = fc.readState();

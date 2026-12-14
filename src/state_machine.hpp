@@ -134,6 +134,7 @@ struct RuntimeConfig {
     int preflight_stable_seconds = 5;
     float light_diameter_m = 0.055f;
     float light_target_y_offset_ratio = 0.30f;
+    float armor_target_y_offset_ratio = 0.0f;  // Armor 中心目标向下偏移比例，正值向下
     float focal_x_px = 0.0f;
     float log_interval_seconds = 2.0f;
     bool record_video = false;

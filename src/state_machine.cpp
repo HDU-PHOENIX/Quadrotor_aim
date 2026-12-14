@@ -269,6 +269,8 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
         if (!readNumber(fly, field.first, *field.second)) return false;
     if (!fly["armor_pass_area_ratio"].empty() &&
         !readNumber(fly, "armor_pass_area_ratio", config.flight.armor_pass_area_ratio)) return false;
+    if (!fly["armor_target_y_offset_ratio"].empty() &&
+        !readNumber(fly, "armor_target_y_offset_ratio", config.armor_target_y_offset_ratio)) return false;
     config.flight.max_search_yaw_radps = search_yaw_deg_s * static_cast<float>(CV_PI / 180.0);
     config.flight.armor = config.flight.armorAimConfig();
     if (config.communication.send_rate_hz <= 0 ||
@@ -335,7 +337,8 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
     if (!positive(config.focal_x_px) || !std::isfinite(config.flight.guide_ray_x) ||
         !std::isfinite(config.flight.guide_ray_y) ||
         !nonnegative(config.flight.guide_tolerance_x) ||
-        !nonnegative(config.flight.guide_tolerance_y)) {
+        !nonnegative(config.flight.guide_tolerance_y) ||
+        !std::isfinite(config.armor_target_y_offset_ratio)) {
         std::cerr << "[配置] 引导灯目标射线或像素容差计算无效。\n";
         return false;
     }
@@ -709,11 +712,20 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
     const float cross_error = -(fc.local_x_m - motion_origin_x_m_) * sine +
                                (fc.local_y_m - motion_origin_y_m_) * cosine;
     // 画面中心与相机主点存在偏差。沿框中心射线前进，同时用角误差消除剩余偏移。
+    // 射线前馈只使用速度上限的剩余余量，保证视觉中心修正不会被前馈饱和挤掉。
     const float lateral_gain = std::min(speed,
         StateMachineConfig::kTrackPositionGain * config_.target_distance_m);
-    const float right_speed = clamp(use_visual
-        ? speed * armor.center_ray.x + lateral_gain * armor.bearing_error_rad
-        : -StateMachineConfig::kTrackPositionGain * cross_error, config_.max_lateral_speed_mps);
+    float right_speed;
+    if (use_visual) {
+        const float bearing_correction = clamp(lateral_gain * armor.bearing_error_rad,
+                                               config_.max_lateral_speed_mps);
+        const float lateral_headroom = std::max(0.0f, config_.max_lateral_speed_mps -
+                                                  std::abs(bearing_correction));
+        right_speed = bearing_correction + std::clamp(speed * armor.center_ray.x,
+                                                     -lateral_headroom, lateral_headroom);
+    } else {
+        right_speed = -StateMachineConfig::kTrackPositionGain * cross_error;
+    }
     const float heading_error = std::remainder(motion_heading_rad_ - fc.heading_rad,
                                                 static_cast<float>(2.0 * CV_PI));
     const float body_forward = speed * std::cos(heading_error) -
@@ -728,8 +740,17 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
     FcCommand command;
     command.vx = -body_forward * scale;
     command.vy = -body_right * scale;
-    command.vz = clamp(use_visual ? speed * armor.center_ray.y + visual_command.vz
-        : kTrackVerticalGain * (motion_origin_z_m_ - fc.local_z_m), config_.max_vertical_speed_mps);
+    if (use_visual) {
+        // 视觉中心修正优先，前馈（沿装甲板射线下降）只用剩余余量，防止前馈饱和挤掉修正。
+        const float vz_correction = clamp(visual_command.vz, config_.max_vertical_speed_mps);
+        const float vz_headroom = std::max(0.0f, config_.max_vertical_speed_mps -
+                                            std::abs(vz_correction));
+        command.vz = vz_correction + std::clamp(speed * armor.center_ray.y,
+                                                -vz_headroom, vz_headroom);
+    } else {
+        command.vz = clamp(kTrackVerticalGain * (motion_origin_z_m_ - fc.local_z_m),
+                           config_.max_vertical_speed_mps);
+    }
     command.vyaw = use_visual ? visual_command.vyaw :
         clamp(-0.8f * heading_error, config_.max_track_yaw_radps);
     return command;

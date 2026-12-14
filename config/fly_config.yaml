@@ -37,6 +37,10 @@ distance_tolerance_m: 0.1
 # 引导灯目标位置相对画面中心向下偏移的高度比例；0.35 在 320x180 画面对应 (160,153)
 # 比例允许任意有限数值，负值表示向上偏移。引导灯跟踪与圆周修正期间使用此高度目标。
 light_target_y_offset_ratio: 0.35
+# Armor 中心的目标位置相对画面中心向下偏移的比例；正值向下，负值向上。
+# 0 表示以画面正中心为目标，ArmorAlign 和前飞阶段均以此为高度对齐基准。
+# 引导灯可见时仍使用 light_target_y_offset_ratio 控制高度，看到 Armor 后切换到此参数。
+armor_target_y_offset_ratio: 0.05
 # 超出 flight_height_m ± height_tolerance_m 时，使用 vertical_speed_mps 的速度大小修正
 # 在误差范围内不发送垂直速度（vz 为 0）                                              
 height_tolerance_m: 0.03                                                             
@@ -46,7 +50,7 @@ forward_speed_mps: 0.60
 lateral_speed_mps: 0.30                                                              
 # 搜索阶段超出高度误差范围时用于升降修正的速度大小，单位：米/秒，填写非负值
 # 应用层和 BODY_NED 约定中，负值表示向上；该速度也作为跟踪阶段垂直对齐的速度上限     
-vertical_speed_mps: 0.10                                                             
+vertical_speed_mps: 0.25                                                             
 # 引导灯跟踪及 Armor 调整共用的偏航角速度上限，单位：弧度/秒
 yaw_max_radps: 0.50
 # 近处引导灯轴比和框口正面评分的共同门槛，0 表示关闭方向检查。

@@ -145,7 +145,8 @@ bool loadArmorAimConfig(const cv::FileStorage& file, ArmorAimConfig& config) {
 }
 
 ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
-                           const cv::Mat& camera_matrix, const cv::Mat& dist_coeffs) {
+                           const cv::Mat& camera_matrix, const cv::Mat& dist_coeffs,
+                           float armor_target_y_offset_ratio) {
     ArmorTarget target;
     if ((!result.found && !result.single_bar_found) || image_size.width <= 0 || image_size.height <= 0 ||
         camera_matrix.rows != 3 || camera_matrix.cols != 3 || camera_matrix.type() != CV_64F ||
@@ -187,8 +188,9 @@ ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
         result.pixel_center.x < 0.0f || result.pixel_center.x >= image_size.width ||
         result.pixel_center.y < 0.0f || result.pixel_center.y >= image_size.height) return target;
     std::vector<cv::Point2f> reference;
-    cv::undistortPoints(std::vector<cv::Point2f>{result.pixel_center, {image_size.width * 0.5f,
-                                                image_size.height * 0.5f}},
+    const float target_x_px = image_size.width * 0.5f;
+    const float target_y_px = image_size.height * (0.5f + armor_target_y_offset_ratio);
+    cv::undistortPoints(std::vector<cv::Point2f>{result.pixel_center, {target_x_px, target_y_px}},
                        reference, camera_matrix, dist_coeffs);
     cv::Point2f pixel_center = result.pixel_center;
     if (!result.corners.empty()) {
@@ -218,8 +220,9 @@ ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
         }
     }
     // 画面中心与框中心同时去畸变，角度偏差用于 yaw 和高度控制。
-    target.error_x_px = pixel_center.x - image_size.width * 0.5f;
-    target.error_y_px = pixel_center.y - image_size.height * 0.5f;
+    // 目标点为画面中心向下偏移 armor_target_y_offset_ratio 比例处。
+    target.error_x_px = pixel_center.x - target_x_px;
+    target.error_y_px = pixel_center.y - target_y_px;
     target.center_ray = reference[0];
     target.bearing_error_rad = std::atan(reference[0].x) - std::atan(reference[1].x);
     target.elevation_error_rad = std::atan(reference[0].y) - std::atan(reference[1].y);
