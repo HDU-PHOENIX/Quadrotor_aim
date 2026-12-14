@@ -104,7 +104,7 @@ bool validTarget(const ArmorTarget& target) {
 
 bool validConfig(const ArmorAimConfig& config) {
     return nonnegative(config.center_tolerance_px) &&
-           nonnegative(config.timeout_seconds) && nonnegative(config.loss_timeout_seconds) &&
+           nonnegative(config.loss_timeout_seconds) &&
            nonnegative(config.filter_seconds) && nonnegative(config.response_seconds) &&
            nonnegative(config.max_vertical_speed_mps) && nonnegative(config.max_yaw_radps) &&
            positive(config.max_sample_gap_seconds);
@@ -187,6 +187,7 @@ ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
     if (!std::isfinite(result.pixel_center.x) || !std::isfinite(result.pixel_center.y) ||
         result.pixel_center.x < 0.0f || result.pixel_center.x >= image_size.width ||
         result.pixel_center.y < 0.0f || result.pixel_center.y >= image_size.height) return target;
+    if (result.partial && result.corners.size() != 4) return target;
     std::vector<cv::Point2f> reference;
     const float target_x_px = image_size.width * 0.5f;
     const float target_y_px = image_size.height * (0.5f + armor_target_y_offset_ratio);
@@ -196,27 +197,43 @@ ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
     if (!result.corners.empty()) {
         if (result.corners.size() != 4) return target;
         for (const auto& point : result.corners)
-            if (!std::isfinite(point.x) || !std::isfinite(point.y) || point.x < 0.0f ||
-                point.y < 0.0f || point.x >= image_size.width || point.y >= image_size.height)
+            if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+                (!result.partial && (point.x < 0.0f || point.y < 0.0f ||
+                 point.x >= image_size.width || point.y >= image_size.height)))
                 return target;
-        std::vector<cv::Point2f> rays;
-        cv::undistortPoints(result.corners, rays, camera_matrix, dist_coeffs);
-        if (!armorQuadrilateralCenter(rays, reference[0])) return target;
-        std::vector<cv::Point2f> projected;
-        cv::projectPoints(std::vector<cv::Point3f>{{reference[0].x, reference[0].y, 1.0f}},
-                          cv::Vec3d::all(0.0), cv::Vec3d::all(0.0), camera_matrix,
-                          dist_coeffs, projected);
-        pixel_center = projected[0];
-        target.area_ratio = static_cast<float>(cv::contourArea(result.corners) /
-            (static_cast<double>(image_size.width) * image_size.height));
-        target.front_geometry_valid = frameFrontRatio(result, rays, camera_matrix, dist_coeffs,
-            image_size, target.front_axis_ratio, target.front_axis_ratio_upper);
-        if (result.bar_axes_reliable) {
-            const double left = cv::norm(rays[3] - rays[0]);
-            const double right = cv::norm(rays[2] - rays[1]);
-            // 等高灯条中较长的一侧更近。长度差需超过四个端点的定位误差。
-            if (std::abs(left - right) * fy > 4.0 * kFrontEndpointErrorPx)
-                target.orbit_hint = left > right ? -1 : 1;
+        if (result.partial) {
+            cv::Point2f center;
+            if (!armorQuadrilateralCenter(result.corners, center) ||
+                cv::norm(center - pixel_center) > 1.0) return target;
+            // 恢复中心与可见面积独立使用，残缺观测不提供正面评分。
+            const std::vector<cv::Point2f> boundary{{0.0f, 0.0f},
+                {static_cast<float>(image_size.width), 0.0f},
+                {static_cast<float>(image_size.width), static_cast<float>(image_size.height)},
+                {0.0f, static_cast<float>(image_size.height)}};
+            std::vector<cv::Point2f> visible;
+            target.area_ratio = cv::intersectConvexConvex(result.corners, boundary, visible) /
+                (static_cast<float>(image_size.width) * image_size.height);
+            target.partial = true;
+        } else {
+            std::vector<cv::Point2f> rays;
+            cv::undistortPoints(result.corners, rays, camera_matrix, dist_coeffs);
+            if (!armorQuadrilateralCenter(rays, reference[0])) return target;
+            std::vector<cv::Point2f> projected;
+            cv::projectPoints(std::vector<cv::Point3f>{{reference[0].x, reference[0].y, 1.0f}},
+                              cv::Vec3d::all(0.0), cv::Vec3d::all(0.0), camera_matrix,
+                              dist_coeffs, projected);
+            pixel_center = projected[0];
+            target.area_ratio = static_cast<float>(cv::contourArea(result.corners) /
+                (static_cast<double>(image_size.width) * image_size.height));
+            target.front_geometry_valid = frameFrontRatio(result, rays, camera_matrix, dist_coeffs,
+                image_size, target.front_axis_ratio, target.front_axis_ratio_upper);
+            if (result.bar_axes_reliable) {
+                const double left = cv::norm(rays[3] - rays[0]);
+                const double right = cv::norm(rays[2] - rays[1]);
+                // 等高灯条中较长的一侧更近。长度差需超过四个端点的定位误差。
+                if (std::abs(left - right) * fy > 4.0 * kFrontEndpointErrorPx)
+                    target.orbit_hint = left > right ? -1 : 1;
+            }
         }
     }
     // 画面中心与框中心同时去畸变，角度偏差用于 yaw 和高度控制。
@@ -250,9 +267,7 @@ FcCommand ArmorAiming::update(const ArmorTarget& target,
     diagnostics_ = {};
     diagnostics_.elapsed_seconds = std::chrono::duration<float>(now - started_).count();
     diagnostics_.loss_seconds = std::chrono::duration<float>(now - last_seen_).count();
-    diagnostics_.timed_out = diagnostics_.elapsed_seconds >= config_.timeout_seconds;
     diagnostics_.target_valid = validTarget(target);
-    if (diagnostics_.timed_out) return command;
     if (!diagnostics_.target_valid) {
         clearMotionHistory();
         if (guide_visible) {
@@ -279,7 +294,7 @@ FcCommand ArmorAiming::update(const ArmorTarget& target,
     diagnostics_.motion_settled = samples_.size() >= 3 &&
         std::abs(velocity_.x_pxps) * config_.response_seconds <= allowed_motion &&
         std::abs(velocity_.y_pxps) * config_.response_seconds <= allowed_motion;
-    const bool ready = diagnostics_.centered && diagnostics_.motion_settled &&
+    const bool ready = !target.partial && diagnostics_.centered && diagnostics_.motion_settled &&
         std::abs(diagnostics_.predicted_x_px) <= config_.center_tolerance_px &&
         std::abs(diagnostics_.predicted_y_px) <= config_.center_tolerance_px;
     if (new_sample) {

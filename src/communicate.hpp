@@ -57,7 +57,7 @@ struct CommunicateConfig {
     int source_system = 1;
     int source_component = 191;  // MAV_COMP_ID_ONBOARD_COMPUTER
     int send_rate_hz = 20;
-    int command_timeout_ms = 500;
+    int command_timeout_ms = 5000;
     bool enable_motion = false;  // false 时即使调用 sendCommand 也只发零速度。
 };
 

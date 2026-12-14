@@ -195,7 +195,8 @@ void checkFixedPlaneControl(const RuntimeConfig& runtime) {
             aiming.reset(timeAt(20.0));
             FcCommand velocity;
             bool complete = false;
-            for (int step = 1; step < runtime.flight.armor.timeout_seconds * runtime.communication.send_rate_hz; ++step) {
+            const int frame_limit = static_cast<int>(std::ceil(30.0 * runtime.communication.send_rate_hz));
+            for (int step = 1; step <= frame_limit; ++step) {
                 const double dt = 1.0 / runtime.communication.send_rate_hz;
                 const auto image = renderFixedPlane(runtime, camera, heading);
                 const auto detected = detectArmor(image, runtime.armor);
@@ -224,7 +225,7 @@ void checkFixedPlaneControl(const RuntimeConfig& runtime) {
                 heading -= velocity.vyaw * dt;
             }
             check(complete && camera[0] == 0.05 && camera[2] == 0.0,
-                  "四种初始角度与高度通过实际相机运动在超时前完成二维居中");
+                  "四种初始角度与高度在三十秒运动学验证范围内完成二维居中");
         }
     }
 }
@@ -304,10 +305,12 @@ void checkTrackCenterPriority(const RuntimeConfig& runtime) {
           "框口重新出现后重新建立中心滤波并采用当前方向");
     command = step(below, 80.35);
     check(command.vz > 0.0f, "框口越过画面中心后立即采用下降方向");
-    command = priority.update(fc, guide, timeAt(80.05 + config.armor.timeout_seconds + 0.01), above);
-    check(priority.state() == FlightState::Land && command.vx == 0.0f && command.vy == 0.0f &&
-              command.vz == 0.0f && command.vyaw == 0.0f,
-          "反复切换观测来源后仍遵守首次中心调整开始的总期限");
+    for (double elapsed : {120.0, 1000010.0}) {
+        command = priority.update(fc, guide, timeAt(80.05 + elapsed), above);
+        check(priority.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy == 0.0f &&
+                  command.vz < 0.0f && command.vyaw < 0.0f && !priority.diagnostics().armor.target_lost,
+              "反复切换观测来源并长时间等待后，当前框口仍提供中心修正");
+    }
 }
 
 void checkSearchAndGuideLossPriority(const RuntimeConfig& runtime) {
@@ -530,8 +533,11 @@ void checkFrameStageTransitions(const RuntimeConfig& runtime) {
 
 // 测试场景给定框宽 0.22 米、高 0.14 米、相机到机尾 0.08 米，不代表实机尺寸。
 void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds, bool stay_beyond_frame,
-                          double offset_sign = 0.0, double initial_angle = 0.0) {
+                          double offset_sign = 0.0, double initial_angle = 0.0,
+                          bool require_area_confirmation = true) {
     RuntimeConfig runtime = supplied;
+    // 面积路径保持独立的固定试验速度，另行覆盖实际配置的穿框速度。
+    if (require_area_confirmation) runtime.flight.advance_speed_mps = 0.60f;
     runtime.flight.advance_duration_seconds = static_cast<float>(passage_seconds);
     constexpr double plane_z = 0.40;
     constexpr double half_width = 0.11;
@@ -548,6 +554,7 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
     const double ground_y = runtime.flight.flight_height_m + camera[1];
     double heading = initial_angle, heading_speed = 0.0;
     double committed_at = 0.0, backward_z = 0.0, land_z = 0.0;
+    double flight_started = -1.0, backward_at = -1.0;
     double backward_x = 0.0, backward_heading = 0.0, retreat = 0.0;
     bool committed = false, backward = false, landed = false, crossed = false;
     bool tail_cleared_before_backward = false, observation_lost_after_commit = false;
@@ -599,6 +606,10 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
         const auto previous = machine.state();
         command = machine.update(fc, guide, timeAt(160.0 + seconds),
                                   observing ? observation : ArmorTarget{});
+        if (previous != FlightState::FlyForward && machine.state() == FlightState::FlyForward) {
+            check(flight_started < 0.0, "真实投影前飞行程只记录一次起始时间");
+            flight_started = seconds;
+        }
         orbited |= machine.diagnostics().shape_probe_active;
         if (initial_angle != 0.0 && previous == FlightState::ArmorAlign &&
             machine.state() == FlightState::FlyForward) {
@@ -612,7 +623,11 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
             command.vz * observation.error_y_px > 0.0f)
             corrected = true;
         check(machine.state() != FlightState::Failsafe, "真实投影与连续运动反馈保持控制状态有效");
-        check(std::abs(command.vx) <= runtime.flight.max_forward_speed_mps + 1e-6f &&
+        const bool crossing = machine.state() == FlightState::FlyForward ||
+                              machine.state() == FlightState::FlyBackward;
+        const float forward_limit = crossing ? runtime.flight.advance_speed_mps
+                                             : runtime.flight.max_forward_speed_mps;
+        check(std::abs(command.vx) <= forward_limit + 1e-6f &&
                   std::abs(command.vy) <= runtime.flight.max_lateral_speed_mps + 1e-6f &&
                   std::abs(command.vz) <= runtime.flight.max_vertical_speed_mps + 1e-6f &&
                   std::abs(command.vyaw) <= runtime.flight.max_track_yaw_radps + 1e-6f,
@@ -623,15 +638,20 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
             check(observation.valid && observation.area_ratio >= runtime.flight.armor_pass_area_ratio,
                   "正式检测器观测到足够大的框后开始计时");
         }
-        if (previous == FlightState::FlyForward && committed) {
-            const bool expired = seconds - committed_at + 1e-6 >= passage_seconds;
+        if (previous == FlightState::FlyForward) {
+            check(flight_started >= 0.0, "前飞计时具有固定的进入时刻");
+            const double deadline = committed
+                ? committed_at + passage_seconds : flight_started + runtime.flight.advance_timeout_seconds;
+            const bool expired = seconds + 1e-6 >= deadline;
             check(machine.state() == (expired ? FlightState::FlyBackward : FlightState::FlyForward),
-                  "从面积确认开始计时，首次达到配置时长的控制周期立即切换到后退");
+                  "面积计时和最大前飞期限均在首次到期的控制周期开始后退，观测切换不重置期限");
         }
         if (previous == FlightState::FlyForward && machine.state() == FlightState::FlyBackward) {
-            check(committed && command.vx > 0.0f && !machine.needsArmorObservation(),
+            check((committed || !require_area_confirmation) &&
+                  command.vx > 0.0f && !machine.needsArmorObservation(),
                   "到时当帧停止视觉控制并发出后退指令");
             backward = true;
+            backward_at = seconds;
             backward_z = camera[2];
             backward_x = camera[0];
             backward_heading = heading;
@@ -660,9 +680,14 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
                   "测试场景中的飞行器包络经过框口内部");
         }
     }
-    check(committed && backward && landed && machine.state() == FlightState::Finished && command.land_done,
+    check((committed || !require_area_confirmation) &&
+          backward && landed && machine.state() == FlightState::Finished && command.land_done,
           "正式检测、前飞、实测位移后退与降落组成完整流程");
-    check(observations >= 8, "穿越计时使用多次正式图像检测观测");
+    check(observations >= 8, "穿框行程使用多次正式图像检测观测");
+    const double expected_backward = committed ? committed_at + passage_seconds
+        : flight_started + runtime.flight.advance_timeout_seconds;
+    check(backward_at + 1e-6 >= expected_backward && backward_at - dt < expected_backward + 1e-6,
+          "实际后退起点对应面积期限或固定最大期限后的首个控制周期");
     check(offset_sign == 0.0 || (disturbed && corrected),
           "带初始偏移和速度扰动时，视觉前飞同时修正横移、偏航和高度");
     check(std::abs(retreat - runtime.flight.retreat_distance_m) <=
@@ -674,12 +699,15 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
         check(land_z - camera_to_tail * std::cos(heading) > plane_z,
               "较长穿越行程下，完成后退后机尾仍位于框口另一侧");
     }
-    if (passage_seconds == 0.0)
+    if (committed && passage_seconds == 0.0)
         check(!observation_lost_after_commit && !tail_cleared_before_backward,
               "零时长在面积确认当帧后退，框口仍然可见且机尾尚未通过");
     std::cout << "通过：实际灯条渲染穿越，初始视角=" << initial_angle * 180.0 / CV_PI
               << " 度，附加横向偏移=" << offset_sign * 0.05
-              << " 米，面积确认后前飞时间=" << passage_seconds
+              << " 米，穿框速度=" << runtime.flight.advance_speed_mps
+              << " 米/秒，后退触发=" << (committed ? "面积确认计时" : "最大前飞期限")
+              << "，前飞开始=" << flight_started << " 秒，面积确认=" << (committed ? committed_at : -1.0)
+              << " 秒，开始后退=" << backward_at << " 秒，面积确认后前飞时间=" << passage_seconds
               << " 秒，开始后退位置=" << backward_z << " 米，降落位置=" << land_z
               << " 米，框面=" << plane_z << " 米，机尾通过=" << tail_cleared_before_backward << '\n';
 }
@@ -845,5 +873,6 @@ int main() {
         checkRenderedPassage(config, config.flight.advance_duration_seconds, false, sign);
         checkRenderedPassage(config, config.flight.advance_duration_seconds, false, 0.0, sign * CV_PI / 4.0);
     }
+    checkRenderedPassage(config, config.flight.advance_duration_seconds, false, 0.0, 0.0, false);
     std::cout << "通过：固定世界平面二维闭环、引导灯圆周、运动预测与短窗口中心确认\n";
 }

@@ -119,9 +119,7 @@ int main() {
     config.front_stable_seconds = 0.10f;
     fly["target_distance_m"] >> config.target_distance_m;
     fly["search_timeout_seconds"] >> config.search_timeout_seconds;
-    fly["height_tolerance_m"] >> config.height_tolerance_m;
     fly["target_loss_hold_seconds"] >> config.target_loss_hold_seconds;
-    fly["landing_stop_height_m"] >> config.landing_height_m;
     FcState fc;
     fc.heartbeat_valid = fc.optical_flow_distance_valid = true;
     fc.optical_flow_distance_m = 1.0f;

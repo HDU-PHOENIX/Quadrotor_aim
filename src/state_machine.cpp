@@ -38,6 +38,18 @@ float smooth(float previous, float sample, float weight) {
     return weight * sample + (1.0f - weight) * previous;
 }
 
+float approachScale(const ArmorTarget& armor, float tolerance) {
+    const float error = std::max(std::abs(armor.error_x_px), std::abs(armor.error_y_px));
+    return tolerance > 0.0f ? std::clamp(2.0f - error / tolerance, 0.0f, 1.0f)
+                            : (error == 0.0f ? 1.0f : 0.0f);
+}
+
+float withFeedforward(float correction, float feedforward, float limit) {
+    correction = std::clamp(correction, -limit, limit);
+    const float headroom = std::max(0.0f, limit - std::abs(correction));
+    return correction + std::clamp(feedforward, -headroom, headroom);
+}
+
 bool readNumber(const cv::FileStorage& file, const char* key, float& value) {
     const cv::FileNode node = file[key];
     if (!node.isInt() && !node.isReal()) {
@@ -219,8 +231,6 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
     const std::pair<const char*, int*> integers[] = {
         {"baud_rate", &config.communication.baud},
         {"send_rate_hz", &config.communication.send_rate_hz},
-        {"message_timeout_ms", &config.communication.command_timeout_ms},
-        {"preflight_stable_seconds", &config.preflight_stable_seconds},
     };
     for (const auto& field : integers)
         if (!readInteger(fly, field.first, *field.second)) return false;
@@ -236,7 +246,6 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
     const std::pair<const char*, float*> numbers[] = {
         {"flight_height_m", &config.flight.flight_height_m},
         {"takeoff_speed_mps", &config.flight.takeoff_speed_mps},
-        {"height_tolerance_m", &config.flight.height_tolerance_m},
         {"search_timeout_seconds", &config.flight.search_timeout_seconds},
         {"target_loss_hold_seconds", &config.flight.target_loss_hold_seconds},
         {"search_yaw_speed_deg_s", &search_yaw_deg_s},
@@ -246,17 +255,12 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
         {"lateral_speed_mps", &config.flight.max_lateral_speed_mps},
         {"vertical_speed_mps", &config.flight.max_vertical_speed_mps},
         {"landing_speed_mps", &config.flight.landing_speed_mps},
-        {"landing_stop_height_m", &config.flight.landing_height_m},
-        {"landing_guard_seconds", &config.flight.landing_guard_seconds},
         {"yaw_max_radps", &config.flight.max_track_yaw_radps},
         {"track_min_ellipse_ratio", &config.flight.preferred_ellipse_axis_ratio},
         {"front_observe_far_ellipse_ratio", &config.flight.front_observe_far_ellipse_ratio},
         {"front_observe_forward_speed_mps", &config.flight.front_observe_forward_speed_mps},
         {"front_observe_distance_m", &config.flight.front_observe_distance_m},
-        {"front_stable_seconds", &config.flight.front_stable_seconds},
         {"shape_probe_angular_speed_radps", &config.flight.shape_probe_angular_speed_radps},
-        {"shape_probe_interval_seconds", &config.flight.shape_probe_interval_seconds},
-        {"shape_probe_min_improvement", &config.flight.shape_probe_min_improvement},
         {"advance_speed_mps", &config.flight.advance_speed_mps},
         {"advance_duration_seconds", &config.flight.advance_duration_seconds},
         {"advance_timeout_seconds", &config.flight.advance_timeout_seconds},
@@ -300,7 +304,7 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
         !nonnegative(config.flight.shape_probe_angular_speed_radps) ||
         !nonnegative(config.flight.shape_probe_interval_seconds) ||
         !nonnegative(config.flight.shape_probe_min_improvement) || !positive(config.light_diameter_m) ||
-        !positive(config.flight.advance_speed_mps) ||
+        !nonnegative(config.flight.advance_speed_mps) ||
         !nonnegative(config.flight.advance_duration_seconds) ||
         !nonnegative(config.flight.advance_timeout_seconds) ||
         !nonnegative(config.flight.retreat_distance_m) ||
@@ -394,7 +398,7 @@ FlightStateMachine::FlightStateMachine(StateMachineConfig config)
     : config_(config), armor_aiming_(config.armorAimConfig()),
       shape_probe_(config.shape_probe_interval_seconds, config.shape_probe_min_improvement,
                     config.armor.max_sample_gap_seconds) {
-    if (!std::isfinite(config.advance_speed_mps) || config.advance_speed_mps <= 0.0f ||
+    if (!nonnegative(config.max_forward_speed_mps) || !nonnegative(config.advance_speed_mps) ||
         !nonnegative(config.advance_duration_seconds) ||
         !nonnegative(config.retreat_distance_m) || !nonnegative(config.armor_pass_area_ratio))
         throw std::invalid_argument("前飞或后退参数无效");
@@ -421,6 +425,7 @@ void FlightStateMachine::reset() {
     retreat_origin_x_m_ = retreat_origin_y_m_ = 0.0f;
     motion_last_update_ = motion_last_position_at_ = {};
     motion_last_x_m_ = motion_last_y_m_ = motion_last_z_m_ = 0.0f;
+    motion_last_speed_mps_ = 0.0;
     diagnostics_ = {};
 }
 
@@ -504,9 +509,9 @@ FcCommand FlightStateMachine::alignArmor(const FcState& fc, const VisionTarget& 
                                         const ArmorTarget& armor,
                                         std::chrono::steady_clock::time_point now) {
     const bool had_pair = std::exchange(pair_was_visible_, armor.valid);
-    const FcCommand command = armor_aiming_.update(armor, now, guide.valid);
+    FcCommand command = armor_aiming_.update(armor, now, guide.valid);
     diagnostics_.armor = armor_aiming_.diagnostics();
-    if (diagnostics_.armor.timed_out || diagnostics_.armor.target_lost) {
+    if (diagnostics_.armor.target_lost) {
         changeState(FlightState::Land, now);
         return zeroCommand();
     }
@@ -535,15 +540,40 @@ FcCommand FlightStateMachine::alignArmor(const FcState& fc, const VisionTarget& 
     correcting_oblique_ = false;
     if (!had_pair || last_target_.valid) resetTrackingHistory(false);
     diagnostics_.front_alignment_complete = front;
-    if (!diagnostics_.armor.complete) return command;
-
     // yaw 可以抵消画面横移。用飞控速度检查响应时间内仍会产生的侧向和高度位移。
     const float lateral = -fc.local_vx_mps * std::sin(fc.heading_rad) +
                           fc.local_vy_mps * std::cos(fc.heading_rad);
     const float depth = guide.valid ? std::min(guide.z_m, config_.target_distance_m)
                                     : config_.target_distance_m;
-    if (!front || std::abs(lateral) * config_.armor.response_seconds > 0.5f * depth * config_.guide_tolerance_x ||
-        std::abs(fc.local_vz_mps) * config_.armor.response_seconds > 0.5f * depth * config_.guide_tolerance_y) {
+    const bool excess_motion =
+        std::abs(lateral) * config_.armor.response_seconds > 0.5f * depth * config_.guide_tolerance_x ||
+        std::abs(fc.local_vz_mps) * config_.armor.response_seconds > 0.5f * depth * config_.guide_tolerance_y;
+    if (!diagnostics_.armor.complete) {
+        // 完整框口方向可信且运动趋稳时，利用引导灯距离限制居中阶段的低速接近。
+        const float near_distance = config_.target_distance_m + config_.distance_tolerance_m;
+        const float tolerance = config_.armor.center_tolerance_px;
+        if (front && !armor.partial && guide.valid && guide.z_m > near_distance &&
+            fc.local_position_valid && fc.heading_valid &&
+            std::isfinite(fc.heading_rad) && std::isfinite(lateral) &&
+            std::isfinite(fc.local_vz_mps) && !excess_motion && diagnostics_.armor.motion_settled &&
+            std::abs(diagnostics_.armor.predicted_x_px) < 2.0f * tolerance &&
+            std::abs(diagnostics_.armor.predicted_y_px) < 2.0f * tolerance &&
+            (config_.armor_pass_area_ratio == 0.0f || armor.area_ratio < config_.armor_pass_area_ratio)) {
+            const float speed = std::min({config_.front_observe_forward_speed_mps,
+                config_.max_forward_speed_mps,
+                StateMachineConfig::kTrackPositionGain * (guide.z_m - near_distance)}) *
+                approachScale(armor, tolerance);
+            const float lateral_gain = std::min(speed,
+                StateMachineConfig::kTrackPositionGain * config_.target_distance_m);
+            command.vx = -speed;
+            command.vy = -withFeedforward(lateral_gain * armor.bearing_error_rad,
+                                          speed * armor.center_ray.x, config_.max_lateral_speed_mps);
+            command.vz = withFeedforward(command.vz, speed * armor.center_ray.y,
+                                         config_.max_vertical_speed_mps);
+        }
+        return command;
+    }
+    if (!front || excess_motion) {
         diagnostics_.armor.complete = false;
         return command;
     }
@@ -561,6 +591,8 @@ float FlightStateMachine::PassageSample::progress(const FcState& fc) const {
 
 bool FlightStateMachine::passageAreaReady(const FcState& fc, const ArmorTarget& armor,
                                          std::chrono::steady_clock::time_point now) {
+    // 裁剪面积不代表完整尺度增长，只继续中心控制。
+    if (armor.partial) return false;
     if (!armor.valid || armor.area_ratio <= 0.0f) {
         passage_samples_.clear();
         return false;
@@ -607,11 +639,16 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
     const float position_change = std::hypot(
         std::hypot(fc.local_x_m - motion_last_x_m_, fc.local_y_m - motion_last_y_m_),
         fc.local_z_m - motion_last_z_m_);
+    const double measured_speed = std::hypot(std::hypot(static_cast<double>(fc.local_vx_mps),
+        static_cast<double>(fc.local_vy_mps)), static_cast<double>(fc.local_vz_mps));
     if (motion_last_position_at_ != std::chrono::steady_clock::time_point{} && position_change > 0.0f) {
         const float dt = std::chrono::duration<float>(now - motion_last_position_at_).count();
         const float bounded_dt = std::min(dt, config_.armor.max_sample_gap_seconds);
-        const float speed_bound = std::hypot(std::hypot(config_.max_forward_speed_mps,
-            config_.max_lateral_speed_mps), config_.max_vertical_speed_mps);
+        const double configured_speed = std::hypot(std::hypot(
+            static_cast<double>(config_.advance_speed_mps), static_cast<double>(config_.max_lateral_speed_mps)),
+            static_cast<double>(config_.max_vertical_speed_mps));
+        // 前飞速度改变时保留实测余速，正常减速位移不作为定位跳变。
+        const double speed_bound = std::max({configured_speed, measured_speed, motion_last_speed_mps_});
         // 给位置噪声和响应延迟保留余量，拒绝估计器坐标跳变造成的虚假位移。
         if (dt <= 0.0f || position_change > 2.0f * speed_bound * bounded_dt +
                                                    2.0f * config_.distance_tolerance_m) {
@@ -623,12 +660,13 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
         motion_last_x_m_ = fc.local_x_m;
         motion_last_y_m_ = fc.local_y_m;
         motion_last_z_m_ = fc.local_z_m;
+        motion_last_speed_mps_ = measured_speed;
         motion_last_position_at_ = now;
     }
     float elapsed = std::chrono::duration<float>(now - state_started_).count();
     FcCommand visual_command;
     bool use_visual = false;
-    const float effective_speed = std::min(config_.advance_speed_mps, config_.max_forward_speed_mps);
+    const float effective_speed = config_.advance_speed_mps;
     float speed = effective_speed;
     if (state_ == FlightState::FlyForward && !passage_visual_finished_) {
         // 进入前飞后不再退回对齐状态，丢失目标时按最后参考方向继续穿越。
@@ -636,7 +674,7 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
             now - passage_last_visible_ > std::chrono::duration<double>(config_.armor.max_sample_gap_seconds);
         // 贴近框口时灯条可能被画面边缘截断。面积明显回落的中心不能继续引导。
         use_visual = armor.valid && !passage_visual_finished_ &&
-            armor.area_ratio >= passage_peak_area_ * kMinRetainedArea;
+            (armor.partial || armor.area_ratio >= passage_peak_area_ * kMinRetainedArea);
         if (use_visual) {
             if (forward_handoff_complete_) {
                 visual_command = armor_aiming_.trackCenter(armor, now);
@@ -648,13 +686,10 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
                     forward_handoff_complete_ = true;
                 }
             }
-            if (forward_handoff_complete_)
+            if (forward_handoff_complete_ && !armor.partial)
                 passage_peak_area_ = std::max(passage_peak_area_, armor.area_ratio);
             // 前飞全过程按中心偏差减速，偏差达到两倍容差时暂停接近。
-            const float error = std::max(std::abs(armor.error_x_px), std::abs(armor.error_y_px));
-            const float tolerance = config_.armor.center_tolerance_px;
-            speed *= tolerance > 0.0f ? std::clamp(2.0f - error / tolerance, 0.0f, 1.0f)
-                                      : (error == 0.0f ? 1.0f : 0.0f);
+            speed *= approachScale(armor, config_.armor.center_tolerance_px);
             if (config_.armor.response_seconds > 0.0f)
                 speed *= std::min(elapsed / config_.armor.response_seconds, 1.0f);
             passage_last_visible_ = now;
@@ -717,12 +752,8 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
         StateMachineConfig::kTrackPositionGain * config_.target_distance_m);
     float right_speed;
     if (use_visual) {
-        const float bearing_correction = clamp(lateral_gain * armor.bearing_error_rad,
-                                               config_.max_lateral_speed_mps);
-        const float lateral_headroom = std::max(0.0f, config_.max_lateral_speed_mps -
-                                                  std::abs(bearing_correction));
-        right_speed = bearing_correction + std::clamp(speed * armor.center_ray.x,
-                                                     -lateral_headroom, lateral_headroom);
+        right_speed = withFeedforward(lateral_gain * armor.bearing_error_rad,
+                                       speed * armor.center_ray.x, config_.max_lateral_speed_mps);
     } else {
         right_speed = -StateMachineConfig::kTrackPositionGain * cross_error;
     }
@@ -735,18 +766,15 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
     const auto componentScale = [](float component, float limit) {
         return std::abs(component) > limit ? limit / std::abs(component) : 1.0f;
     };
-    const float scale = std::min(componentScale(body_forward, config_.max_forward_speed_mps),
+    const float scale = std::min(componentScale(body_forward, config_.advance_speed_mps),
                                  componentScale(body_right, config_.max_lateral_speed_mps));
     FcCommand command;
     command.vx = -body_forward * scale;
     command.vy = -body_right * scale;
     if (use_visual) {
         // 视觉中心修正优先，前馈（沿装甲板射线下降）只用剩余余量，防止前馈饱和挤掉修正。
-        const float vz_correction = clamp(visual_command.vz, config_.max_vertical_speed_mps);
-        const float vz_headroom = std::max(0.0f, config_.max_vertical_speed_mps -
-                                            std::abs(vz_correction));
-        command.vz = vz_correction + std::clamp(speed * armor.center_ray.y,
-                                                -vz_headroom, vz_headroom);
+        command.vz = withFeedforward(visual_command.vz, speed * armor.center_ray.y,
+                                     config_.max_vertical_speed_mps);
     } else {
         command.vz = clamp(kTrackVerticalGain * (motion_origin_z_m_ - fc.local_z_m),
                            config_.max_vertical_speed_mps);
@@ -1055,16 +1083,6 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             (target.valid && target.z_m <= config_.target_distance_m + config_.distance_tolerance_m))
             frame_alignment_started_ = now;
     }
-    if ((state_ == FlightState::Search || state_ == FlightState::Track) &&
-        frame_alignment_started_ != std::chrono::steady_clock::time_point{} &&
-        now - frame_alignment_started_ >= std::chrono::duration<double>(config_.armor.timeout_seconds)) {
-        diagnostics_.armor.timed_out = true;
-        diagnostics_.armor.elapsed_seconds =
-            std::chrono::duration<float>(now - frame_alignment_started_).count();
-        changeState(FlightState::Land, now);
-        return command;
-    }
-
     switch (state_) {
         case FlightState::Takeoff: {
             const float height = fc.height_valid ? fc.height_m : fc.optical_flow_distance_m;

@@ -221,10 +221,15 @@ void checkMotionCompletion(const ArmorAimConfig& config) {
               "无效二维目标不能触发完成或运动");
     }
     aiming.reset(timeAt(3.0));
-    command = aiming.update(observation(0.0f, 0.0f),
-                            timeAt(3.0 + config.timeout_seconds + 0.01));
-    check(stopped(command) && aiming.diagnostics().timed_out && !aiming.diagnostics().complete,
-          "调整超时后中心帧不能触发完成");
+    const double later = 1000010.0;
+    command = aiming.update(observation(30.0f, -30.0f), timeAt(later));
+    check(command.vyaw < 0.0f && command.vz < 0.0f && !aiming.diagnostics().timed_out &&
+              aiming.diagnostics().target_valid && !aiming.diagnostics().complete,
+          "长时间等待后仍按当前框中心修正朝向和高度");
+    for (int frame = 1; frame <= 8; ++frame)
+        command = aiming.update(observation(0.0f, 0.0f), timeAt(later + frame * 0.05));
+    check(aiming.diagnostics().complete && !aiming.diagnostics().timed_out,
+          "长时间等待后的居中观测仍可通过稳定确认");
     aiming.reset(timeAt(3.0));
     command = aiming.update({}, timeAt(3.0 + config.loss_timeout_seconds + 0.01));
     check(stopped(command) && aiming.diagnostics().target_lost && !aiming.diagnostics().complete,
@@ -234,7 +239,6 @@ void checkMotionCompletion(const ArmorAimConfig& config) {
 void checkConfigurationBoundaries(const ArmorAimConfig& config) {
     cv::FileStorage output("", cv::FileStorage::WRITE | cv::FileStorage::MEMORY);
     output << "center_tolerance_px" << 0.0f
-           << "armor_align_timeout_seconds" << 1.0f
            << "armor_loss_timeout_seconds" << 20.0f
            << "armor_center_filter_seconds" << 0.0f
            << "armor_response_seconds" << 50.0f;
@@ -244,7 +248,7 @@ void checkConfigurationBoundaries(const ArmorAimConfig& config) {
     check(loadArmorAimConfig(input, loaded) && loaded.center_tolerance_px == 0.0f &&
               loaded.filter_seconds == 0.0f && loaded.loss_timeout_seconds == 20.0f &&
               loaded.response_seconds == 50.0f,
-          "配置解析允许零容差、零滤波及独立的超时和响应时间");
+          "配置解析允许零容差、零滤波及独立的丢失超时和响应时间");
 
     auto direct = config;
     direct.filter_seconds = 0.0f;
@@ -280,13 +284,6 @@ void checkConfigurationBoundaries(const ArmorAimConfig& config) {
     check(stopped(command) && !disabled.diagnostics().complete,
           "零轴速度上限关闭旋转和高度修正");
 
-    direct.timeout_seconds = 0.0f;
-    ArmorAiming immediate(direct);
-    immediate.reset(timeAt(123.0));
-    check(stopped(immediate.update(observation(0.0f, 0.0f), timeAt(123.0))) &&
-              immediate.diagnostics().timed_out && !immediate.diagnostics().complete,
-          "零总超时时间立即结束中心调整");
-    direct.timeout_seconds = config.timeout_seconds;
     direct.loss_timeout_seconds = 0.0f;
     ArmorAiming lost(direct);
     lost.reset(timeAt(124.0));
@@ -715,22 +712,15 @@ int main() {
     confirmCenter(reacquired, fc, recovery_guide, observation(tolerance, -tolerance),
                   reacquire_time + 0.20);
 
-    FlightStateMachine guide_timeout(config);
-    const double guide_timeout_started = enterArmor(guide_timeout, fc, config, 60.0);
-    const int guide_timeout_frames = static_cast<int>(
-        std::floor((config.armor.timeout_seconds - 0.05f) / 0.05f));
-    for (int frame = 1; frame <= guide_timeout_frames; ++frame) {
-        command = guide_timeout.update(fc, recovery_guide,
-                                       timeAt(guide_timeout_started + frame * 0.05));
-        check(guide_timeout.state() == FlightState::ArmorAlign &&
-                  !guide_timeout.diagnostics().armor.target_lost,
-              "引导灯持续有效时继续恢复框口识别");
+    FlightStateMachine sustained_guide(config);
+    const double sustained_started = enterArmor(sustained_guide, fc, config, 60.0);
+    for (double elapsed : {0.05, 0.10, 15.0, 120.0, 1000010.0}) {
+        command = sustained_guide.update(fc, recovery_guide, timeAt(sustained_started + elapsed));
+        check(sustained_guide.state() == FlightState::ArmorAlign &&
+                  !sustained_guide.diagnostics().armor.target_lost &&
+                  !sustained_guide.diagnostics().armor.timed_out,
+              "引导灯当前有效时长时间等待框口仍维持恢复识别");
     }
-    command = guide_timeout.update(fc, recovery_guide,
-                                   timeAt(guide_timeout_started + config.armor.timeout_seconds + 0.01));
-    check(guide_timeout.state() == FlightState::Land && stopped(command) &&
-              guide_timeout.diagnostics().armor.timed_out,
-          "引导灯有效也遵守中心调整阶段的总超时");
 
     for (bool missing_heading : {false, true}) {
         FlightStateMachine invalid_navigation(config);
@@ -756,12 +746,15 @@ int main() {
     check(invalid_recovery_fc.state() == FlightState::Failsafe && stopped(command),
           "引导灯恢复控制同样受飞控心跳保护");
 
-    FlightStateMachine timeout(config);
-    enterArmor(timeout, fc, config, 30.0);
-    for (int i = 0; i <= 260 && timeout.state() == FlightState::ArmorAlign; ++i)
-        command = timeout.update(fc, recovery_guide, timeAt(30.5 + i * 0.05),
-                                  observation(30.0f, -30.0f));
-    check(timeout.state() == FlightState::Land && stopped(command), "调整总超时进入降落保护");
+    FlightStateMachine waiting(config);
+    enterArmor(waiting, fc, config, 30.0);
+    for (double elapsed : {0.5, 13.0, 120.0, 1000010.0}) {
+        command = waiting.update(fc, recovery_guide, timeAt(30.0 + elapsed),
+                                 observation(30.0f, -30.0f));
+        check(waiting.state() == FlightState::ArmorAlign && command.vyaw < 0.0f && command.vz < 0.0f &&
+                  !waiting.diagnostics().armor.timed_out,
+              "框中心尚未到位时持续进行调整");
+    }
     FlightStateMachine invalid_fc(config);
     enterArmor(invalid_fc, fc, config, 50.0);
     fc.optical_flow_distance_valid = false;

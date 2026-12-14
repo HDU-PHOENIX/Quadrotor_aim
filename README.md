@@ -13,7 +13,7 @@
 
 `target_distance_m` 表示引导灯粗接近的前向距离目标。距离不大于 `target_distance_m + distance_tolerance_m`、连续三帧检测到可靠单灯条或首次看到完整框口，满足任一条件即进入近处阶段。此后恢复引导灯控制时仍然禁止径向接近。二维检测阈值配置在 `config/armor_config.yaml`，中心调整与穿越参数配置在 `config/fly_config.yaml`。
 
-`armor_pass_area_ratio` 设置穿越计时的面积门槛，`advance_duration_seconds` 设置从面积确认到开始后退的时间，当前为 `0.5` 秒。实际前进距离受速度限制、中心偏差和飞控响应影响，计时结束无法单独证明整机已经穿过框口。
+`armor_pass_area_ratio` 设置穿越计时的面积门槛，`advance_duration_seconds` 设置从面积确认到开始后退的时间，`advance_timeout_seconds` 限制未确认面积时的前飞时间。实际前进距离受速度限制、中心偏差和飞控响应影响，计时结束无法单独证明整机已经穿过框口。
 
 ## 2. 硬件与软件基线
 
@@ -53,7 +53,7 @@
 - `FLY_BACKWARD`：使用本地位置测量后退距离，接近目标时减速；
 - `LAND`：按现有降落流程下降；异常状态会进入 `FAILSAFE`。
 
-`TRACK` 使用引导灯轴比判断观察质量，使用单灯条相对引导灯的左右位置选择圆周方向。可靠单灯条与引导灯同时可见时持续圆周修正，完整框口可见的当帧停止圆周。近处阶段只允许保持距离或远离目标，圆周必需的前后切向分量继续保留，平移与 yaw 共用有效角速度。当前圆周方向的轴比均值相对最佳窗口下降超过 `shape_probe_min_improvement` 时反转方向。
+`TRACK` 使用引导灯轴比判断观察质量，使用单灯条相对引导灯的左右位置选择圆周方向。可靠单灯条与引导灯同时可见时持续圆周修正，完整框口可见的当帧停止圆周。近处阶段只允许保持距离或远离目标，圆周必需的前后切向分量继续保留，平移与 yaw 共用有效角速度。轴比统计窗口固定为 0.20 秒，当前圆周方向的轴比均值相对最佳窗口下降超过 0.02 时反转方向。正面观察的稳定确认时间固定为 0.15 秒。
 
 ### 3.5 飞控通信
 
@@ -216,8 +216,8 @@ TCP 的帧率，更适合和笔记本端的显示效果对照。修改上述常�
 - 程序默认使用 `/dev/ttyS1`、230400 baud、8N1；板端必须确认 UART 设备、波特率、A28/A29 交叉接线和共地与飞控配置一致。一个串口只能由一个进程独占，先停止 `landing`、心跳监听器等占用同一 UART 的程序。
 - 收到 PX4 心跳后，程序通过该 UART 发送 `MAV_CMD_SET_MESSAGE_INTERVAL`（command 511），按 `send_rate_hz` 请求 `OPTICAL_FLOW_RAD`（106）、`LOCAL_POSITION_NED`（32）和 `ATTITUDE`（30），每项请求均等待 `COMMAND_ACK`。当前频率为 20 Hz。
 - 程序每次启动都会请求这些消息。请求被拒绝或超时时结束启动。`OPTICAL_FLOW_RAD.distance` 提供离地测距，`LOCAL_POSITION_NED` 提供本地位置和速度，`ATTITUDE.yaw` 提供本地 NED 航向；飞控需要提供有效的本地定位估计。`GLOBAL_POSITION_INT` 的相对高度可选，收到时用于起飞和搜索高度控制，该数据不可用时使用光流测距高度。
-- **降落解除武装注意：** 正常飞行模式到达配置的 `landing_stop_height_m` 时，程序会发送 `MAV_CMD_COMPONENT_ARM_DISARM`，其中 `param1=0` 表示解除武装，`param2=21196` 是 PX4 的强制解除武装标记。该指令会绕过部分解除武装检查，可能在仍有离地高度时立即停止电机并导致坠落。阈值必须依据实测光流离地距离设置；先拆桨验证命令链路，再由遥控器接管人员在空旷场地、极低高度测试。测试模式不会发送解除武装命令。
-- 进入动作前要求心跳、光流测距、本地位置和航向连续有效，持续时间由 `preflight_stable_seconds` 指定。预检总等待上限为 `preflight_stable_seconds + message_timeout_ms / 1000` 秒，当前为 6 秒；超时或串口通信停止时结束启动。本地位置有效期为 500 毫秒，航向有效期为 1 秒。移动期间本地位置或航向无效会进入 `FAILSAFE` 并发送零速度；心跳、光流以及正常模式下的 Offboard 和解锁状态也持续接受检查。
+- **降落解除武装注意事项**　正常飞行模式在降落等待结束且光流测距不超过 0.10 米时，程序会发送 `MAV_CMD_COMPONENT_ARM_DISARM`，其中 `param1=0` 表示解除武装，`param2=21196` 是 PX4 的强制解除武装标记。该指令会绕过部分解除武装检查，可能在仍有离地高度时立即停止电机并导致坠落。停桨阈值固定在 `src/state_machine.hpp` 中，必须依据实测光流离地距离核对。先拆桨验证命令链路，再由遥控器接管人员在空旷场地、极低高度测试。测试模式不会发送解除武装命令。
+- 进入动作前要求心跳、光流测距、本地位置和航向连续有效 1 秒。飞控命令确认超时固定为 5000 毫秒，预检总等待上限为 6 秒。超时或串口通信停止时结束启动。本地位置有效期为 500 毫秒，航向有效期为 1 秒。移动期间本地位置或航向无效会进入 `FAILSAFE` 并发送零速度。心跳、光流以及正常模式下的 Offboard 和解锁状态也持续接受检查。
 - 可在 NSH 通过 `listener trajectory_setpoint 5` 核对垂直速度和 yaw 速度设定。MAVLink `SET_POSITION_TARGET_LOCAL_NED` 的 `yaw_rate` 单位为 rad/s；程序命令行则用度/秒。
 
 ### 引导灯飞行主程序
@@ -247,11 +247,11 @@ ffmpeg -framerate 20 -i armor_flight.h264 -c:v copy armor_flight.mp4
 跟踪位置增益与阻尼固定在程序中，位置容差通过共用的 `center_tolerance_px`、当前深度及焦距计算。远处椭圆轴比要求从 `front_observe_far_ellipse_ratio` 随距离提高到 `track_min_ellipse_ratio`；进入近处阶段后使用最终轴比要求。观察期间前后速度受 `front_observe_forward_speed_mps` 限制，近处阶段禁止径向前进。圆周设定角速度使用 `shape_probe_angular_speed_radps`，当前为 `0.50` 弧度/秒。根据当前水平距离计算切向速度，平移和圆周 yaw 使用共同限幅后的角速度；遥测输出有效角速度、切向速度及 yaw 前馈。详细公式及趋势判定见 [飞行控制说明](control.md)。
 
 默认 `--test` 模式只发送速度设定值，不切换 Offboard、不解锁，也不发送停桨命令；只有明确使用
-`--normal` 才执行切换 Offboard、解锁，并在光流高度达到 `landing_stop_height_m` 时发送强制解除武装命令。建议先用测试模式核对识别方向与设定值，正常模式必须由具备遥控器接管能力的人员在空旷场地测试。
+`--normal` 才执行切换 Offboard、解锁，并在降落等待结束且光流高度不超过 0.10 米时发送强制解除武装命令。建议先用测试模式核对识别方向与设定值，正常模式必须由具备遥控器接管能力的人员在空旷场地测试。
 
-起飞和搜索共同使用 `flight_height_m` 与 `height_tolerance_m`。起飞发送 `-takeoff_speed_mps`，达到高度后进入搜索或跟踪。`SEARCH` 与 `TRACK` 持续检测框口，完整双灯条配对成功时立即进入中心调整。仅有引导灯或单灯条时使用下移的引导灯高度目标；当前引导灯有效时，利用轴比和单灯条修正观察方向。近处阶段在重新搜索及单双灯条切换后继续保留，恢复引导灯控制时保留已经确认的圆周方向。
+起飞和搜索共同使用 `flight_height_m`，高度容差固定为 0.03 米。起飞发送 `-takeoff_speed_mps`，达到高度后进入搜索或跟踪。`SEARCH` 与 `TRACK` 持续检测框口，完整双灯条配对成功时立即进入中心调整。仅有引导灯或单灯条时使用下移的引导灯高度目标。当前引导灯有效时，利用轴比和单灯条修正观察方向。近处阶段在重新搜索及单双灯条切换后继续保留，恢复引导灯控制时保留已经确认的圆周方向。
 
-注意：强制解除武装会绕过飞控部分检查，阈值过高可能造成空中停桨和坠落。必须根据实测离地距离校准 `landing_stop_height_m`，先拆桨验证通信，再在极低高度受控测试。测试模式不会执行停桨。搜索超时后状态机按既有逻辑转入降落；若任务场景不允许盲目降落，应先调整状态机策略。
+强制解除武装会绕过飞控部分检查，阈值过高可能造成空中停桨和坠落。必须根据实测离地距离核对 0.10 米的停桨阈值，先拆桨验证通信，再在极低高度受控测试。测试模式不会执行停桨。搜索超时后状态机按既有逻辑转入降落。若任务场景不允许盲目降落，应先调整状态机策略。
 
 ### Armor 中心调整
 
@@ -267,11 +267,15 @@ ffmpeg -framerate 20 -i armor_flight.h264 -c:v copy armor_flight.mp4
 - `armor_response_seconds` 控制中心预测、速度制动和接近框口时的起步加速时间，当前为 `0.20` 秒。此项可选，缺少时使用 `0.15` 秒。
 - `vertical_speed_mps`、`yaw_max_radps`：Armor 垂直速度和偏航角速度上限，分别为 `0.10` 米/秒、`0.50` 弧度/秒。
 - `armor_loss_timeout_seconds` 控制框口和引导灯同时连续不可见的最长时间，当前为 `5.0` 秒。
-- `armor_align_timeout_seconds` 限制从进入近处阶段到开始穿越计时的总时间，当前为 `12.0` 秒。重新搜索、恢复引导灯控制和重新居中均不重置期限。
+- 等待框口与中心调整持续进行，目标丢失保护仍使用 `armor_loss_timeout_seconds`。
 
-调试参数不设置经验上限，各类超时、速度和观察距离可独立配置。时间、距离和速度大小使用非负有限数值。`advance_speed_mps`、`distance_tolerance_m` 和 `light_diameter_m` 需要大于零。`armor_center_filter_seconds=0` 直接使用当前观测。`armor_response_seconds=0` 关闭预测、速度制动和起步渐变，中心位置及短窗口确认继续执行。`advance_duration_seconds=0` 时在面积确认当帧开始后退。`retreat_distance_m=0` 时跳过后退，直接进入 `LAND`。最终输出遵守配置的各方向速度上限。识别阈值保留类型、有限性和有效区间顺序。通信频率需能表示非零微秒周期，硬件及协议参数使用支持的取值。
+调试参数不设置经验上限，各类超时、速度和观察距离可独立配置。时间、距离和速度大小使用非负有限数值。`distance_tolerance_m` 和 `light_diameter_m` 需要大于零。`forward_speed_mps` 只管理引导灯跟踪与居中接近，`advance_speed_mps` 单独管理穿框前飞与后退，两者均允许零值且没有数值上限。`armor_center_filter_seconds=0` 直接使用当前观测。`armor_response_seconds=0` 关闭预测、速度制动和起步渐变，中心位置及短窗口确认继续执行。`advance_duration_seconds=0` 时在面积确认当帧开始后退。`retreat_distance_m=0` 时跳过后退，直接进入 `LAND`。识别阈值保留类型、有限性和有效区间顺序。通信频率需能表示非零微秒周期，硬件及协议参数使用支持的取值。
 
 `ARMOR_ALIGN` 每帧检测框口和引导灯。框口丢失第一帧输出零速度。连续丢失两帧且当前引导灯有效时，按已确认的圆周方向恢复观察和高度修正，保持停止径向接近。重新识别完整框口的当帧停止圆周并恢复中心控制。两种参考均不可见时输出零速度，连续达到 `armor_loss_timeout_seconds` 后进入 `LAND`。
+
+完整框口大致正对、中心运动趋稳且实测横向和垂直余速满足限制时，居中期间可以低速接近。当前中心与预测中心均需处于两倍容差以内，并且引导灯距离大于目标距离加容差。接近速度受 `front_observe_forward_speed_mps`、`forward_speed_mps` 和距离余量共同限制，中心偏差越大，前进速度越低。缺少有效距离或残缺灯条观测时保持原有中心修正。
+
+单根灯条只有顶部或底部端点出画时，可以使用另一根完整灯条、当前可见端点及近期完整四边形恢复中心。完整参考超过 `4 / send_rate_hz` 秒后失效，残缺观测不会刷新该期限。两条都截断、侧向出画或配对有歧义时不恢复中心。恢复中心继续参与反馈，裁剪后的可见面积仅用于显示，不作为完整尺度增长或启程确认的依据。
 
 程序使用最近至多四个连续有效观测及其时间戳，通过最小二乘估计中心像素和视线角误差的移动速度。至少取得三个观测后，才开始判断运动是否满足切换条件。每个方向都要求当前偏差和预测偏差 `e + armor_response_seconds * velocity` 落在 `center_tolerance_px` 内，同时 `abs(velocity) * armor_response_seconds <= 0.5 * center_tolerance_px`。当前 10 像素容差包含 `x=150..170、y=80..100` 的边界。
 
@@ -285,7 +289,7 @@ ffmpeg -framerate 20 -i armor_flight.h264 -c:v copy armor_flight.mp4
 
 ### 前飞、后退与降落
 
-`FLY_FORWARD` 使用 `armor_response_seconds` 作为起步加速时间。只要框口仍在持续跟踪，程序就根据中心误差修正横向速度、yaw 和高度，容差内的小偏差也参与控制。偏差超过容差时逐步降低前进速度，达到两倍容差时暂停前进。计时前丢失完整框口或确认明显斜视时，当帧返回 `ARMOR_ALIGN`。
+`FLY_FORWARD` 使用 `armor_response_seconds` 作为起步加速时间。只要框口仍在持续跟踪，程序就根据中心误差修正横向速度、yaw 和高度，容差内的小偏差也参与控制。偏差超过容差时逐步降低前进速度，达到两倍容差时暂停前进。进入前飞后保持该状态，完整框口的面积确认后使用 `advance_duration_seconds` 计时，尚未确认时使用 `advance_timeout_seconds` 限制前飞时间。
 
 框口四边形面积除以整幅图像面积得到 `area_ratio`。取连续观测的首帧和最近三帧，要求面积至少增大两次，任一次回落不超过 3%。相对首帧的线性尺度增大至少 10%，实测前进至少 0.02 米，面积达到 `armor_pass_area_ratio` 且中心稳定时，开始穿越计时。计算方式见 [飞行控制说明](control.md)。
 
@@ -293,14 +297,14 @@ ffmpeg -framerate 20 -i armor_flight.h264 -c:v copy armor_flight.mp4
 
 | 参数 | 当前值 | 含义 |
 | --- | --- | --- |
-| `advance_speed_mps` | `1.0` 米/秒 | 前飞目标速度，同时作为后退速度上限；当前前后输出上限为 `0.60` 米/秒 |
-| `armor_pass_area_ratio` | `0.18` | 穿越计时的框口面积比例门槛 |
-| `advance_duration_seconds` | `0.5` 秒 | 从面积确认到开始后退的时间 |
+| `advance_speed_mps` | `1.0` 米/秒 | 独立的穿框前飞目标速度及后退速度上限，零值停止穿框前后运动 |
+| `armor_pass_area_ratio` | `0.35` | 穿越计时的框口面积比例门槛 |
+| `advance_duration_seconds` | `1.0` 秒 | 从面积确认到开始后退的时间 |
 | `retreat_distance_m` | `0.40` 米 | 从后退起点沿固定航向退回的距离 |
 
-进入后退时记录当前位置，将本地 NED 水平位移投影到固定的路径航向，计算已经后退的距离。后退速度随剩余距离按比例减小，有效上限为 `effective_speed = min(advance_speed_mps, forward_speed_mps)`。剩余距离不超过 `tolerance = min(distance_tolerance_m, 0.10 * retreat_distance_m)` 时进入 `LAND`。后退距离或有效速度上限为零时直接进入 `LAND`。正距离及正速度情况下，后退超时为 `max(5.0, 2 * (retreat_distance_m / effective_speed + ln(retreat_distance_m / tolerance) / 0.55))` 秒，包含匀速行程与比例减速时间。超时仍未完成时进入 `LAND`。
+进入后退时记录当前位置，将本地 NED 水平位移投影到固定的路径航向，计算已经后退的距离。后退速度随剩余距离按比例减小，速度上限为 `advance_speed_mps`。剩余距离不超过 `tolerance = min(distance_tolerance_m, 0.10 * retreat_distance_m)` 时进入 `LAND`。后退距离或穿框速度为零时直接进入 `LAND`。正距离及正速度情况下，后退超时为 `max(5.0, 2 * (retreat_distance_m / advance_speed_mps + ln(retreat_distance_m / tolerance) / 0.55))` 秒，包含匀速行程与比例减速时间。超时仍未完成时进入 `LAND`。
 
-移动期间发现本地位置或航向无效、时间倒退或者位置发生超出运动范围的突变时，进入 `FAILSAFE` 并输出零速度。后退距离的精度取决于飞控本地定位质量。`LAND` 先保持 `landing_guard_seconds`，再按下降速度降落，光流离地距离达到 `landing_stop_height_m` 时完成降落。
+移动期间发现本地位置或航向无效、时间倒退或者位置发生超出运动范围的突变时，进入 `FAILSAFE` 并输出零速度。后退距离的精度取决于飞控本地定位质量。`LAND` 先保持零速度 2 秒，再按下降速度降落，光流离地距离不超过 0.10 米时完成降落。
 
 ### 相机标定参数
 

@@ -48,6 +48,8 @@ struct ArmorResult {
     // 唯一可见的可靠灯条单独输出，完整框口仍由 found 表示。
     bool single_bar_found = false;
     LightBar single_bar;
+    // 使用近期完整框口及三个当前端点恢复一个出画端点。
+    bool partial = false;
 };
 
 bool loadArmorParams(const std::string& path, ArmorParams& params);

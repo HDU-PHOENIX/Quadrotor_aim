@@ -8,7 +8,6 @@
 
 struct ArmorAimConfig {
     float center_tolerance_px = 5.0f;
-    float timeout_seconds = 1e6f;  // 不设对齐超时；前飞时长由状态机统一管理
     float loss_timeout_seconds = 2.0f;
     float filter_seconds = 0.10f;
     float response_seconds = 0.15f;
@@ -37,6 +36,8 @@ struct ArmorTarget {
     cv::Point2f center_ray{};
     // 同高灯条的透视长度差给出的绕行方向，无法区分时为零。
     int orbit_hint = 0;
+    // 部分端点出画后的受限恢复，只参与中心跟踪。
+    bool partial = false;
 };
 
 struct ArmorAimDiagnostics {

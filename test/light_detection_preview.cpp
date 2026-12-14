@@ -170,8 +170,6 @@ bool loadShapeProbeConfig(RuntimeConfig& config) {
     auto& flight = config.flight;
     const bool ok = readFloat(file, "target_distance_m", flight.target_distance_m) &&
         readFloat(file, "track_min_ellipse_ratio", flight.preferred_ellipse_axis_ratio) &&
-        readFloat(file, "shape_probe_interval_seconds", flight.shape_probe_interval_seconds) &&
-        readFloat(file, "shape_probe_min_improvement", flight.shape_probe_min_improvement) &&
         readFloat(file, "shape_probe_angular_speed_radps", flight.shape_probe_angular_speed_radps) &&
         readFloat(file, "light_target_y_offset_ratio", config.light_target_y_offset_ratio) &&
         readFloat(file, "lateral_speed_mps", flight.max_lateral_speed_mps) &&
@@ -180,13 +178,10 @@ bool loadShapeProbeConfig(RuntimeConfig& config) {
         readFloat(file, "front_observe_forward_speed_mps", flight.front_observe_forward_speed_mps);
     if (!ok || flight.target_distance_m <= 0.0f ||
         flight.preferred_ellipse_axis_ratio <= 0.0f || flight.preferred_ellipse_axis_ratio > 1.0f ||
-        flight.shape_probe_interval_seconds <= 0.0f ||
-        flight.shape_probe_min_improvement <= 0.0f || flight.shape_probe_min_improvement > 1.0f ||
         flight.shape_probe_angular_speed_radps <= 0.0f ||
         config.light_target_y_offset_ratio < 0.0f || config.light_target_y_offset_ratio > 0.40f ||
         flight.max_lateral_speed_mps <= 0.0f || flight.max_track_yaw_radps <= 0.0f ||
-        flight.max_forward_speed_mps <= 0.0f || flight.front_observe_forward_speed_mps <= 0.0f ||
-        flight.front_observe_forward_speed_mps > flight.max_forward_speed_mps) {
+        flight.max_forward_speed_mps < 0.0f || flight.front_observe_forward_speed_mps < 0.0f) {
         std::cerr << "[配置] fly_config.yaml 中形状探测参数缺失或无效。\n";
         return false;
     }

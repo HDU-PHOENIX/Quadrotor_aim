@@ -67,8 +67,8 @@ struct StateMachineConfig {
 
     // 起飞与搜索共同使用的目标高度，单位米。
     float flight_height_m = 1.0f;
-    // 搜索阶段目标高度的上下允许误差，单位米。
-    float height_tolerance_m = 0.06f;
+    // 起飞与搜索共用的高度容差，单位米。
+    float height_tolerance_m = 0.03f;
     float target_distance_m = 0.50f;
     float distance_tolerance_m = 0.03f;
     // 目标像素经相机模型换算后的射线，由配置读取函数计算。
@@ -78,10 +78,11 @@ struct StateMachineConfig {
     float guide_tolerance_y = 0.027f;
     float search_timeout_seconds = 30.0f;
     float target_loss_hold_seconds = 1.5f;
-    // 光流/测距高度低于 10 cm 时停止下降并请求停桨。
+    // 光流测距不超过 10 cm 时停止下降并请求停桨。
     float landing_height_m = 0.10f;
     // 进入 Land 后先保持高度一段时间，再开始依赖光流距离判断停桨高度。
     float landing_guard_seconds = 2.0f;
+    // 引导灯跟踪与居中接近的前后速度上限，与穿框速度独立。
     float max_forward_speed_mps = 0.12f;
     float max_lateral_speed_mps = 0.10f;
     // 对应 vertical_speed_mps：搜索高度超出容差时的修正速度，
@@ -96,12 +97,15 @@ struct StateMachineConfig {
     float front_observe_far_ellipse_ratio = 0.65f;
     float front_observe_forward_speed_mps = 0.08f;
     float front_observe_distance_m = 1.5f;
-    float front_stable_seconds = 1.0f;
+    // 轴比连续满足要求的时间，单位秒。
+    float front_stable_seconds = 0.15f;
     // 圆周观察的设定角速度，单位弧度/秒。
     float shape_probe_angular_speed_radps = 0.04f;
-    float shape_probe_interval_seconds = 1.0f;
+    // 主程序与预览共用的轴比趋势窗口时长和均值下降阈值。
+    float shape_probe_interval_seconds = 0.20f;
     float shape_probe_min_improvement = 0.02f;
-    // 前进与后退共用速度上限，面积确认后按 advance_duration_seconds 前飞；
+    // 穿框前飞与后退共用的速度，与引导灯接近速度独立，零值停止对应运动。
+    // 面积确认后按 advance_duration_seconds 前飞；
     // 未触发面积确认时以 advance_timeout_seconds 为总时长兜底。
     float advance_speed_mps = 0.10f;
     float advance_duration_seconds = 1.0f;
@@ -131,7 +135,7 @@ struct RuntimeConfig {
     ArmorParams armor;
     cv::Mat camera_matrix;
     cv::Mat dist_coeffs;
-    int preflight_stable_seconds = 5;
+    int preflight_stable_seconds = 1;
     float light_diameter_m = 0.055f;
     float light_target_y_offset_ratio = 0.30f;
     float armor_target_y_offset_ratio = 0.0f;  // Armor 中心目标向下偏移比例，正值向下
@@ -249,5 +253,6 @@ private:
     float motion_last_x_m_ = 0.0f;
     float motion_last_y_m_ = 0.0f;
     float motion_last_z_m_ = 0.0f;
+    double motion_last_speed_mps_ = 0.0;
     StateMachineDiagnostics diagnostics_{};
 };

@@ -159,6 +159,60 @@ bool trackingError(const ArmorResult& current, const ArmorResult& previous,
     return true;
 }
 
+bool recoverPartial(const LightBar& full, const LightBar& clipped, bool top_clipped,
+                    float axis_uncertainty,
+                    const ArmorResult& previous, const cv::Point2f& previous_center,
+                    cv::Size image_size, ArmorResult& result) {
+    const bool full_left = full.center.x < clipped.center.x;
+    const int full_top = full_left ? 0 : 1;
+    const int full_bottom = full_left ? 3 : 2;
+    const int other_top = full_left ? 1 : 0;
+    const int other_bottom = full_left ? 2 : 3;
+    const int visible = top_clipped ? other_bottom : other_top;
+    const int missing = top_clipped ? other_top : other_bottom;
+    const cv::Point2f observed = top_clipped ? clipped.bottom : clipped.top;
+    const auto inside = [&](const cv::Point2f& point) {
+        return std::isfinite(point.x) && std::isfinite(point.y) &&
+            point.x > 0.0f && point.x < image_size.width - 1 &&
+            point.y > 0.0f && point.y < image_size.height - 1;
+    };
+    if (!inside(full.top) || !inside(full.bottom) || !inside(observed)) return false;
+    const std::vector<cv::Point2f> source{
+        previous.corners[full_top], previous.corners[full_bottom], previous.corners[visible]};
+    const std::vector<cv::Point2f> destination{full.top, full.bottom, observed};
+    const cv::Mat transform = cv::getAffineTransform(source, destination);
+    if (!cv::checkRange(transform)) return false;
+    const double determinant = transform.at<double>(0, 0) * transform.at<double>(1, 1) -
+                               transform.at<double>(0, 1) * transform.at<double>(1, 0);
+    if (determinant <= 0.0) return false;
+    cv::transform(previous.corners, result.corners, transform);
+    const auto& endpoint = result.corners[missing];
+    if (!std::isfinite(endpoint.x) || !std::isfinite(endpoint.y) ||
+        endpoint.x <= 0.0f || endpoint.x >= image_size.width - 1 ||
+        (top_clipped ? endpoint.y >= 0.0f : endpoint.y < image_size.height)) return false;
+    const cv::Point2f axis = (clipped.bottom - clipped.top) / clipped.length;
+    const cv::Point2f offset = endpoint - observed;
+    const float line_error = std::abs(offset.cross(axis));
+    const float line_tolerance = std::max(2.0f, axis_uncertainty);
+    if (line_error > line_tolerance) return false;
+    const float recovered_length = static_cast<float>(cv::norm(offset));
+    if (!std::isfinite(recovered_length) || recovered_length <= clipped.length ||
+        recovered_length / full.length < 0.5f || recovered_length / full.length > 2.0f) return false;
+    // 恢复端点与实际截断灯条必须穿过同一处画面边界。
+    const float boundary = top_clipped ? 0.0f : image_size.height - 1.0f;
+    if (std::abs(axis.y) < 0.5f || std::abs(offset.y) < 1.0f) return false;
+    const float expected_x = observed.x + (boundary - observed.y) * offset.x / offset.y;
+    const float measured_x = observed.x + (boundary - observed.y) * axis.x / axis.y;
+    if (std::abs(expected_x - measured_x) > line_tolerance) return false;
+    if (!armorQuadrilateralCenter(result.corners, result.pixel_center) || !inside(result.pixel_center))
+        return false;
+    double error;
+    if (!trackingError(result, previous, previous_center, error)) return false;
+    result.found = true;
+    result.partial = true;
+    return true;
+}
+
 }  // namespace
 
 bool armorQuadrilateralCenter(const std::vector<cv::Point2f>& corners, cv::Point2f& center) {
@@ -231,7 +285,7 @@ ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params,
                         const ArmorResult* previous) {
     ArmorResult result;
     if (image.empty() || image.type() != CV_8UC3) return result;
-    const bool tracking = previous != nullptr && previous->found;
+    const bool tracking = previous != nullptr && previous->found && !previous->partial;
     cv::Point2f previous_center;
     if (tracking && !quadrilateralCenter(previous->corners, image.size(), previous_center))
         throw std::invalid_argument("Armor 历史四边形无效");
@@ -295,25 +349,44 @@ ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params,
         LightBar light;
         float color_fraction;
     };
+    struct PartialCandidate {
+        LightBar light;
+        bool top_clipped;
+        float axis_uncertainty;
+    };
     std::vector<LightCandidate> lights;
+    std::vector<PartialCandidate> partial_lights;
     for (const auto& contour : contours) {
         const float area = static_cast<float>(cv::contourArea(contour));
         if (area <= 0.0f || area < params.min_area || area > params.max_area || contour.size() < 4)
             continue;
         const cv::Rect bounds = cv::boundingRect(contour);
-        // 灯条超出画面时端点不完整，不能用于中心控制。
-        if (bounds.x <= 0 || bounds.y <= 0 || bounds.br().x >= image.cols || bounds.br().y >= image.rows)
-            continue;
+        const bool top_clipped = bounds.y <= 0;
+        const bool bottom_clipped = bounds.br().y >= image.rows;
+        const bool clipped = top_clipped || bottom_clipped;
+        if (bounds.x <= 0 || bounds.br().x >= image.cols ||
+            (clipped && (!tracking || top_clipped == bottom_clipped))) continue;
         LightBar light = makeLightBar(contour);
         if (!refineLightBar(light, hsv_channels[2])) continue;
         if (light.width <= 0.0f || light.length / light.width < params.min_aspect_ratio ||
             light.length / light.width > params.max_aspect_ratio ||
             90.0f - std::abs(light.angle) > params.max_bar_angle_deg) continue;
+        if (clipped) {
+            if (reliableBarAxis(light)) {
+                // 畸变使灯条略有弯曲，使用实际轮廓相对轴线的包络。
+                const cv::Point2f axis = (light.bottom - light.top) / light.length;
+                float axis_uncertainty = 0.0f;
+                for (const auto& point : contour)
+                    axis_uncertainty = std::max(axis_uncertainty,
+                        static_cast<float>(std::abs((cv::Point2f(point) - light.center).cross(axis))));
+                partial_lights.push_back({light, top_clipped, axis_uncertainty});
+            }
+            continue;
+        }
         const float color_fraction = static_cast<float>(cv::countNonZero(color_seed(bounds))) /
                                      static_cast<float>(bounds.area());
         lights.push_back({light, color_fraction});
     }
-
     float best_score = -std::numeric_limits<float>::infinity();
     double best_tracking_error = std::numeric_limits<double>::infinity();
     for (std::size_t i = 0; i < lights.size(); ++i) {
@@ -352,6 +425,21 @@ ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params,
             }
         }
     }
+    if (!result.found && tracking) {
+        ArmorResult recovered;
+        unsigned int matches = 0;
+        for (const auto& full : lights) {
+            for (const auto& clipped : partial_lights) {
+                ArmorResult candidate;
+                if (recoverPartial(full.light, clipped.light, clipped.top_clipped,
+                                   clipped.axis_uncertainty, *previous, previous_center, image.size(), candidate)) {
+                    recovered = std::move(candidate);
+                    ++matches;
+                }
+            }
+        }
+        if (matches == 1) result = std::move(recovered);
+    }
     if (!result.found && lights.size() == 1 && reliableBarAxis(lights.front().light)) {
         result.single_bar_found = true;
         result.single_bar = lights.front().light;
@@ -381,7 +469,7 @@ ArmorResult ArmorTracker::detect(const cv::Mat& image, const ArmorParams& params
     if (new_timestamp) {
         last_frame_ = now;
         timestamp_valid_ = true;
-        if (result.found) {
+        if (result.found && !result.partial) {
             previous_ = result;
             last_seen_ = now;
         }

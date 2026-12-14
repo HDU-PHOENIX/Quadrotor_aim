@@ -187,8 +187,8 @@ int main(int argc, char** argv) {
               << "[主程序] 目标距离=" << config.flight.target_distance_m << " 米，灯外径="
               << config.light_diameter_m << " 米，停桨高度=" << config.flight.landing_height_m << " 米。\n";
     std::cout << "[主程序] 引导灯大致正对且 Armor 可见后调整二维中心，中心容差="
-              << config.flight.armor.center_tolerance_px << " 像素，单帧中心到位即前飞，调整超时="
-              << config.flight.armor.timeout_seconds << " 秒，完成后进入 FLY_FORWARD。\n"
+              << config.flight.armor.center_tolerance_px
+              << " 像素；当前中心、短时预测中心和机体余速同时满足，并经连续多帧确认后进入 FLY_FORWARD。\n"
               << "[主程序] 引导灯目标像素=(160,"
               << kImageHeight * (0.5f + config.light_target_y_offset_ratio)
               << ")，距离容差=" << config.flight.distance_tolerance_m
