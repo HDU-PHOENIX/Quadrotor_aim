@@ -259,6 +259,7 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
         {"shape_probe_min_improvement", &config.flight.shape_probe_min_improvement},
         {"advance_speed_mps", &config.flight.advance_speed_mps},
         {"advance_duration_seconds", &config.flight.advance_duration_seconds},
+        {"advance_timeout_seconds", &config.flight.advance_timeout_seconds},
         {"retreat_distance_m", &config.flight.retreat_distance_m},
         {"light_diameter_m", &config.light_diameter_m},
         {"light_target_y_offset_ratio", &config.light_target_y_offset_ratio},
@@ -299,6 +300,7 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
         !nonnegative(config.flight.shape_probe_min_improvement) || !positive(config.light_diameter_m) ||
         !positive(config.flight.advance_speed_mps) ||
         !nonnegative(config.flight.advance_duration_seconds) ||
+        !nonnegative(config.flight.advance_timeout_seconds) ||
         !nonnegative(config.flight.retreat_distance_m) ||
         !nonnegative(config.flight.armor_pass_area_ratio) ||
         !nonnegative(config.log_interval_seconds)) {
@@ -626,12 +628,7 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
     const float effective_speed = std::min(config_.advance_speed_mps, config_.max_forward_speed_mps);
     float speed = effective_speed;
     if (state_ == FlightState::FlyForward && !passage_visual_finished_) {
-        if (!forward_handoff_complete_ && (!armor.valid ||
-            (armor.front_geometry_valid && armor.front_axis_ratio_upper < config_.preferred_ellipse_axis_ratio))) {
-            passage_samples_.clear();
-            changeState(FlightState::ArmorAlign, now);
-            return alignArmor(fc, guide, armor, now);
-        }
+        // 进入前飞后不再退回对齐状态，丢失目标时按最后参考方向继续穿越。
         passage_visual_finished_ = forward_handoff_complete_ &&
             now - passage_last_visible_ > std::chrono::duration<double>(config_.armor.max_sample_gap_seconds);
         // 贴近框口时灯条可能被画面边缘截断。面积明显回落的中心不能继续引导。
@@ -662,6 +659,14 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc,
         } else {
             armor_aiming_.trackCenter({}, now);
             if (passage_last_visible_ == previous_update) captureMotionReference(fc);
+        }
+        // 面积未达标时，以 advance_timeout_seconds 为前飞总时长兜底，到时直接后退。
+        if (!forward_handoff_complete_ && elapsed >= config_.advance_timeout_seconds) {
+            use_visual = false;
+            retreat_origin_x_m_ = fc.local_x_m;
+            retreat_origin_y_m_ = fc.local_y_m;
+            changeState(FlightState::FlyBackward, now);
+            elapsed = 0.0f;
         }
     }
     if (state_ == FlightState::FlyForward && forward_handoff_complete_ &&
@@ -1029,8 +1034,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             (target.valid && target.z_m <= config_.target_distance_m + config_.distance_tolerance_m))
             frame_alignment_started_ = now;
     }
-    if ((state_ == FlightState::Search || state_ == FlightState::Track || state_ == FlightState::ArmorAlign ||
-         (state_ == FlightState::FlyForward && !forward_handoff_complete_)) &&
+    if ((state_ == FlightState::Search || state_ == FlightState::Track) &&
         frame_alignment_started_ != std::chrono::steady_clock::time_point{} &&
         now - frame_alignment_started_ >= std::chrono::duration<double>(config_.armor.timeout_seconds)) {
         diagnostics_.armor.timed_out = true;

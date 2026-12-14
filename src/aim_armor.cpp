@@ -128,7 +128,6 @@ float correction(float raw_error, float filtered_error, float angular_error,
 bool loadArmorAimConfig(const cv::FileStorage& file, ArmorAimConfig& config) {
     const std::pair<const char*, float*> fields[] = {
         {"center_tolerance_px", &config.center_tolerance_px},
-        {"armor_align_timeout_seconds", &config.timeout_seconds},
         {"armor_loss_timeout_seconds", &config.loss_timeout_seconds},
         {"armor_center_filter_seconds", &config.filter_seconds},
     };

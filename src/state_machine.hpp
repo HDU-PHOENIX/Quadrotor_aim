@@ -101,9 +101,11 @@ struct StateMachineConfig {
     float shape_probe_angular_speed_radps = 0.04f;
     float shape_probe_interval_seconds = 1.0f;
     float shape_probe_min_improvement = 0.02f;
-    // 前进与后退共用速度上限，面积确认后按配置时长前飞。
+    // 前进与后退共用速度上限，面积确认后按 advance_duration_seconds 前飞；
+    // 未触发面积确认时以 advance_timeout_seconds 为总时长兜底。
     float advance_speed_mps = 0.10f;
     float advance_duration_seconds = 1.0f;
+    float advance_timeout_seconds = 3.0f;
     float retreat_distance_m = 0.40f;
     float armor_pass_area_ratio = 0.18f;
 

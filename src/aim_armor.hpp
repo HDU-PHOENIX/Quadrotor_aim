@@ -8,7 +8,7 @@
 
 struct ArmorAimConfig {
     float center_tolerance_px = 5.0f;
-    float timeout_seconds = 12.0f;
+    float timeout_seconds = 1e6f;  // 不设对齐超时；前飞时长由状态机统一管理
     float loss_timeout_seconds = 2.0f;
     float filter_seconds = 0.10f;
     float response_seconds = 0.15f;

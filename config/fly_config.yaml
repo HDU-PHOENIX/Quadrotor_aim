@@ -66,15 +66,13 @@ front_stable_seconds: 0.15
 # 平移和 yaw 触及上限时共同降低有效角速度，保持圆周速度对应关系。
 shape_probe_angular_speed_radps: 0.5
 # 正面观察质量退化的趋势观察间隔，单位：秒                                           
-shape_probe_interval_seconds: 0.5                                                    
+shape_probe_interval_seconds: 0.2                                                    
 # 当前圆周方向的轴比窗口均值相对最佳窗口下降超过此数值时，反转圆周方向
 shape_probe_min_improvement: 0.02                                                    
 
 # 引导灯目标像素及 Armor 画面中心共用的水平、垂直允许偏差，单位：像素。
 # 当前中心、短时预测中心和移动速度满足条件，并通过短窗口确认后进入 FLY_FORWARD。
 center_tolerance_px: 10.0
-# 从到达近处、连续确认单灯条或首次看见双灯条起，等待框口、居中和视觉接近的总期限，单位：秒。
-armor_align_timeout_seconds: 12.0
 # ARMOR_ALIGN 中 ARMOR 和引导灯同时连续不可见的最长时间，超时进入降落，单位：秒
 armor_loss_timeout_seconds: 5.0
 # 中心偏差的 EMA 时间常数，越小响应越快，单位：秒；0 表示直接使用当前观测。
@@ -92,6 +90,8 @@ advance_speed_mps: 1.0
 armor_pass_area_ratio: 1
 # 面积确认后继续前飞的时间，单位：秒。到时立即后退，设为 0 时在确认当帧后退。
 advance_duration_seconds: 1.0
+# 未触发面积确认时前飞的总时长兜底，单位：秒。超时直接后退，应大于 advance_duration_seconds。
+advance_timeout_seconds: 3.0
 # 从进入后退时的位置开始，沿原航向反方向后退的距离，单位：米；0 表示跳过后退。
 # 使用 LOCAL_POSITION_NED 实测位移，接近目标时减速，完成后进入 LAND。
 # forward_speed_mps 为 0 时关闭前后运动，进入后退阶段后直接降落。
