@@ -59,13 +59,18 @@ double enterArmor(FlightStateMachine& machine, const FcState& fc,
 }
 
 double confirmCenter(FlightStateMachine& machine, const FcState& fc,
-                     const VisionTarget& guide, const ArmorTarget& target, double offset) {
+                     const VisionTarget& guide, const ArmorTarget& target, double offset,
+                     float advance_speed_mps) {
     for (int frame = 1; frame <= 20; ++frame) {
         const double seconds = offset + frame * 0.05;
         const auto command = machine.update(fc, guide, timeAt(seconds), target);
         if (machine.state() == FlightState::FlyForward) {
-            check(command.vx == 0.0f && command.vy == 0.0f,
-                  "确认完成的当帧从零前飞速度起步");
+            check(std::abs(command.vx + advance_speed_mps) < 1e-6f,
+                  "中心稳定确认完成当帧使用配置的前飞速度");
+            if (target.error_x_px == 0.0f)
+                check(command.vy == 0.0f, "水平误差和射线偏移均为零时无横移指令");
+            else
+                check(command.vy * target.error_x_px < 0.0f, "容差边界启程时保留横向纠偏");
             return seconds;
         }
         check(machine.state() == FlightState::ArmorAlign,
@@ -91,7 +96,7 @@ void checkResidualVelocity(const StateMachineConfig& config, FcState fc, const V
         check(machine.diagnostics().armor.centered && machine.diagnostics().armor.motion_settled,
               "静止框口已经满足图像中心和像素速度要求");
         speed = 0.0f;
-        confirmCenter(machine, fc, guide, centered, 90.40);
+        confirmCenter(machine, fc, guide, centered, 90.40, config.advance_speed_mps);
     }
 }
 
@@ -630,7 +635,7 @@ int main() {
               command.vyaw < 0.0f && command.vz < 0.0f,
           "调整状态使用框口二维中心控制 yaw 和升降");
     const double first_forward = confirmCenter(machine, fc, front_guide, observation(0.0f, 0.0f),
-                                                first_center_sample);
+                                                first_center_sample, config.advance_speed_mps);
     check(first_forward <= first_center_sample + 0.5, "低速居中后快速开始前飞");
     command = machine.update(fc, {}, timeAt(first_forward + 0.05), observation(0.0f, 0.0f));
     check(machine.state() == FlightState::FlyForward && command.vx < 0.0f,
@@ -710,7 +715,7 @@ int main() {
               command.vy == 0.0f,
           "重新识别后任一方向仍超出中心区域时继续调整");
     confirmCenter(reacquired, fc, recovery_guide, observation(tolerance, -tolerance),
-                  reacquire_time + 0.20);
+                  reacquire_time + 0.20, config.advance_speed_mps);
 
     FlightStateMachine sustained_guide(config);
     const double sustained_started = enterArmor(sustained_guide, fc, config, 60.0);

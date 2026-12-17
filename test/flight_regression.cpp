@@ -1,5 +1,6 @@
 #include "state_machine.hpp"
 #include "camera_intrinsics.hpp"
+#include <algorithm>
 #include <limits>
 #include <opencv2/core.hpp>
 #include <chrono>
@@ -112,8 +113,83 @@ void checkHeightSpeedControl() {
     std::cout << "PASS: takeoff/hover/correction speed selection, thresholds and safety isolation\n";
 }
 
+void checkPassageLateralControl() {
+    RuntimeConfig runtime;
+    check(loadRuntimeConfig("config/fly_config.yaml", "config/camera_config.yaml",
+                            "config/armor_config.yaml", runtime), "读取穿框横移测试配置");
+    const auto start = std::chrono::steady_clock::now();
+    const auto time = [&](double seconds) {
+        return start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(seconds));
+    };
+    const auto observation = [&](float offset) {
+        ArmorResult result;
+        result.found = true;
+        result.pixel_center = {160.0f + offset,
+            180.0f * (0.5f + runtime.armor_target_y_offset_ratio)};
+        return makeArmorTarget(result, {320, 180}, runtime.camera_matrix,
+                               runtime.dist_coeffs, runtime.armor_target_y_offset_ratio);
+    };
+    const ArmorTarget centered = observation(0.0f);
+    check(centered.valid, "正式相机模型生成有效中心射线");
+    for (float distance : {0.20f, 0.40f, 0.80f}) {
+        for (float heading : {0.0f, 1.2f}) {
+            auto config = runtime.flight;
+            config.target_distance_m = distance;
+            FcState fc;
+            fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+            fc.local_position_valid = fc.heading_valid = true;
+            fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+            fc.local_z_m = -config.flight_height_m;
+            fc.heading_rad = heading;
+            const VisionTarget guide{true, config.guide_ray_x * distance,
+                                      config.guide_ray_y * distance, distance, 1.0f};
+            const auto enterForward = [&](StateMachineConfig parameters) {
+                FlightStateMachine machine(parameters);
+                machine.update(fc, guide, time(0.0));
+                for (int sample = 1; sample <= 10 && machine.state() != FlightState::FlyForward; ++sample)
+                    machine.update(fc, guide, time(sample * 0.05), centered);
+                check(machine.state() == FlightState::FlyForward, "通过正式居中确认进入前飞");
+                return machine;
+            };
+            config.max_lateral_speed_mps = 0.0f;
+            const auto reference = enterForward(config);
+            for (float limit : {0.0f, 0.02f, 0.30f}) {
+                config.max_lateral_speed_mps = limit;
+                const auto initialized = enterForward(config);
+                for (float offset : {0.0f, config.armor.center_tolerance_px * 0.5f,
+                                     -config.armor.center_tolerance_px * 0.5f,
+                                     config.armor.center_tolerance_px * 5.0f,
+                                     -config.armor.center_tolerance_px * 5.0f}) {
+                    auto machine = initialized;
+                    auto comparison = reference;
+                    const ArmorTarget target = observation(offset);
+                    check(target.valid, "左右偏移通过正式相机模型换算");
+                    const auto command = machine.update(fc, guide, time(0.60), target);
+                    const auto control = comparison.update(fc, guide, time(0.60), target);
+                    check(command.vx == control.vx && command.vz == control.vz &&
+                              command.vyaw == control.vyaw && machine.state() == comparison.state(),
+                          "横移反馈不改变前进、升降、yaw 和状态切换");
+                    check(std::abs(command.vy) <= limit + 1e-6f, "横移反馈遵守原有速度上限");
+                    if (offset == 0.0f) {
+                        const float expected = std::clamp(config.advance_speed_mps * centered.center_ray.x,
+                                                           -limit, limit);
+                        check(std::abs(command.vy + expected) < 1e-6f, "中心无偏差时保留原有射线前馈");
+                    } else if (std::abs(offset) > 4.0f * config.armor.center_tolerance_px) {
+                        const float expected = std::clamp(0.44f * target.bearing_error_rad, -limit, limit);
+                        check(command.vx == 0.0f && std::abs(command.vy + expected) < 1e-6f,
+                              "停止前进时左右反馈使用独立增益且不随接近距离改变");
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "通过：穿框独立横移反馈、左右方向、速度上限和其他控制通道\n";
+}
+
 int main() {
     checkHeightSpeedControl();
+    checkPassageLateralControl();
     cv::FileStorage fly("config/fly_config.yaml", cv::FileStorage::READ);
     StateMachineConfig config;
     config.front_stable_seconds = 0.10f;

@@ -257,19 +257,19 @@ ffmpeg -framerate 20 -i armor_flight.h264 -c:v copy armor_flight.mp4
 
 两侧障碍物形成遮挡时，通过引导灯轴比与可见单灯条修正观察方向。完整双灯条配对成功即进入 `ARMOR_ALIGN`，停止圆周与水平平移。
 
-框中心采用去畸变后四个灯条端点的对角线交点，目标像素为 `(160,90)`，计算过程不使用 PnP。居中时使用水平角误差及其变化速度控制 yaw，使用垂直角误差及其变化速度控制升降，此时 `vx` 和 `vy` 为零。位置反馈采用 EMA，速度反馈用于提前减速，并在中心进入位置容差后继续制动。
+框中心采用去畸变后四个灯条端点的对角线交点，计算过程不使用 PnP。当前 `armor_target_y_offset_ratio=0.05`，目标像素为 `(160,99)`。居中时使用水平角误差及其变化速度控制 yaw，使用垂直角误差及其变化速度控制升降。位置反馈采用 EMA，速度反馈用于提前减速，并在中心进入位置容差后继续制动。
 
 配置中的主要参数为：
 
 - `center_tolerance_px` 控制当前中心和短时预测中心的水平、垂直允许偏差，当前为 `10.0` 像素。
 - `target_distance_m`、`distance_tolerance_m`：引导灯粗接近的距离目标及容差，当前为 `0.40`、`0.10` 米；当前距离首次不大于 `0.50` 米时停止径向前进。
 - `armor_center_filter_seconds`：Armor 中心反馈的 EMA 时间常数，当前为 `0.05` 秒。
-- `armor_response_seconds` 控制中心预测、速度制动和接近框口时的起步加速时间，当前为 `0.20` 秒。此项可选，缺少时使用 `0.15` 秒。
-- `vertical_speed_mps`、`yaw_max_radps`：Armor 垂直速度和偏航角速度上限，分别为 `0.10` 米/秒、`0.50` 弧度/秒。
+- `armor_response_seconds` 用于中心位置预测、偏航与升降制动以及机体余速检查，当前为 `0.20` 秒。此项可选，缺少时使用 `0.15` 秒。
+- `vertical_speed_mps` 和 `yaw_max_radps` 分别限制垂直速度和偏航角速度，当前为 `0.25` 米/秒和 `0.50` 弧度/秒。
 - `armor_loss_timeout_seconds` 控制框口和引导灯同时连续不可见的最长时间，当前为 `5.0` 秒。
 - 等待框口与中心调整持续进行，目标丢失保护仍使用 `armor_loss_timeout_seconds`。
 
-调试参数不设置经验上限，各类超时、速度和观察距离可独立配置。时间、距离和速度大小使用非负有限数值。`distance_tolerance_m` 和 `light_diameter_m` 需要大于零。`forward_speed_mps` 只管理引导灯跟踪与居中接近，`advance_speed_mps` 单独管理穿框前飞与后退，两者均允许零值且没有数值上限。`armor_center_filter_seconds=0` 直接使用当前观测。`armor_response_seconds=0` 关闭预测、速度制动和起步渐变，中心位置及短窗口确认继续执行。`advance_duration_seconds=0` 时在面积确认当帧开始后退。`retreat_distance_m=0` 时跳过后退，直接进入 `LAND`。识别阈值保留类型、有限性和有效区间顺序。通信频率需能表示非零微秒周期，硬件及协议参数使用支持的取值。
+调试参数不设置经验上限，各类超时、速度和观察距离可独立配置。时间、距离和速度大小使用非负有限数值。`distance_tolerance_m` 和 `light_diameter_m` 需要大于零。`forward_speed_mps` 只管理引导灯跟踪与居中接近，`advance_speed_mps` 单独管理穿框前飞与后退，两者均允许零值且没有数值上限。`armor_center_filter_seconds=0` 直接使用当前观测。`armor_response_seconds=0` 关闭预测、速度制动和余速限制，中心位置及短窗口确认继续执行。`advance_duration_seconds=0` 时在面积确认当帧开始后退。`retreat_distance_m=0` 时跳过后退，直接进入 `LAND`。识别阈值保留类型、有限性和有效区间顺序。通信频率需能表示非零微秒周期，硬件及协议参数使用支持的取值。
 
 `ARMOR_ALIGN` 每帧检测框口和引导灯。框口丢失第一帧输出零速度。连续丢失两帧且当前引导灯有效时，按已确认的圆周方向恢复观察和高度修正，保持停止径向接近。重新识别完整框口的当帧停止圆周并恢复中心控制。两种参考均不可见时输出零速度，连续达到 `armor_loss_timeout_seconds` 后进入 `LAND`。
 
@@ -277,7 +277,7 @@ ffmpeg -framerate 20 -i armor_flight.h264 -c:v copy armor_flight.mp4
 
 单根灯条只有顶部或底部端点出画时，可以使用另一根完整灯条、当前可见端点及近期完整四边形恢复中心。完整参考超过 `4 / send_rate_hz` 秒后失效，残缺观测不会刷新该期限。两条都截断、侧向出画或配对有歧义时不恢复中心。恢复中心继续参与反馈，裁剪后的可见面积仅用于显示，不作为完整尺度增长或启程确认的依据。
 
-程序使用最近至多四个连续有效观测及其时间戳，通过最小二乘估计中心像素和视线角误差的移动速度。至少取得三个观测后，才开始判断运动是否满足切换条件。每个方向都要求当前偏差和预测偏差 `e + armor_response_seconds * velocity` 落在 `center_tolerance_px` 内，同时 `abs(velocity) * armor_response_seconds <= 0.5 * center_tolerance_px`。当前 10 像素容差包含 `x=150..170、y=80..100` 的边界。
+程序使用最近至多四个连续有效观测及其时间戳，通过最小二乘估计中心像素和视线角误差的移动速度。至少取得三个观测后，才开始判断运动是否满足切换条件。每个方向都要求当前偏差和预测偏差 `e + armor_response_seconds * velocity` 落在 `center_tolerance_px` 内，同时 `abs(velocity) * armor_response_seconds <= 0.5 * center_tolerance_px`。当前 10 像素容差包含 `x=150..170、y=89..109` 的边界。
 
 最近四次确认中至少三次满足这些条件，且最新一次满足时确认中心稳定。20 Hz 下，从首帧静止居中开始最早需要五帧，约 `0.20` 秒。重复时间戳不会重复确认。观测丢失、间隔超过 `4 / send_rate_hz`、时间倒退，或相邻中心跳变超过四倍像素容差时，程序重新建立速度估计和确认历史。
 
@@ -289,7 +289,7 @@ ffmpeg -framerate 20 -i armor_flight.h264 -c:v copy armor_flight.mp4
 
 ### 前飞、后退与降落
 
-`FLY_FORWARD` 使用 `armor_response_seconds` 作为起步加速时间。只要框口仍在持续跟踪，程序就根据中心误差修正横向速度、yaw 和高度，容差内的小偏差也参与控制。偏差超过容差时逐步降低前进速度，达到两倍容差时暂停前进。进入前飞后保持该状态，完整框口的面积确认后使用 `advance_duration_seconds` 计时，尚未确认时使用 `advance_timeout_seconds` 限制前飞时间。
+进入 `FLY_FORWARD` 的当帧就按 `advance_speed_mps` 计算前飞指令。只要框口仍在持续跟踪，程序就根据中心误差修正横向速度、yaw 和高度，容差内的小偏差也参与控制。偏差超过容差时逐步降低前进速度，达到两倍容差时暂停前进。进入前飞后保持该状态，完整框口的面积确认后使用 `advance_duration_seconds` 计时，尚未确认时使用 `advance_timeout_seconds` 限制前飞时间。
 
 框口四边形面积除以整幅图像面积得到 `area_ratio`。取连续观测的首帧和最近三帧，要求面积至少增大两次，任一次回落不超过 3%。相对首帧的线性尺度增大至少 10%，实测前进至少 0.02 米，面积达到 `armor_pass_area_ratio` 且中心稳定时，开始穿越计时。计算方式见 [飞行控制说明](control.md)。
 

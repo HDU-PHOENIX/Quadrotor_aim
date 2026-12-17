@@ -87,10 +87,8 @@ struct Scenario {
         approach_x_m = fc.local_x_m;
         approach_y_m = fc.local_y_m;
         approach_heading_rad = fc.heading_rad;
-        const float expected_speed = config.armor.response_seconds == 0.0f
-            ? -config.advance_speed_mps : 0.0f;
-        check(std::abs(command.vx - expected_speed) < 1e-6f,
-              "视觉接近的起步速度使用独立穿框速度及响应时间");
+        check(std::abs(command.vx + config.advance_speed_mps) < 1e-6f,
+              "中心稳定时进入前飞当帧即输出独立配置的穿框速度");
         if (commit) commitPassage();
     }
 
@@ -164,15 +162,13 @@ struct Scenario {
 };
 
 void checkStateBoundaries(const StateMachineConfig& config) {
-    Scenario ramped(config, 0.0f, false);
-    const float ramp_interval = config.armor.response_seconds;
+    Scenario centered(config, 0.0f, false);
     const float speed_limit = config.advance_speed_mps;
-    ramped.update(ramped.approach_started + ramp_interval * 0.5, ramped.projectedGate());
-    check(std::abs(ramped.command.vx + 0.5f * speed_limit) < 1e-6f,
-          "起步时间过半时前飞速度为有效上限的一半");
-    ramped.update(ramped.approach_started + config.armor.response_seconds, ramped.projectedGate());
-    check(std::abs(ramped.command.vx + speed_limit) < 1e-6f,
-          "起步结束后达到独立配置的穿框速度");
+    for (double elapsed : {0.05, 0.10, 0.20}) {
+        centered.update(centered.approach_started + elapsed, centered.projectedGate());
+        check(std::abs(centered.command.vx + speed_limit) < 1e-6f,
+              "持续居中时各控制周期保持配置的穿框速度");
+    }
 
     Scenario visual(config, 0.0f, false);
     ArmorTarget drifting;
@@ -182,12 +178,12 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     drifting.bearing_error_rad = std::atan(drifting.error_x_px / 185.0f);
     drifting.elevation_error_rad = std::atan(drifting.error_y_px / 185.0f);
     drifting.area_ratio = visual.projectedGate().area_ratio;
-    visual.update(visual.approach_started + ramp_interval * 0.25, drifting);
+    visual.update(visual.approach_started + 0.05, drifting);
     check(visual.machine.state() == FlightState::FlyForward &&
               visual.machine.needsArmorObservation() && visual.command.vz < 0.0f &&
               (visual.command.vyaw < 0.0f || visual.command.vy < 0.0f),
           "面积条件满足前持续使用当前视觉中心修正方向与高度");
-    visual.update(visual.approach_started + ramp_interval * 0.5);
+    visual.update(visual.approach_started + 0.10);
     check(visual.machine.state() == FlightState::FlyForward && visual.command.vx < 0.0f &&
               visual.command.vyaw == 0.0f && visual.command.vz == 0.0f &&
               !visual.machine.diagnostics().shape_probe_active && !visual.machine.passageCommitted(),
@@ -256,10 +252,10 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     visible_drift.bearing_error_rad = std::atan(visible_drift.error_x_px / 185.0f);
     visible_drift.elevation_error_rad = std::atan(visible_drift.error_y_px / 185.0f);
     auto approach_drift = visible_drift;
-    approach_drift.area_ratio = ramped.projectedGate().area_ratio;
-    ramped.update(ramped.seconds + 0.05, approach_drift);
-    check(ramped.machine.state() == FlightState::FlyForward && !ramped.machine.passageCommitted() &&
-              std::abs(ramped.command.vx + 0.5f * speed_limit) < 1e-6f,
+    approach_drift.area_ratio = centered.projectedGate().area_ratio;
+    centered.update(centered.seconds + 0.05, approach_drift);
+    check(centered.machine.state() == FlightState::FlyForward && !centered.machine.passageCommitted() &&
+              std::abs(centered.command.vx + 0.5f * speed_limit) < 1e-6f,
           "面积确认前偏差达到容差的 1.5 倍时前飞速度减至有效上限的一半");
     const double committed_at = continued.forward_started;
     continued.update(committed_at + 0.05, visible_drift);
@@ -562,7 +558,7 @@ void checkConfiguration(const StateMachineConfig& parameters) {
     auto disabled_forward = parameters;
     disabled_forward.max_forward_speed_mps = 0.0f;
     Scenario no_forward_axis(disabled_forward, 0.0f, false);
-    no_forward_axis.update(no_forward_axis.approach_started + disabled_forward.armor.response_seconds,
+    no_forward_axis.update(no_forward_axis.approach_started + 0.05,
                            no_forward_axis.projectedGate());
     check(no_forward_axis.machine.state() == FlightState::FlyForward &&
           std::abs(no_forward_axis.command.vx + disabled_forward.advance_speed_mps) < 1e-6f,
@@ -575,7 +571,7 @@ void checkConfiguration(const StateMachineConfig& parameters) {
     auto zero_advance = parameters;
     zero_advance.advance_speed_mps = 0.0f;
     Scenario stationary(zero_advance, 0.0f, false);
-    stationary.update(stationary.approach_started + zero_advance.armor.response_seconds,
+    stationary.update(stationary.approach_started + 0.05,
                       stationary.projectedGate());
     check(stationary.machine.state() == FlightState::FlyForward && stopped(stationary.command),
           "穿框速度设为零时停止平移，接近速度不会重新提供前飞速度");

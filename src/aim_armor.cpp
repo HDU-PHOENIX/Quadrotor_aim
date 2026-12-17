@@ -279,8 +279,11 @@ FcCommand ArmorAiming::update(const ArmorTarget& target,
         return command;
     }
     const bool new_sample = updateFilter(target, now);
-    // 居中容差用于确认启程，前飞期间持续修正容差以内的偏差。
-    command = centerCommand(target, flying_forward ? 0.0f : config_.center_tolerance_px);
+    // 居中判定使用完整容差；对齐阶段的控制死区取一半，
+    // 使位置修正进入容差后平滑收缩，避免在容差边界跳变消失。
+    const float control_deadband_px = flying_forward ? 0.0f
+        : config_.center_tolerance_px * 0.5f;
+    command = centerCommand(target, control_deadband_px);
     diagnostics_.loss_seconds = 0.0f;
     diagnostics_.filtered_x_px = filtered_x_px_;
     diagnostics_.filtered_y_px = filtered_y_px_;

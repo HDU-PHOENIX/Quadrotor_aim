@@ -6,10 +6,17 @@
 
 #include <chrono>
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <deque>
 #include <string>
 #include <utility>
+
+namespace flight_detail {
+inline constexpr unsigned int kSingleBarConfirmations = 3;
+inline bool positive(float value) { return std::isfinite(value) && value > 0.0f; }
+inline bool nonnegative(float value) { return std::isfinite(value) && value >= 0.0f; }
+}
 
 // 状态机只负责把飞控状态和视觉结果转换成速度设定值，
 // 不直接操作串口，也不负责切换飞控模式或解锁。
@@ -190,18 +197,30 @@ public:
                      const ArmorTarget& armor = {});
 
 private:
+    static constexpr float kMinRetainedArea = 0.97f;
+
+    // 状态切换、观测时序和异常处理。
     void resetTrackingHistory(bool reset_probe_direction = true);
     void changeState(FlightState next, std::chrono::steady_clock::time_point now);
-    float clamp(float value, float limit) const;
     bool freshAndUsable(const FcState& fc) const;
     FcCommand zeroCommand() const;
+    FcCommand updateTracking(const VisionTarget& target, const ArmorTarget& armor,
+                             std::chrono::steady_clock::time_point now, bool correct_oblique = false);
+    FcCommand updateAlignment(const FcState& fc, const VisionTarget& guide, const ArmorTarget& armor,
+                              std::chrono::steady_clock::time_point now);
+    FcCommand updateMotion(const FcState& fc, std::chrono::steady_clock::time_point now,
+                           const ArmorTarget& armor, const VisionTarget& guide);
+
+    // 视觉反馈和运动计算由 flight_control.cpp 实现。
+    float clamp(float value, float limit) const;
+    static float approachScale(const ArmorTarget& armor, float tolerance);
     void captureMotionReference(const FcState& fc);
     FcCommand trackGuide(const VisionTarget& target, const ArmorTarget& armor,
-                         std::chrono::steady_clock::time_point now, bool correct_oblique = false);
+                         std::chrono::steady_clock::time_point now, float dt, bool correct_oblique);
     FcCommand alignArmor(const FcState& fc, const VisionTarget& guide, const ArmorTarget& armor,
-                         std::chrono::steady_clock::time_point now);
-    FcCommand moveAlongHeading(const FcState& fc, std::chrono::steady_clock::time_point now,
-                               const ArmorTarget& armor = {}, const VisionTarget& guide = {});
+                         bool front, FcCommand command);
+    FcCommand moveAlongHeading(const FcState& fc, const ArmorTarget& armor, cv::Point2f heading,
+                               float speed, const FcCommand* visual_command) const;
     bool passageAreaReady(const FcState& fc, const ArmorTarget& armor,
                           std::chrono::steady_clock::time_point now);
 

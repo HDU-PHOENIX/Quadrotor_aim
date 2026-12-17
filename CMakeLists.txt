@@ -24,7 +24,7 @@ endif()
 
 # 视觉、参数读取和状态控制由各程序共用，只编译一次。
 add_library(vision_control STATIC src/aim_armor.cpp src/armor_detector.cpp
-    src/light_detector.cpp src/state_machine.cpp)
+    src/light_detector.cpp src/flight_control.cpp src/state_machine.cpp)
 target_include_directories(vision_control PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(vision_control PUBLIC ${OpenCV_LIBS} pthread m)
 

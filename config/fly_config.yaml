@@ -36,7 +36,7 @@ light_target_y_offset_ratio: 0.35
 # Armor 中心的目标位置相对画面中心向下偏移的比例；正值向下，负值向上。
 # 0 表示以画面正中心为目标，ArmorAlign 和前飞阶段均以此为高度对齐基准。
 # 引导灯可见时仍使用 light_target_y_offset_ratio 控制高度，看到 Armor 后切换到此参数。
-armor_target_y_offset_ratio: 0.05
+armor_target_y_offset_ratio: 0.15
 # 引导灯跟踪及居中接近的前后速度上限，独立于 advance_speed_mps，无数值上限；0 停止接近。
 forward_speed_mps: 0.60                                                              
 # 跟踪阶段的最大左右平移速度                                                         
@@ -63,20 +63,21 @@ shape_probe_angular_speed_radps: 0.5
 
 # 引导灯目标像素及 Armor 画面中心共用的水平、垂直允许偏差，单位：像素。
 # 当前中心、短时预测中心和移动速度满足条件，并通过短窗口确认后进入 FLY_FORWARD。
-center_tolerance_px: 10.0
+center_tolerance_px: 5.0
 # ARMOR_ALIGN 中 ARMOR 和引导灯同时连续不可见的最长时间，超时进入降落，单位：秒
 armor_loss_timeout_seconds: 5.0
 # 中心偏差的 EMA 时间常数，越小响应越快，单位：秒；0 表示直接使用当前观测。
 armor_center_filter_seconds: 0.05
-# 中心预测与制动的响应时间，同时作为接近框口时的起步加速时长，单位：秒。
-# 0 表示关闭预测、速度制动和起步渐变，保留中心位置及短窗口确认。
+# 中心位置预测、偏航与升降制动、机体余速检查使用的响应时间，单位为秒。
+# 设为 0 时关闭预测、速度制动和余速限制，保留中心位置及短窗口确认。
 armor_response_seconds: 0.20
 
 # 大致正对、框口中心稳定且机体余速足够低时开始前飞接近。
 # 框口可见时持续修正横移、yaw 和高度，出画后按最后参考继续通过。
 # 穿框前飞速度及后退速度上限，单位：米/秒，独立于 forward_speed_mps，无数值上限。
+# 进入前飞当帧即按此速度计算指令，中心偏差和各轴速度上限仍会影响输出。
 # 0 停止穿框前后运动，前飞期限到达后进入降落；中心修正及其他方向的速度限制继续使用。
-advance_speed_mps: 1.0
+advance_speed_mps: 0.6
 # 两根灯条围成的框口面积占整幅图像的比例；达到此值且连续增长、中心稳定时启动计时。
 # 0 表示取消面积大小门槛，仍要求连续增长及实际前进；面积为 1 表示占满整幅画面。
 armor_pass_area_ratio: 0.35
