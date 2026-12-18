@@ -64,6 +64,18 @@ void checkOrbitKinematics() {
     check(limited.angular_speed_radps < config.shape_probe_angular_speed_radps &&
           std::abs(limited.command.vx + 0.01f) < 1e-6f,
           "前后切向分量达到上限时共同降低圆周角速度");
+    config.front_observe_forward_speed_mps = config.max_track_yaw_radps = 0.50f;
+    config.shape_probe_angular_speed_radps = 0.50f;
+    for (float x : {-0.06f, 0.06f}) {
+        const int direction = x > 0 ? -1 : 1;
+        const auto orbit = makeShapeProbeMotion(config, {true, x, 0.0f, 1.2f, 0.7f}, direction, -0.30f, 0.0f);
+        const auto& command = orbit.command;
+        const double omega = (1.2 * command.vy - x * command.vx) / (1.44 + x*x);
+        check(1.2 * command.vx + x * command.vy < 0.0 &&
+                  std::abs(std::abs(command.vy) - config.max_lateral_speed_mps) < 1e-6 &&
+                  std::abs(omega + command.vyaw) < 1e-6 && omega * direction > 0.0,
+              "远处横向速度饱和时同时保留距离修正和配套的圆周偏航");
+    }
 }
 
 void checkAxisRatioTrend() {
@@ -285,7 +297,7 @@ void checkSingleBarFlightControl() {
     check(paired.state() == FlightState::ArmorAlign &&
               !paired.diagnostics().shape_probe_active && paired_command.vx == 0.0f &&
               paired_command.vy == 0.0f && paired_command.vz < 0.0f,
-          "完整框口立即停止平移和圆周，优先提供中心高度控制");
+          "未开始圆周时由完整框口提供中心高度控制，忽略附带的单灯条提示");
 
     guide.ellipse_axis_ratio = 1.0f;
     FlightStateMachine no_frame(config);
@@ -357,6 +369,7 @@ void checkSingleBarImageControl() {
     };
     FcState fc;
     fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+    fc.local_position_valid = fc.heading_valid = true;
     fc.height_m = fc.optical_flow_distance_m = config.flight.flight_height_m;
     for (int bar_x : {100, 220}) {
         cv::Mat image = cv::Mat::zeros(180, 320, CV_8UC3);
@@ -366,7 +379,12 @@ void checkSingleBarImageControl() {
                       bar_color, cv::FILLED);
         ArmorTracker tracker;
         FlightStateMachine machine(config.flight);
-        for (int frame = 0; frame <= 3; ++frame) {
+        for (int frame = 0; frame <= 4; ++frame) {
+            if (frame == 4) {
+                const int opposite_x = image.cols - bar_x;
+                cv::rectangle(image, cv::Point(opposite_x - 3, 60), cv::Point(opposite_x + 3, 112),
+                              bar_color, cv::FILLED);
+            }
             const auto now = time(frame * 0.05);
             const auto light = detectLight(image, config.light, config.light_diameter_m,
                                             config.focal_x_px);
@@ -374,14 +392,20 @@ void checkSingleBarImageControl() {
             const auto detection = tracker.detect(image, config.armor, now,
                                                     config.flight.armor.max_sample_gap_seconds);
             const auto armor = makeArmorTarget(detection, image.size(), config.camera_matrix,
-                                                config.dist_coeffs);
-            check(light.found && guide.valid && detection.single_bar_found && !detection.found &&
-                      armor.single_bar_valid && !armor.valid && !armor.front_geometry_valid,
-                  "正式检测器从实际配置绘制图像得到引导灯与独立单灯条");
+                                                config.dist_coeffs, config.armor_target_y_offset_ratio);
             const auto command = machine.update(fc, guide, now, armor);
-            check(machine.state() == FlightState::Track && !machine.passageCommitted(),
-                  "单灯条图像不产生完整框口或触发前飞状态");
-            if (frame != 3) continue;
+            check(light.found && guide.valid && !machine.passageCommitted(),
+                  "单灯条与首次完整框口观测均不能启动穿越计时");
+            if (frame < 4) {
+                check(detection.single_bar_found && !detection.found && armor.single_bar_valid &&
+                          !armor.valid && !armor.front_geometry_valid && machine.state() == FlightState::Track,
+                      "正式检测器从实际配置绘制图像得到引导灯与独立单灯条");
+            } else {
+                check(detection.found && armor.valid && !armor.partial &&
+                          machine.state() == FlightState::ArmorAlign && command.vz < 0.0f,
+                      "首次识别双灯条时开始按框中心调整高度");
+            }
+            if (frame < 3) continue;
             const int direction = bar_x < 160 ? 1 : -1;
             const auto& diagnostics = machine.diagnostics();
             const double radius_squared = guide.x_m * guide.x_m + guide.z_m * guide.z_m;
@@ -389,7 +413,7 @@ void checkSingleBarImageControl() {
                 (guide.z_m * command.vy - guide.x_m * command.vx) / radius_squared;
             check(diagnostics.shape_probe_active && diagnostics.shape_probe_direction == direction &&
                       std::abs(angular_translation - direction * diagnostics.shape_probe_angular_speed_radps) < 1e-6,
-                  "实际图像经检测和状态机使左右遮挡方向参与圆周速度输出并满足运动学关系");
+                  "左右遮挡决定圆周方向，首次恢复双灯条时仍保持同方向切向速度");
         }
     }
 }
@@ -460,19 +484,20 @@ void checkArmorPriorityAndOrbit() {
     auto command = priority.update(fc, guide, time(0.05));
     check(priority.diagnostics().shape_probe_active && command.vyaw < 0.0f,
           "没有框口观测时按照引导灯轴比执行圆周修正");
+    const auto direction = priority.diagnostics().shape_probe_direction;
     command = priority.update(fc, guide, time(0.10), left_above);
     ArmorAiming expected_center(config.armorAimConfig());
     expected_center.reset(time(0.10));
     const auto center_command = expected_center.trackCenter(left_above, time(0.10));
-    check(priority.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy == 0.0f &&
-              command.vz < 0.0f && !priority.diagnostics().shape_probe_active &&
-              std::abs(command.vyaw - center_command.vyaw) < 1e-6 &&
+    check(priority.state() == FlightState::ArmorAlign && command.vx < 0.0f &&
+              priority.diagnostics().shape_probe_active && priority.diagnostics().shape_probe_direction == direction &&
+              command.vy > 0.0f && command.vyaw < 0.0f && command.vz < 0.0f &&
               std::abs(command.vz - center_command.vz) < 1e-6 && !priority.passageCommitted(),
-          "完整框口可见当帧停止圆周和水平平移，仅由框中心控制高度与 yaw");
+          "引导灯圆周期间出现完整框口，当帧延续绕行方向与距离修正并采用框中心高度");
     command = priority.update(fc, guide, time(0.15), centered);
-    check(!priority.diagnostics().shape_probe_active && priority.state() == FlightState::ArmorAlign &&
-              command.vx == 0.0f && command.vy == 0.0f && !priority.passageCommitted(),
-          "框口进入中心后继续检查稳定条件，短暂居中不启动圆周或前飞");
+    check(priority.diagnostics().shape_probe_active && priority.state() == FlightState::ArmorAlign &&
+              command.vy > 0.0f && command.vyaw < 0.0f && !priority.passageCommitted(),
+          "斜视时框中心短暂进入容差范围也继续圆周修正");
 
     FlightStateMachine braking(config);
     braking.update(fc, guide, time(1.0));
@@ -494,16 +519,46 @@ void checkArmorPriorityAndOrbit() {
     bool corrected = false;
     for (int frame = 1; frame <= 12; ++frame) {
         command = oblique.update(fc, guide, time(2.0 + frame * 0.05), centered);
-        check(oblique.state() == FlightState::ArmorAlign && command.vx == 0.0f,
-              "引导灯轴比持续偏低时框口居中也不能开始前飞");
+        check(oblique.state() == FlightState::ArmorAlign && !oblique.passageCommitted() &&
+                  std::abs(command.vx) <= config.front_observe_forward_speed_mps,
+              "引导灯轴比持续偏低时框口居中也只能执行限速修正");
         if (oblique.diagnostics().shape_probe_active && command.vy * command.vyaw < 0.0f)
             corrected = true;
     }
     check(corrected, "双灯条稳定居中但仍明显斜视时通过引导灯继续圆周修正");
     auto front = guide;
-    front.ellipse_axis_ratio = 1.0f;
-    for (int frame = 1; frame <= 60 && oblique.state() == FlightState::ArmorAlign; ++frame)
+    front.ellipse_axis_ratio = 0.92f;
+    for (int frame = 1; frame <= 8; ++frame) {
         command = oblique.update(fc, front, time(2.60 + frame * 0.05), centered);
+        check(oblique.state() == FlightState::ArmorAlign && oblique.diagnostics().shape_probe_active &&
+                  command.vy * command.vyaw < 0.0f,
+              "刚超过粗略正面门槛且双灯条可见时继续回正");
+    }
+    front.ellipse_axis_ratio = 1.0f;
+    oblique.update(fc, front, time(3.05), centered);
+    auto marginal = front;
+    marginal.ellipse_axis_ratio = 0.92f;
+    for (int frame = 1; frame <= 4; ++frame) {
+        oblique.update(fc, marginal, time(3.05 + frame * 0.05), centered);
+        check(oblique.diagnostics().shape_probe_active, "单帧高评分不能提前放宽正面要求");
+    }
+    oblique.update(fc, front, time(3.30), centered);
+    oblique.update(fc, front, time(3.35), centered);
+    command = oblique.update(fc, front, time(3.40));
+    check(oblique.diagnostics().shape_probe_active && command.vy * command.vyaw < 0.0f,
+          "正面确认期间双灯条短暂失配仍保持绕行");
+    for (int frame = 1; frame <= 20; ++frame) {
+        command = oblique.update(fc, front, time(3.40 + frame * 0.05), centered);
+        check(oblique.state() == FlightState::ArmorAlign && !oblique.passageCommitted(),
+              "恢复正面观测后距离仍然过远时禁止进入穿越");
+        if (frame <= 3)
+            check(oblique.diagnostics().shape_probe_active, "双灯条正面观测未持续足够时间时保持圆周");
+    }
+    check(!oblique.diagnostics().shape_probe_active && command.vx < 0.0f && command.vy == 0.0f,
+          "正面稳定且距离过远时停止圆周，继续接近框口");
+    front.z_m = config.target_distance_m;
+    for (int frame = 1; frame <= 20 && oblique.state() == FlightState::ArmorAlign; ++frame)
+        command = oblique.update(fc, front, time(4.40 + frame * 0.05), centered);
     check(oblique.state() == FlightState::FlyForward && !oblique.diagnostics().shape_probe_active &&
               command.vy == 0.0f,
           "引导灯恢复正面观测且框口保持居中后停止圆周并进入前飞");
@@ -569,32 +624,33 @@ void checkApproachPhasesAndObservationSwitches() {
     for (int frame = 1; frame <= 3; ++frame)
         command = seen_bar.update(fc, moderate, time(1.0 + frame * 0.05), right);
     check(seen_bar.state() == FlightState::Track && seen_bar.diagnostics().shape_probe_active &&
-              seen_bar.diagnostics().shape_probe_direction == -1 && command.vx == 0.0f &&
+              seen_bar.diagnostics().shape_probe_direction == -1 && command.vx < 0.0f &&
+              std::abs(command.vx) <= config.front_observe_forward_speed_mps &&
               std::abs(seen_bar.diagnostics().required_shape_ratio - config.preferred_ellipse_axis_ratio) < 1e-6f,
-          "远处看到单灯条后停止径向前进，使用最终轴比门槛并按遮挡关系修正方向");
+          "确认单灯条后使用最终轴比要求，按遮挡关系绕行并修正偏远的距离");
     command = seen_bar.update(fc, moderate, time(1.20));
-    check(command.vx == 0.0f && seen_bar.diagnostics().shape_probe_direction == -1 &&
+    check(command.vx < 0.0f && seen_bar.diagnostics().shape_probe_direction == -1 &&
               seen_bar.diagnostics().shape_probe_active,
-          "单灯条短暂消失不会恢复远处前进或重置已经确认的圆周方向");
+          "单灯条短暂消失时引导灯继续控制距离并保持已确认的圆周方向");
 
     for (int cycle = 0; cycle < 5; ++cycle) {
         const double at = 1.25 + cycle * 0.10;
         command = seen_bar.update(fc, moderate, time(at), full);
-        check(seen_bar.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
-                  command.vy == 0.0f && command.vz < 0.0f && command.vyaw > 0.0f &&
-                  !seen_bar.diagnostics().shape_probe_active,
-              "双灯条重获时立即停止圆周，持续由框中心修正高度与 yaw");
+        check(seen_bar.state() == FlightState::ArmorAlign && command.vx < 0.0f &&
+                  command.vy < 0.0f && command.vz < 0.0f && command.vyaw > 0.0f &&
+                  seen_bar.diagnostics().shape_probe_active && seen_bar.diagnostics().shape_probe_direction == -1,
+              "双灯条重获时保持圆周和引导灯距离控制，垂直速度由框中心控制");
         command = seen_bar.update(fc, moderate, time(at + 0.05), right);
-        check(seen_bar.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
-                  command.vy == 0.0f && command.vz == 0.0f && command.vyaw == 0.0f &&
-                  !seen_bar.diagnostics().shape_probe_active &&
+        check(seen_bar.state() == FlightState::ArmorAlign && command.vx < 0.0f &&
+                  command.vy < 0.0f && command.vyaw > 0.0f && !seen_bar.passageCommitted() &&
+                  seen_bar.diagnostics().shape_probe_active &&
                   seen_bar.diagnostics().shape_probe_direction == -1,
-              "单双灯条反复交替时暂停运动，保持已经确认的圆周方向");
+              "单双灯条反复交替时保持同向圆周及测距控制，不进入穿越");
     }
     command = seen_bar.update(fc, moderate, time(1.75), right);
-    check(seen_bar.diagnostics().shape_probe_active && command.vx == 0.0f &&
+    check(seen_bar.diagnostics().shape_probe_active && command.vx < 0.0f &&
               command.vy < 0.0f && command.vyaw > 0.0f,
-          "交替观测结束后连续两帧只剩右灯条时按原方向恢复圆周");
+          "交替观测结束后连续两帧只剩右灯条时按原方向继续圆周");
 
     FlightStateMachine distance_stop(config);
     distance_stop.update(fc, far, time(3.0));
@@ -603,8 +659,12 @@ void checkApproachPhasesAndObservationSwitches() {
     check(command.vx >= 0.0f, "距离达到接近容差边界后停止向前接近");
     for (int frame = 1; frame <= 10; ++frame)
         command = distance_stop.update(fc, guideAt(1.2f, 1.0f), time(3.05 + frame * 0.05));
-    check(command.vx == 0.0f && !distance_stop.diagnostics().shape_probe_active,
-          "进入近处修正后测距变大仍保持停止前进，不重新拉回设定距离");
+    check(command.vx < 0.0f && std::abs(command.vx) <= config.front_observe_forward_speed_mps &&
+              !distance_stop.diagnostics().shape_probe_active,
+          "近处测距再次偏远时恢复限速接近，正面观测保持稳定");
+    command = distance_stop.update(fc, {}, time(3.60));
+    check(distance_stop.state() == FlightState::Track && command.vx == 0.0f,
+          "近处修正期间丢失引导灯时不再使用历史距离继续接近");
 
     for (bool by_distance : {true, false}) {
         auto limited = config;
@@ -614,30 +674,42 @@ void checkApproachPhasesAndObservationSwitches() {
         const int confirmed_frame = by_distance ? 1 : 3;
         for (int frame = 1; frame < confirmed_frame + 10; ++frame) {
             command = waiting.update(fc, guide, time(frame * 0.05), by_distance ? ArmorTarget{} : right);
-            check(waiting.state() == FlightState::Track && command.vx == 0.0f,
-                  "进入近处或连续三帧确认单灯条后，等待框口期间保持停止接近");
+            const bool hold = by_distance || frame < confirmed_frame;
+            check(waiting.state() == FlightState::Track && (hold ? command.vx == 0.0f : command.vx < 0.0f),
+                  "距离合适或单灯条尚未确认时保持径向停止，确认后根据距离接近");
         }
         command = waiting.update(fc, guide, time(confirmed_frame * 0.05 + 30.0),
                                  by_distance ? ArmorTarget{} : right);
         check(waiting.state() == FlightState::Track && !waiting.diagnostics().armor.timed_out &&
-                  command.vx == 0.0f &&
+                  (by_distance ? command.vx == 0.0f : command.vx < 0.0f) &&
                   (by_distance || waiting.diagnostics().shape_probe_active),
-              "近处长时间等待完整框口时保持停止接近并继续识别");
+              "长时间等待完整框口时依据当前测距调整径向速度并继续识别");
     }
 
-    FlightStateMachine off_axis(config);
-    const VisionTarget oblique{true, 0.20f, config.guide_ray_y * 1.2f, 1.2f, 0.60f};
-    off_axis.update(fc, oblique, time(4.0));
-    for (int frame = 1; frame <= 3; ++frame)
-        command = off_axis.update(fc, oblique, time(4.0 + frame * 0.05), right);
-    const auto& diagnostics = off_axis.diagnostics();
-    const double radius_squared = oblique.x_m * oblique.x_m + oblique.z_m * oblique.z_m;
-    const double translation =
-        (oblique.z_m * command.vy - oblique.x_m * command.vx) / radius_squared;
-    check(diagnostics.shape_probe_active && diagnostics.shape_probe_direction == -1 &&
-              std::abs(translation + diagnostics.shape_probe_angular_speed_radps) < 1e-6 &&
-              oblique.z_m * command.vx + oblique.x_m * command.vy >= -1e-6f,
-          "近处禁止径向前进时保留离轴目标圆周所需的前后切向分量及共同角速度");
+    for (float depth : {0.20f, config.target_distance_m - config.distance_tolerance_m,
+                        config.target_distance_m, config.target_distance_m + config.distance_tolerance_m, 1.2f}) {
+        FlightStateMachine off_axis(config);
+        const VisionTarget oblique{true, depth / 6.0f, config.guide_ray_y * depth, depth, 0.60f};
+        off_axis.update(fc, oblique, time(4.0));
+        for (int frame = 1; frame <= 3; ++frame)
+            command = off_axis.update(fc, oblique, time(4.0 + frame * 0.05), right);
+        const auto& diagnostics = off_axis.diagnostics();
+        const double radius_squared = oblique.x_m * oblique.x_m + oblique.z_m * oblique.z_m;
+        const double translation =
+            (oblique.z_m * command.vy - oblique.x_m * command.vx) / radius_squared;
+        const double radial = oblique.z_m * command.vx + oblique.x_m * command.vy;
+        check(diagnostics.shape_probe_active && diagnostics.shape_probe_direction == -1 &&
+                  std::abs(translation + diagnostics.shape_probe_angular_speed_radps) < 1e-6 &&
+                  std::abs(command.vx) <= config.front_observe_forward_speed_mps &&
+                  std::abs(command.vy) <= config.max_lateral_speed_mps,
+              "离轴圆周保持切向速度与角速度的对应关系并遵守各轴上限");
+        if (depth > config.target_distance_m + config.distance_tolerance_m)
+            check(radial < 0.0, "离轴圆周距离偏远时径向接近");
+        else if (depth < config.target_distance_m - config.distance_tolerance_m)
+            check(radial > 0.0, "离轴圆周距离偏近时径向后退");
+        else
+            check(std::abs(radial) < 1e-6, "离轴圆周达到距离容差时仅保留切向速度");
+    }
 }
 
 void checkGuideHistoryAfterArmorOnly() {
@@ -765,6 +837,51 @@ void checkAlignApproach() {
     check(command.vx == 0.0f && command.vy == 0.0f && command.vyaw < 0.0f,
           "无效横向速度不参与平移，仍根据框中心调整偏航");
     fc.local_vy_mps = 0.0f;
+    ArmorTarget centered{true, 0.0f, 0.0f, 0.0f, 0.0f, 0.02f};
+    centered.front_geometry_valid = true;
+    centered.front_axis_ratio = 0.99f;
+    centered.front_axis_ratio_upper = 1.0f;
+    for (float distance : {0.2f, far.z_m}) {
+        auto guide = far;
+        guide.z_m = distance;
+        FlightStateMachine adjusting(config);
+        adjusting.update(fc, guide, time(1.0));
+        for (int frame = 1; frame <= 12; ++frame) {
+            command = adjusting.update(fc, guide, time(1.0 + frame * 0.05), centered);
+            check(adjusting.state() == FlightState::ArmorAlign && !adjusting.passageCommitted(),
+                  "完整框口已稳定居中但测距超出上下界时禁止开始穿越");
+        }
+        check(command.vx * (distance - config.target_distance_m) < 0.0f &&
+                  std::abs(command.vx) <= config.front_observe_forward_speed_mps,
+              "双灯条中心稳定后距离偏远时接近、偏近时后退");
+        command = adjusting.update(fc, {}, time(1.65), centered);
+        check(adjusting.state() == FlightState::ArmorAlign && command.vx == 0.0f,
+              "缺少本帧测距时停止调整距离并保持框口居中");
+        guide.z_m = config.target_distance_m;
+        for (int frame = 1; frame <= 12 && adjusting.state() == FlightState::ArmorAlign; ++frame)
+            command = adjusting.update(fc, guide, time(1.65 + frame * 0.05), centered);
+        check(adjusting.state() == FlightState::FlyForward && command.vx == -config.advance_speed_mps,
+              "恢复有效测距且距离合适时启用独立穿框速度");
+    }
+    FlightStateMachine missing(config);
+    missing.update(fc, near, time(2.0));
+    for (int frame = 1; frame <= 12; ++frame) {
+        command = missing.update(fc, frame <= 3 ? near : VisionTarget{}, time(2.0 + frame * 0.05), centered);
+        check(missing.state() == FlightState::ArmorAlign && command.vx == 0.0f,
+              "曾经满足距离条件后丢失引导灯，清晰正面的框口也不能单独启动穿越");
+    }
+    for (bool disable_tracking : {true, false}) {
+        auto stopped = config;
+        if (disable_tracking) stopped.max_forward_speed_mps = 0.0f;
+        else stopped.front_observe_forward_speed_mps = 0.0f;
+        FlightStateMachine waiting(stopped);
+        waiting.update(fc, far, time(3.0));
+        for (int frame = 1; frame <= 12; ++frame) {
+            command = waiting.update(fc, far, time(3.0 + frame * 0.05), centered);
+            check(waiting.state() == FlightState::ArmorAlign && command.vx == 0.0f,
+                  "接近速度上限为零时不能通过启动穿越绕过距离条件");
+        }
+    }
     for (float advance : {0.0f, 0.01f}) {
         auto transition = config;
         transition.max_forward_speed_mps = transition.front_observe_forward_speed_mps = 0.50f;
@@ -776,32 +893,30 @@ void checkAlignApproach() {
         moving.heading_valid = true;
         moving.local_x_m = 0.0f;
         moving.local_vx_mps = 0.20f;
-        ArmorTarget centered{true, 0.0f, 0.0f, 0.0f, 0.0f, 0.02f};
-        centered.front_geometry_valid = true;
-        centered.front_axis_ratio = 0.99f;
-        centered.front_axis_ratio_upper = 1.0f;
+        constexpr int arrival_frame = 5;
+        const float initial_depth = transition.target_distance_m + arrival_frame * 0.05f * moving.local_vx_mps;
+        auto moving_frame = centered;
         auto guide = far;
+        guide.z_m = initial_depth;
         decelerating.update(moving, guide, time(2.0));
-        for (int sample = 1; sample <= 5; ++sample) {
+        const float alpha = 1.0f - std::exp(-0.05f / 0.15f);
+        for (int sample = 1; sample <= 12; ++sample) {
+            if (sample > arrival_frame)
+                moving.local_vx_mps += alpha * (-command.vx - moving.local_vx_mps);
             moving.local_x_m += moving.local_vx_mps * 0.05f;
-            guide.z_m = far.z_m - moving.local_x_m;
-            command = decelerating.update(moving, guide, time(2.0 + sample * 0.05), centered);
-        }
-        check(decelerating.state() == FlightState::FlyForward,
-              "前向余速存在时仍按原有中心和横向垂直稳定条件切换前飞");
-        for (int sample = 6; sample <= 12; ++sample) {
-            const float alpha = 1.0f - std::exp(-0.05f / 0.15f);
-            moving.local_vx_mps += alpha * (-command.vx - moving.local_vx_mps);
-            moving.local_x_m += moving.local_vx_mps * 0.05f;
-            guide.z_m = far.z_m - moving.local_x_m;
-            centered.area_ratio = 0.02f * std::pow(far.z_m / guide.z_m, 2.0f);
-            command = decelerating.update(moving, guide, time(2.0 + sample * 0.05), centered);
+            guide.z_m = initial_depth - moving.local_x_m;
+            moving_frame.area_ratio = centered.area_ratio * std::pow(initial_depth / guide.z_m, 2.0f);
+            command = decelerating.update(moving, guide, time(2.0 + sample * 0.05), moving_frame);
+            if (sample < arrival_frame) {
+                check(decelerating.state() == FlightState::ArmorAlign, "达到距离容差前仍由居中阶段控制速度");
+                continue;
+            }
             check(decelerating.state() == FlightState::FlyForward &&
                   std::abs(command.vx) <= advance + 1e-6f,
-                  "快速接近切换零值或低速穿框时，实际减速位移不会误触发定位跳变");
+                  "距离到位后切换零值或低速穿框，实际减速位移不会误触发定位跳变");
         }
         moving.local_x_m += 0.10f;
-        command = decelerating.update(moving, guide, time(2.65), centered);
+        command = decelerating.update(moving, guide, time(2.65), moving_frame);
         check(decelerating.state() == FlightState::Failsafe && command.vx == 0.0f,
               "余速衰减后真实坐标跳变仍触发异常保护");
     }

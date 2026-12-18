@@ -123,6 +123,10 @@ struct StateMachineConfig {
     ArmorAimConfig armor;
     ArmorAimConfig armorAimConfig() const;
     float guideYawRate(const VisionTarget& target) const;
+    bool inApproachRange(const VisionTarget& guide) const {
+        return guide.valid && guide.z_m >= target_distance_m - distance_tolerance_m &&
+               guide.z_m <= target_distance_m + distance_tolerance_m;
+    }
 };
 
 struct ShapeProbeMotion {
@@ -241,8 +245,9 @@ private:
     bool front_alignment_complete_ = false;
     unsigned int single_bar_samples_ = 0;
     std::chrono::steady_clock::time_point last_single_bar_{};
-    std::chrono::steady_clock::time_point last_frontal_guide_{};
-    bool pair_was_visible_ = false;
+    std::chrono::steady_clock::time_point last_pair_at_{};
+    std::chrono::steady_clock::time_point pair_front_since_{};
+    bool close_tracking_ = false;
     bool correcting_oblique_ = false;
     bool forward_handoff_complete_ = false;
     bool passage_visual_finished_ = false;
@@ -259,7 +264,6 @@ private:
     std::deque<PassageSample> passage_samples_;
     float passage_peak_area_ = 0.0f;
     std::chrono::steady_clock::time_point passage_started_{};
-    std::chrono::steady_clock::time_point frame_alignment_started_{};
     VisionTarget last_target_{};
     float motion_heading_rad_ = 0.0f;
     float motion_origin_x_m_ = 0.0f;

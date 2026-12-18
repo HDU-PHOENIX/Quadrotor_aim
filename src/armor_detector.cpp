@@ -142,16 +142,20 @@ bool trackingError(const ArmorResult& current, const ArmorResult& previous,
     const double height = (cv::norm(previous.corners[3] - previous.corners[0]) +
                             cv::norm(previous.corners[2] - previous.corners[1])) * 0.5;
     const double area_ratio = cv::contourArea(current.corners) / cv::contourArea(previous.corners);
-    // 相邻有效观测保持框口重叠，线性尺度限制等价于面积的四倍范围。
-    if (area_ratio < 0.25 || area_ratio > 4.0 ||
-        cv::pointPolygonTest(previous.corners, current.pixel_center, false) < 0.0) return false;
+    if (area_ratio < 0.25 || area_ratio > 4.0) return false;
+    // 完整框允许中心移动一个框口对角线长度，残缺框依赖历史角点恢复，仍要求中心位于原框内。
+    if (current.partial) {
+        if (cv::pointPolygonTest(previous.corners, current.pixel_center, false) < 0.0) return false;
+    } else if (cv::norm(current.pixel_center - previous_center) > std::hypot(width, height)) {
+        return false;
+    }
     const double center_x = (current.pixel_center.x - previous_center.x) / width;
     const double center_y = (current.pixel_center.y - previous_center.y) / height;
     error = center_x * center_x + center_y * center_y;
     for (std::size_t i = 0; i < current.corners.size(); ++i) {
         const double dx = (current.corners[i].x - previous.corners[i].x) / width;
         const double dy = (current.corners[i].y - previous.corners[i].y) / height;
-        if (std::abs(dx) > 1.0 || std::abs(dy) > 1.0) return false;
+        if (current.partial && (std::abs(dx) > 1.0 || std::abs(dy) > 1.0)) return false;
         error += (dx * dx + dy * dy) * 0.25;
     }
     const double scale_change = std::log(area_ratio) * 0.5;
@@ -206,10 +210,10 @@ bool recoverPartial(const LightBar& full, const LightBar& clipped, bool top_clip
     if (std::abs(expected_x - measured_x) > line_tolerance) return false;
     if (!armorQuadrilateralCenter(result.corners, result.pixel_center) || !inside(result.pixel_center))
         return false;
+    result.partial = true;
     double error;
     if (!trackingError(result, previous, previous_center, error)) return false;
     result.found = true;
-    result.partial = true;
     return true;
 }
 

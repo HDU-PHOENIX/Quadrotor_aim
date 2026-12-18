@@ -115,6 +115,7 @@ int main() {
             }
 
             StateMachineConfig flight;
+            flight.target_distance_m = 1.0f;
             flight.armor.center_tolerance_px = 10.0f;
             flight.preferred_ellipse_axis_ratio = 0.0f;
             FlightStateMachine machine(flight);
@@ -124,9 +125,10 @@ int main() {
             fc.height_m = fc.optical_flow_distance_m = flight.flight_height_m;
             fc.local_z_m = -flight.flight_height_m;
             const auto full_target = makeArmorTarget(complete, full.image.size(), matrix);
-            machine.update(fc, {}, start);
+            const VisionTarget guide{true, 0.0f, direction * 0.05f, 1.0f, 1.0f};
+            machine.update(fc, guide, start);
             for (int sample = 1; sample <= 6; ++sample)
-                machine.update(fc, {}, start + std::chrono::milliseconds(50 * sample), full_target);
+                machine.update(fc, guide, start + std::chrono::milliseconds(50 * sample), full_target);
             check(machine.state() == FlightState::FlyForward,
                   "真实完整框口投影通过中心确认进入前飞");
             const auto correction = machine.update(fc, {},
@@ -136,6 +138,9 @@ int main() {
                   "前飞中的残缺观测持续修正中心且不触发面积计时");
             check(!detectArmor(clipped.image, params, &partial).found,
                   "残缺观测不能替代完整框口成为几何参考");
+            const auto shifted = project(roll, direction * 0.13f, 0.70f, 0.40f);
+            check(!detectArmor(shifted.image, params, &complete).found,
+                  "残缺框口中心超出历史四边形时拒绝推算缺失端点");
             const int clipped_top = direction < 0.0f ? (roll > 0.0f ? 0 : 1)
                 : (roll > 0.0f ? 1 : 0);
             const int clipped_bottom = clipped_top == 0 ? 3 : 2;

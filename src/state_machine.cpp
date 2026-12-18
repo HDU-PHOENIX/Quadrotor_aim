@@ -211,15 +211,14 @@ void FlightStateMachine::reset() {
     state_started_ = std::chrono::steady_clock::now();
     armor_aiming_.reset(state_started_);
     single_bar_samples_ = 0;
-    last_single_bar_ = last_frontal_guide_ = {};
-    pair_was_visible_ = correcting_oblique_ = false;
+    last_single_bar_ = last_pair_at_ = pair_front_since_ = {};
+    close_tracking_ = false;
     forward_handoff_complete_ = false;
     passage_visual_finished_ = false;
     passage_last_visible_ = {};
     passage_samples_.clear();
     passage_peak_area_ = 0.0f;
     passage_started_ = {};
-    frame_alignment_started_ = {};
     resetTrackingHistory();
     motion_heading_rad_ = 0.0f;
     motion_origin_x_m_ = motion_origin_y_m_ = motion_origin_z_m_ = 0.0f;
@@ -243,6 +242,7 @@ void FlightStateMachine::resetTrackingHistory(bool reset_probe_direction) {
     hold_integral_lateral_ = 0.0f;
     lateral_control_side_ = 0;
     front_alignment_complete_ = false;
+    correcting_oblique_ = false;
     last_target_ = {};
 }
 
@@ -297,7 +297,17 @@ FcCommand FlightStateMachine::zeroCommand() const {
 FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTarget& guide,
                                              const ArmorTarget& armor,
                                              std::chrono::steady_clock::time_point now) {
-    const bool had_pair = std::exchange(pair_was_visible_, armor.valid);
+    using Time = std::chrono::steady_clock::time_point;
+    const auto gap = std::chrono::duration<double>(config_.armor.max_sample_gap_seconds);
+    const bool had_pair = last_pair_at_ != Time{} && now >= last_pair_at_ && now - last_pair_at_ <= gap;
+    const bool orbiting = correcting_oblique_ && now >= last_target_seen_ && now - last_target_seen_ <= gap;
+    if (!had_pair || !armor.valid || armor.partial || !guide.valid) pair_front_since_ = {};
+    const auto stableAt = [&](Time time) {
+        return pair_front_since_ != Time{} &&
+            std::chrono::duration<float>(time - pair_front_since_).count() >= config_.front_stable_seconds;
+    };
+    const bool was_frontal = stableAt(last_pair_at_);
+    last_pair_at_ = armor.valid ? now : Time{};
     FcCommand command = armor_aiming_.update(armor, now, guide.valid);
     diagnostics_.armor = armor_aiming_.diagnostics();
     if (diagnostics_.armor.target_lost) {
@@ -305,35 +315,46 @@ FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTar
         return zeroCommand();
     }
     if (!armor.valid) {
-        correcting_oblique_ = false;
-        if (had_pair || !guide.valid) {
+        if (!guide.valid || (had_pair && !orbiting)) {
             resetTrackingHistory(false);
             return zeroCommand();
         }
-        return updateTracking(guide, armor, now);
+        return updateTracking(guide, armor, now, had_pair && orbiting);
     }
 
-    // 框口法向的可信区间完全落在门槛一侧时采用框口，否则使用近期引导灯。
+    // 初次确认将容许的水平斜视角减半。已经进入正面区间后使用原门槛，避免边界抖动。
     const float threshold = config_.preferred_ellipse_axis_ratio;
-    const bool guide_front = last_frontal_guide_ != std::chrono::steady_clock::time_point{} &&
-        now >= last_frontal_guide_ &&
-        now - last_frontal_guide_ <= std::chrono::duration<double>(config_.target_loss_hold_seconds);
-    const bool front = threshold == 0.0f || (armor.front_geometry_valid && armor.front_axis_ratio >= threshold) ||
-        (guide_front && (!armor.front_geometry_valid || armor.front_axis_ratio_upper >= threshold));
-    if (!front && guide.valid && (correcting_oblique_ || diagnostics_.armor.complete)) {
-        correcting_oblique_ = true;
+    const float required = was_frontal ? threshold : std::sqrt((1.0f + threshold) * 0.5f);
+    // 竖直框面下方的引导灯存在俯视分量，估算水平方向的正面程度。
+    const float horizontal = guide.valid ? guide.ellipse_axis_ratio *
+        std::hypot(1.0f, guide.y_m / std::hypot(guide.x_m, guide.z_m)) : 0.0f;
+    const bool front = threshold == 0.0f ||
+        (armor.front_geometry_valid && armor.front_axis_ratio >= required) ||
+        (guide.valid && guide.ellipse_axis_ratio >= threshold && horizontal >= required &&
+         (!armor.front_geometry_valid || armor.front_axis_ratio_upper >= threshold));
+    if (!front) pair_front_since_ = {};
+    if (front && guide.valid && !armor.partial && pair_front_since_ == Time{}) pair_front_since_ = now;
+    const bool confirmed = stableAt(now);
+    // 已经在绕行时保留方向和轴比窗口，偶然出现的完整框口仅接管高度。
+    if (guide.valid && !armor.partial && !confirmed && threshold > 0.0f &&
+        (orbiting || (!front && diagnostics_.armor.complete))) {
         diagnostics_.armor.complete = false;
-        // 不重置 armor_aiming_：圆周修正期间保持 EMA、速度估计和确认窗口连续，
-        // 高度指令保留滤波与预测制动效果；进入 ArmorAlign 时已统一 reset 过。
         FcCommand tracking = updateTracking(guide, armor, now, true);
-        // 斜视圆周修正只借用水平运动（vx/vy/vyaw），
-        // 垂直方向保留 armor 高度目标，避免引导灯与 armor 高度参考反复切换。
-        tracking.vz = command.vz;
+        diagnostics_.front_alignment_complete = false;
+        const float depth_rate = tracking.vx - tracking.vyaw * guide.x_m;
+        tracking.vz = clamp(command.vz - depth_rate * armor.center_ray.y, config_.max_vertical_speed_mps);
         return tracking;
     }
-    correcting_oblique_ = false;
+    if (orbiting) {
+        // 停止绕行后重新采集居中观测，避免使用绕行期间积累的稳定帧直接进入前飞。
+        armor_aiming_.reset(now);
+        diagnostics_.armor.complete = false;
+    }
     if (!had_pair || last_target_.valid) resetTrackingHistory(false);
-    diagnostics_.front_alignment_complete = front;
+    diagnostics_.front_alignment_complete = confirmed;
+    diagnostics_.armor_switch_distance_m = config_.target_distance_m;
+    diagnostics_.armor_switch_distance_reached = config_.inApproachRange(guide);
+    if (!confirmed || !diagnostics_.armor_switch_distance_reached) diagnostics_.armor.complete = false;
     command = alignArmor(fc, guide, armor, front, command);
     if (!diagnostics_.armor.complete) return command;
 
@@ -528,13 +549,8 @@ FcCommand FlightStateMachine::update(const FcState& fc,
         changeState(FlightState::Failsafe, now);
         return command;
     }
-    if (target.valid) {
-        last_frontal_guide_ = target.ellipse_axis_ratio >= config_.preferred_ellipse_axis_ratio
-            ? now : std::chrono::steady_clock::time_point{};
-    }
-    if ((state_ == FlightState::Search || state_ == FlightState::Track) &&
-        frame_alignment_started_ == std::chrono::steady_clock::time_point{}) {
-        // 单灯条出现时当帧暂停，连续确认后才持续停止接近并开始等待框口。
+    if ((state_ == FlightState::Search || state_ == FlightState::Track) && !close_tracking_) {
+        // 单灯条连续确认、完整框口出现或进入目标距离带后，持续按近处要求调整。
         if (!armor.single_bar_valid || now < last_single_bar_ ||
             now - last_single_bar_ > std::chrono::duration<double>(config_.armor.max_sample_gap_seconds))
             single_bar_samples_ = 0;
@@ -544,7 +560,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
         }
         if (armor.valid || single_bar_samples_ >= kSingleBarConfirmations ||
             (target.valid && target.z_m <= config_.target_distance_m + config_.distance_tolerance_m))
-            frame_alignment_started_ = now;
+            close_tracking_ = true;
     }
     switch (state_) {
         case FlightState::Takeoff: {

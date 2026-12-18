@@ -37,6 +37,10 @@ float smooth(float previous, float sample, float weight) {
     return weight * sample + (1.0f - weight) * previous;
 }
 
+double componentScale(double speed, double limit) {
+    return std::abs(speed) > limit ? limit / std::abs(speed) : 1.0;
+}
+
 float withFeedforward(float correction, float feedforward, float limit) {
     correction = std::clamp(correction, -limit, limit);
     const float headroom = std::max(0.0f, limit - std::abs(correction));
@@ -196,18 +200,14 @@ ShapeProbeMotion makeShapeProbeMotion(const StateMachineConfig& config,
     // 径向接近保持视线角度，补偿用于居中的偏航造成的深度变化。
     const double radial_vx = depth_speed_mps + centering_yaw * x;
     const double radial_vy = radial_vx * x / z;
-    const auto radialScale = [](double tangent, double radial, double limit) {
-        if (radial > 0.0) return (limit - tangent) / radial;
-        if (radial < 0.0) return (-limit - tangent) / radial;
-        return 1.0;
-    };
-    const double scale = std::clamp(std::min({1.0,
-        radialScale(tangent_vx, radial_vx, forward_limit),
-        radialScale(tangent_vy, radial_vy, lateral_limit)}), 0.0, 1.0);
-    motion.command.vx = static_cast<float>(tangent_vx + scale * radial_vx);
-    motion.command.vy = static_cast<float>(tangent_vy + scale * radial_vy);
-    motion.command.vyaw = static_cast<float>(centering_yaw - signed_omega);
-    motion.angular_speed_radps = static_cast<float>(omega);
+    // 切向速度达到上限时仍需调整距离，平移和圆周偏航共同缩放。
+    const double vx = tangent_vx + radial_vx;
+    const double vy = tangent_vy + radial_vy;
+    const double scale = std::min(componentScale(vx, forward_limit), componentScale(vy, lateral_limit));
+    motion.command.vx = static_cast<float>(scale * vx);
+    motion.command.vy = static_cast<float>(scale * vy);
+    motion.command.vyaw = static_cast<float>(centering_yaw - scale * signed_omega);
+    motion.angular_speed_radps = static_cast<float>(scale * omega);
     return motion;
 }
 
@@ -266,20 +266,18 @@ FcCommand FlightStateMachine::alignArmor(const FcState& fc, const VisionTarget& 
         std::abs(measured.right) * config_.armor.response_seconds > 0.5f * depth * config_.guide_tolerance_x ||
         std::abs(fc.local_vz_mps) * config_.armor.response_seconds > 0.5f * depth * config_.guide_tolerance_y;
     if (!diagnostics_.armor.complete) {
-        // 完整框口方向可信且运动趋稳时，利用引导灯距离限制居中阶段的低速接近。
-        const float near_distance = config_.target_distance_m + config_.distance_tolerance_m;
+        // 在容差带外按距目标值的误差修正，避免渐近停在边界之外。
         const float tolerance = config_.armor.center_tolerance_px;
-        if (front && !armor.partial && guide.valid && guide.z_m > near_distance &&
-            velocity_valid && !excess_motion && diagnostics_.armor.motion_settled &&
-            std::abs(diagnostics_.armor.predicted_x_px) < 2.0f * tolerance &&
-            std::abs(diagnostics_.armor.predicted_y_px) < 2.0f * tolerance &&
-            (config_.armor_pass_area_ratio == 0.0f || armor.area_ratio < config_.armor_pass_area_ratio)) {
-            const float speed = std::min({config_.front_observe_forward_speed_mps,
-                config_.max_forward_speed_mps,
-                StateMachineConfig::kTrackPositionGain * (guide.z_m - near_distance)}) *
-                approachScale(armor, tolerance);
-            command.vx = -speed;
-            command.vz = withFeedforward(command.vz, speed * armor.center_ray.y,
+        const bool may_approach = front && !excess_motion && diagnostics_.armor.motion_settled &&
+            std::abs(diagnostics_.armor.predicted_x_px) <= 2.0f * tolerance &&
+            std::abs(diagnostics_.armor.predicted_y_px) <= 2.0f * tolerance;
+        if (guide.valid && !config_.inApproachRange(guide) && !armor.partial && velocity_valid &&
+            (guide.z_m < config_.target_distance_m || may_approach)) {
+            const float limit = std::min(config_.front_observe_forward_speed_mps, config_.max_forward_speed_mps);
+            command.vx = clamp(StateMachineConfig::kTrackPositionGain * (config_.target_distance_m - guide.z_m),
+                               limit);
+            if (command.vx < 0.0f) command.vx *= approachScale(armor, tolerance);
+            command.vz = withFeedforward(command.vz, -command.vx * armor.center_ray.y,
                                          config_.max_vertical_speed_mps);
         }
     } else if (!front || excess_motion) {
@@ -347,9 +345,6 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc, const ArmorTar
                                right_speed * std::sin(heading_error);
     const float body_right = speed * std::sin(heading_error) +
                              right_speed * std::cos(heading_error);
-    const auto componentScale = [](float component, float limit) {
-        return std::abs(component) > limit ? limit / std::abs(component) : 1.0f;
-    };
     const float scale = std::min(componentScale(body_forward, config_.advance_speed_mps),
                                  componentScale(body_right, config_.max_lateral_speed_mps));
     FcCommand command;
@@ -372,8 +367,7 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
                                         std::chrono::steady_clock::time_point now, float dt,
                                         bool correct_oblique) {
     FcCommand command{};
-    const bool approach_stopped = armor.single_bar_valid ||
-        frame_alignment_started_ != std::chrono::steady_clock::time_point{};
+    const bool close_control = armor.single_bar_valid || close_tracking_;
     const VisionTarget& active_target = target.valid ? target : last_target_;
     const float distance_error = active_target.z_m - config_.target_distance_m;
     const float lateral_error = active_target.x_m - config_.guide_ray_x * active_target.z_m;
@@ -421,7 +415,7 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
     // 没有远近距离跨度时，直接使用目标位置的轴比要求。
     const float alignment_progress = alignment_span > 0.0f ? std::clamp(
         (config_.front_observe_distance_m - active_target.z_m) / alignment_span, 0.0f, 1.0f) : 1.0f;
-    const float required_shape_ratio = approach_stopped ? config_.preferred_ellipse_axis_ratio :
+    const float required_shape_ratio = close_control ? config_.preferred_ellipse_axis_ratio :
         config_.front_observe_far_ellipse_ratio +
         alignment_progress * (config_.preferred_ellipse_axis_ratio -
                               config_.front_observe_far_ellipse_ratio);
@@ -460,7 +454,7 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
         std::abs(lateral_error) <= 2.0f * lateral_tolerance &&
         std::abs(vertical_error) <= 2.0f * vertical_tolerance;
     if (hold_region && valid_interval) {
-        if (!approach_stopped)
+        if (!close_control)
             hold_integral_forward_ = clamp(hold_integral_forward_ + distance_error * dt,
                                            kTrackHoldIntegralLimit);
         hold_integral_lateral_ = clamp(hold_integral_lateral_ + filtered_lateral_error_m_ * dt,
@@ -497,22 +491,22 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
     }
     const float lateral_correction = lateral_position_speed + lateral_damping_speed +
                                      lateral_integral_speed;
-    if (front_alignment_active) {
+    if (front_alignment_active || close_control) {
         command.vx = clamp(command.vx,
                            config_.front_observe_forward_speed_mps);
     }
-    if (std::abs(distance_error) <= config_.distance_tolerance_m) command.vx = 0.0f;
-    if (approach_stopped) {
-        // 近处只保留距离过近时的后退。
-        command.vx = distance_error < -config_.distance_tolerance_m
-            ? std::max(0.0f, command.vx) : 0.0f;
+    if (config_.inApproachRange(active_target)) command.vx = 0.0f;
+    if (close_control) {
+        // 单灯条尚未确认时暂停接近；回正期间只用当前测距修正径向距离。
+        if (!target.valid || (!close_tracking_ && distance_error > 0.0f)) command.vx = 0.0f;
+        if (distance_error > 0.0f) command.vx = std::min(0.0f, command.vx);
         hold_integral_forward_ = 0.0f;
     }
     const float vertical_feedback = std::abs(vertical_error) > vertical_tolerance
         ? clamp(kTrackVerticalGain * vertical_error, config_.max_vertical_speed_mps) : 0.0f;
     // 斜视圆周修正时垂直通道由 Armor 指令接管（调用方覆盖 vz），
     // 引导灯垂直误差不参与水平运动缩放，避免两个高度控制互相挤压平移预算。
-    const float scale_feedback = correct_oblique ? 0.0f : vertical_feedback;
+    const float scale_feedback = correct_oblique && armor.valid ? 0.0f : vertical_feedback;
     const auto guideMotionScale = [&](const FcCommand& candidate) {
         const float feedforward = -config_.guide_ray_y *
             (candidate.vx - candidate.vyaw * active_target.x_m);
@@ -540,7 +534,7 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
             else if (armor.single_bar_right_ray_x < guide_ray_x - config_.guide_tolerance_x)
                 suggested_direction = 1;
         }
-        const float depth_speed = approach_stopped
+        const float depth_speed = close_control
             ? command.vx - centering_yaw * active_target.x_m : command.vx;
         ShapeProbeMotion motion = makeShapeProbeMotion(
             config_, active_target, probe_direction, depth_speed, centering_yaw);
@@ -564,15 +558,13 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
         // 相机主点与目标像素不同，接近时补偿目标水平射线对应的位置变化。
         command.vy = clamp(lateral_correction + config_.guide_ray_x * command.vx,
                            config_.max_lateral_speed_mps);
-        if (approach_stopped) {
-            // 横向位置修正也保持非负径向速度，使用共同缩放遵守平移上限。
-            command.vx = std::max(0.0f, command.vx -
-                active_target.x_m * command.vy / active_target.z_m);
-            if (command.vx > config_.max_forward_speed_mps) {
-                const float scale = config_.max_forward_speed_mps / command.vx;
-                command.vx *= scale;
-                command.vy *= scale;
-            }
+        if (close_control) {
+            // 横移产生的径向分量由前后速度抵消，两个方向共同缩放保持运动方向。
+            command.vx -= active_target.x_m * command.vy / active_target.z_m;
+            const float limit = std::min(config_.max_forward_speed_mps, config_.front_observe_forward_speed_mps);
+            const float scale = componentScale(command.vx, limit);
+            command.vx *= scale;
+            command.vy *= scale;
         }
     }
     // 垂直速度不足时共同降低平移和 yaw，保持下移射线与圆周运动关系。
@@ -581,16 +573,13 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
     command.vy *= motion_scale;
     command.vyaw *= motion_scale;
     diagnostics_.shape_probe_active = diagnostics_.shape_probe_active && motion_scale > 0.0f;
+    correcting_oblique_ = diagnostics_.shape_probe_active;
     diagnostics_.shape_probe_angular_speed_radps *= motion_scale;
     diagnostics_.shape_probe_speed_mps *= motion_scale;
     diagnostics_.shape_probe_yaw_radps *= motion_scale;
     const float depth_speed = command.vx - command.vyaw * active_target.x_m;
     command.vz = clamp(vertical_feedback - config_.guide_ray_y * depth_speed,
                        config_.max_vertical_speed_mps);
-    diagnostics_.armor_switch_distance_reached = target.valid &&
-        std::abs(distance_error) <= config_.distance_tolerance_m && armor.valid &&
-        front_alignment_complete_ &&
-        shape_ratio >= config_.preferred_ellipse_axis_ratio &&
-        average_shape_ratio >= config_.preferred_ellipse_axis_ratio;
+    diagnostics_.armor_switch_distance_reached = config_.inApproachRange(target);
     return command;
 }

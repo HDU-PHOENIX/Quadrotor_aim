@@ -582,6 +582,24 @@ void checkGateDetectionAndTracking() {
     check(expired.found && expired.pixel_center.x > 200.0f,
           "连续观测间隔超时后允许重新识别当前目标");
 
+    const auto shallow = detectArmor(gateImage(138, 182, color, 85, 95), params);
+    check(shallow.found && !shallow.partial, "短灯条组成完整框口");
+    for (int dy : {-20, 20}) {
+        const auto shifted = detectArmor(gateImage(142, 186, color, 85 + dy, 95 + dy), params, &shallow);
+        check(shifted.found && !shifted.partial &&
+                  cv::norm(shifted.pixel_center - cv::Point2f(164, 90 + dy)) < 1.0,
+              "完整框口上下移动超过灯条长度时仍输出当前中心");
+    }
+    const auto sideways = detectArmor(gateImage(170, 214, color, 85, 95), params, &shallow);
+    check(sideways.found && std::abs(sideways.pixel_center.x - 192.0f) < 1.0f,
+          "横移超过原框半宽时仍能跟踪完整框口");
+    const auto farther = gateImage(186, 230, color, 85, 95);
+    check(!detectArmor(farther, params, &shallow).found && detectArmor(farther, params, &sideways).found,
+          "同一位置允许连续漂移到达，单次位移超过框口对角线时拒绝关联");
+    const auto enlarged = gateImage(130, 190, color);
+    check(detectArmor(enlarged, params).found && !detectArmor(enlarged, params, &shallow).found,
+          "中心未变但面积突增超过四倍时拒绝关联");
+
     tracker.reset();
     check(tracker.detect(initial, params, timeAt(151.0), gap).found,
           "重置后建立新的框口历史");
@@ -590,8 +608,8 @@ void checkGateDetectionAndTracking() {
           "时间倒退时清理历史并按当前图像重新识别");
     tracker.reset();
     tracker.detect(initial, params, timeAt(152.0), gap);
-    check(tracker.detect(gateImage(100, 160, color), params, timeAt(152.0), gap).found &&
-              tracker.detect(gateImage(50, 110, color), params, timeAt(152.05), gap).found,
+    check(tracker.detect(gateImage(125, 185, color), params, timeAt(152.0), gap).found &&
+              tracker.detect(gateImage(25, 85, color), params, timeAt(152.05), gap).found,
           "重复时间戳能够检测但不会覆盖连续观测历史");
 }
 }  // namespace
@@ -670,11 +688,11 @@ int main() {
                   "框口单帧丢失时暂停运动，等待下一次观测");
             continue;
         }
-        check(lost.state() == FlightState::ArmorAlign && command.vx >= 0.0f &&
+        check(lost.state() == FlightState::ArmorAlign && command.vx < 0.0f &&
                   command.vy < 0.0f && command.vz < 0.0f && command.vyaw < 0.0f &&
-                  recovery_guide.z_m * command.vx + recovery_guide.x_m * command.vy >= -1e-6f &&
+                  recovery_guide.z_m * command.vx + recovery_guide.x_m * command.vy < 0.0f &&
                   !lost.diagnostics().armor.target_lost,
-              "框口丢失期间通过当前引导灯修正横向、高度和航向，并保持非负径向速度");
+              "框口丢失期间通过当前引导灯修正横向、高度和航向，距离过远时恢复接近");
     }
     command = lost.update(fc, {}, timeAt(last_guide_time + 0.05));
     check(lost.state() == FlightState::ArmorAlign && stopped(command),
@@ -699,8 +717,8 @@ int main() {
     for (int frame = 1; frame <= recovery_frames; ++frame)
         command = reacquired.update(fc, recovery_guide, timeAt(reacquire_started + frame * 0.05));
     check(reacquired.state() == FlightState::ArmorAlign &&
-              recovery_guide.z_m * command.vx + recovery_guide.x_m * command.vy >= -1e-6f,
-          "重新识别前通过引导灯恢复位置并保持停止接近");
+              recovery_guide.z_m * command.vx + recovery_guide.x_m * command.vy < 0.0f,
+          "重新识别前通过引导灯恢复位置和距离");
     const double reacquire_time = reacquire_started + recovery_frames * 0.05;
     command = reacquired.update(fc, recovery_guide, timeAt(reacquire_time + 0.05),
                                 observation(-30.0f, 30.0f));
@@ -721,7 +739,7 @@ int main() {
     check(reacquired.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
               command.vy < 0.0f,
           "重新识别后任一方向仍超出中心区域时继续调整");
-    confirmCenter(reacquired, fc, recovery_guide, observation(tolerance, -tolerance),
+    confirmCenter(reacquired, fc, front_guide, observation(tolerance, -tolerance),
                   reacquire_time + 0.20, config.advance_speed_mps);
 
     FlightStateMachine sustained_guide(config);
@@ -742,7 +760,7 @@ int main() {
         if (missing_heading) navigation.heading_valid = false;
         else navigation.local_position_valid = false;
         for (int frame = 2; frame <= 20 && invalid_navigation.state() == FlightState::ArmorAlign; ++frame)
-            command = invalid_navigation.update(navigation, recovery_guide,
+            command = invalid_navigation.update(navigation, front_guide,
                                                 timeAt(navigation_started + frame * 0.05),
                                                 observation(0.0f, 0.0f));
         check(invalid_navigation.state() == FlightState::Failsafe && stopped(command),
