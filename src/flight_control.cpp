@@ -30,7 +30,7 @@ constexpr float kTrackHoldIntegralLimitMps = 0.04f;
 constexpr float kTrackHoldIntegralLimit = kTrackHoldIntegralLimitMps / kTrackHoldIntegralGain;
 constexpr float kTrackHoldDistanceWindowM = 0.10f;
 
-// 穿框视觉横移反馈增益，单位米/秒/弧度。
+// 框口居中与穿越共用的横移反馈增益，单位米/秒/弧度。
 constexpr float kPassageLateralGain = 0.44f;
 
 float smooth(float previous, float sample, float weight) {
@@ -41,6 +41,29 @@ float withFeedforward(float correction, float feedforward, float limit) {
     correction = std::clamp(correction, -limit, limit);
     const float headroom = std::max(0.0f, limit - std::abs(correction));
     return correction + std::clamp(feedforward, -headroom, headroom);
+}
+
+struct BodyVelocity {
+    float forward;
+    float right;
+};
+
+BodyVelocity bodyVelocity(const FcState& fc) {
+    const float c = std::cos(fc.heading_rad), s = std::sin(fc.heading_rad);
+    return {fc.local_vx_mps * c + fc.local_vy_mps * s,
+            -fc.local_vx_mps * s + fc.local_vy_mps * c};
+}
+
+float gateRightSpeed(const StateMachineConfig& config, const ArmorTarget& armor,
+                     BodyVelocity measured, float speed, float speed_reduction = 0.0f) {
+    // 沿框中心射线运动时横向余速为零，机头旋转引起的图像移动不参与制动。
+    const float drift = measured.right - measured.forward * armor.center_ray.x;
+    const float travel = kPassageLateralGain * config.armor.response_seconds;
+    const float damping = travel > 0.0f ? travel / std::max(config.target_distance_m, travel) : 0.0f;
+    // 前飞减速时补偿减少的横向纠偏量，主点偏移的补偿仍随前飞指令减小。
+    const float gain = kPassageLateralGain + speed_reduction;
+    const float correction = gain * armor.bearing_error_rad - damping * drift;
+    return withFeedforward(correction, speed * armor.center_ray.x, config.max_lateral_speed_mps);
 }
 }  // namespace
 
@@ -234,21 +257,20 @@ void FlightStateMachine::captureMotionReference(const FcState& fc) {
 FcCommand FlightStateMachine::alignArmor(const FcState& fc, const VisionTarget& guide,
                                         const ArmorTarget& armor, bool front, FcCommand command) {
     // yaw 可以抵消画面横移。用飞控速度检查响应时间内仍会产生的侧向和高度位移。
-    const float lateral = -fc.local_vx_mps * std::sin(fc.heading_rad) +
-                          fc.local_vy_mps * std::cos(fc.heading_rad);
+    const BodyVelocity measured = bodyVelocity(fc);
+    const bool velocity_valid = fc.local_position_valid && fc.heading_valid &&
+        std::isfinite(measured.forward) && std::isfinite(measured.right) && std::isfinite(fc.local_vz_mps);
     const float depth = guide.valid ? std::min(guide.z_m, config_.target_distance_m)
                                     : config_.target_distance_m;
     const bool excess_motion =
-        std::abs(lateral) * config_.armor.response_seconds > 0.5f * depth * config_.guide_tolerance_x ||
+        std::abs(measured.right) * config_.armor.response_seconds > 0.5f * depth * config_.guide_tolerance_x ||
         std::abs(fc.local_vz_mps) * config_.armor.response_seconds > 0.5f * depth * config_.guide_tolerance_y;
     if (!diagnostics_.armor.complete) {
         // 完整框口方向可信且运动趋稳时，利用引导灯距离限制居中阶段的低速接近。
         const float near_distance = config_.target_distance_m + config_.distance_tolerance_m;
         const float tolerance = config_.armor.center_tolerance_px;
         if (front && !armor.partial && guide.valid && guide.z_m > near_distance &&
-            fc.local_position_valid && fc.heading_valid &&
-            std::isfinite(fc.heading_rad) && std::isfinite(lateral) &&
-            std::isfinite(fc.local_vz_mps) && !excess_motion && diagnostics_.armor.motion_settled &&
+            velocity_valid && !excess_motion && diagnostics_.armor.motion_settled &&
             std::abs(diagnostics_.armor.predicted_x_px) < 2.0f * tolerance &&
             std::abs(diagnostics_.armor.predicted_y_px) < 2.0f * tolerance &&
             (config_.armor_pass_area_ratio == 0.0f || armor.area_ratio < config_.armor_pass_area_ratio)) {
@@ -256,18 +278,16 @@ FcCommand FlightStateMachine::alignArmor(const FcState& fc, const VisionTarget& 
                 config_.max_forward_speed_mps,
                 StateMachineConfig::kTrackPositionGain * (guide.z_m - near_distance)}) *
                 approachScale(armor, tolerance);
-            // 横向增益与接近速度解耦，接近减速时对中修正保持完整权威。
-            const float lateral_gain =
-                StateMachineConfig::kTrackPositionGain * config_.target_distance_m;
             command.vx = -speed;
-            command.vy = -withFeedforward(lateral_gain * armor.bearing_error_rad,
-                                          speed * armor.center_ray.x, config_.max_lateral_speed_mps);
             command.vz = withFeedforward(command.vz, speed * armor.center_ray.y,
                                          config_.max_vertical_speed_mps);
         }
-        return command;
+    } else if (!front || excess_motion) {
+        diagnostics_.armor.complete = false;
     }
-    if (!front || excess_motion) diagnostics_.armor.complete = false;
+    // 暂停接近或机体仍有余速时也保持横移反馈。圆周修正由状态机单独处理。
+    if (velocity_valid && !diagnostics_.armor.complete)
+        command.vy = -gateRightSpeed(config_, armor, measured, -command.vx);
     return command;
 }
 
@@ -315,13 +335,9 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc, const ArmorTar
     // 使用当前参考保持航向、高度和直线路径，NED 位置用于计算横向偏差。
     const float cross_error = -(fc.local_x_m - motion_origin_x_m_) * heading.y +
                                (fc.local_y_m - motion_origin_y_m_) * heading.x;
-    // 画面中心与相机主点存在偏差。沿框中心射线前进，同时用角误差消除剩余偏移。
-    // 横向增益与瞬时前飞速度解耦：approachScale 减速时横向对中修正不受影响。
-    // 射线前馈只使用速度上限的剩余余量，保证视觉中心修正不会被前馈饱和挤掉。
     float right_speed;
     if (visual_command) {
-        right_speed = withFeedforward(kPassageLateralGain * armor.bearing_error_rad,
-                                       speed * armor.center_ray.x, config_.max_lateral_speed_mps);
+        right_speed = gateRightSpeed(config_, armor, bodyVelocity(fc), speed, config_.advance_speed_mps - speed);
     } else {
         right_speed = -StateMachineConfig::kTrackPositionGain * cross_error;
     }

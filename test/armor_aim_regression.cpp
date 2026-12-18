@@ -49,9 +49,9 @@ double enterArmor(FlightStateMachine& machine, const FcState& fc,
     for (int i = 1; i <= 80; ++i) {
         const auto command = machine.update(fc, light, timeAt(offset + i * 0.05), armor);
         if (machine.state() == FlightState::ArmorAlign) {
-            check(command.vx == 0.0f && command.vy == 0.0f && command.vz < 0.0f &&
+            check(command.vx == 0.0f && command.vy < 0.0f && command.vz < 0.0f &&
                       command.vyaw < 0.0f,
-                  "框口调整当帧通过 yaw 和升降修正二维中心");
+                  "框口调整当帧同时向右平移、向右偏航并上升");
             return offset + i * 0.05;
         }
     }
@@ -92,6 +92,8 @@ void checkResidualVelocity(const StateMachineConfig& config, FcState fc, const V
             const auto command = machine.update(fc, guide, timeAt(90.0 + frame * 0.05), centered);
             check(machine.state() == FlightState::ArmorAlign && command.vx == 0.0f,
                   "框口中心稳定时，机体仍然快速横移或升降则禁止前飞");
+            check(vertical ? command.vy == 0.0f : command.vy < 0.0f,
+                  "机头朝东向北漂移时向右制动，纯升降余速不引起横移");
         }
         check(machine.diagnostics().armor.centered && machine.diagnostics().armor.motion_settled,
               "静止框口已经满足图像中心和像素速度要求");
@@ -115,14 +117,18 @@ void checkMotionCompletion(const ArmorAimConfig& config) {
     }
     ArmorAiming aiming(config);
     const float tolerance = config.center_tolerance_px;
-    for (float x : {-tolerance, 0.0f, tolerance}) {
-        for (float y : {-tolerance, 0.0f, tolerance}) {
+    const float deadband = 0.5f * tolerance;
+    for (float x : {-tolerance, -deadband, 0.0f, deadband, tolerance}) {
+        for (float y : {-tolerance, -deadband, 0.0f, deadband, tolerance}) {
             aiming.reset(timeAt(1.0));
             for (int frame = 1; frame <= 5; ++frame) {
                 const auto command = aiming.update(observation(x, y), timeAt(1.0 + frame * 0.05));
-                check(stopped(command) && aiming.diagnostics().target_valid &&
+                check(command.vx == 0.0f && command.vy == 0.0f &&
+                          (std::abs(x) <= deadband ? command.vyaw == 0.0f : command.vyaw * x < 0.0f) &&
+                          (std::abs(y) <= deadband ? command.vz == 0.0f : command.vz * y > 0.0f) &&
+                          aiming.diagnostics().target_valid &&
                           aiming.diagnostics().centered,
-                      "静止中心及容差边界保持零修正");
+                      "半容差内静止时停止修正，外侧至容差边界仍居中并保持修正");
                 if (frame < 5) check(!aiming.diagnostics().complete, "首次居中需要独立观测确认");
             }
             check(aiming.diagnostics().complete && aiming.diagnostics().motion_settled,
@@ -608,12 +614,13 @@ int main() {
     check(std::abs(command.vyaw) <= aiming_config.max_yaw_radps &&
               std::abs(command.vz) <= aiming_config.max_vertical_speed_mps,
           "偏航及升降速度受限");
-    command = aiming.update(observation(-20.0f, 20.0f), timeAt(0.10));
+    const float step = 2.0f * aiming_config.center_tolerance_px;
+    command = aiming.update(observation(-step, step), timeAt(0.10));
     check(command.vx == 0.0f && command.vy == 0.0f && command.vyaw > 0.0f && command.vz > 0.0f,
           "越过中心后立即改变旋转和升降方向");
-    command = aiming.update(observation(0.0f, 20.0f), timeAt(0.15));
+    command = aiming.update(observation(0.0f, step), timeAt(0.15));
     check(command.vyaw < 0.0f && command.vz > 0.0f, "水平进入区域后保留运动方向的制动");
-    command = aiming.update(observation(20.0f, 0.0f), timeAt(0.20));
+    command = aiming.update(observation(step, 0.0f), timeAt(0.20));
     check(command.vyaw < 0.0f && command.vz < 0.0f, "垂直进入区域后保留升降制动");
     command = aiming.update({}, timeAt(0.25));
     check(stopped(command) && !aiming.diagnostics().complete, "目标丢失立即停止");
@@ -631,9 +638,9 @@ int main() {
     const double first_alignment = enterArmor(machine, fc, config, 10.0);
     const double first_center_sample = first_alignment + 0.05;
     command = machine.update(fc, {}, timeAt(first_center_sample), observation(30.0f, -30.0f));
-    check(machine.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy == 0.0f &&
+    check(machine.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy < 0.0f &&
               command.vyaw < 0.0f && command.vz < 0.0f,
-          "调整状态使用框口二维中心控制 yaw 和升降");
+          "引导灯不可见时继续根据框口中心控制横移、yaw 和升降");
     const double first_forward = confirmCenter(machine, fc, front_guide, observation(0.0f, 0.0f),
                                                 first_center_sample, config.advance_speed_mps);
     check(first_forward <= first_center_sample + 0.5, "低速居中后快速开始前飞");
@@ -698,21 +705,21 @@ int main() {
     command = reacquired.update(fc, recovery_guide, timeAt(reacquire_time + 0.05),
                                 observation(-30.0f, 30.0f));
     check(reacquired.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
-              command.vy == 0.0f && command.vyaw > 0.0f && command.vz > 0.0f,
-          "框口重新出现当帧优先使用其中心控制 yaw 和升降");
+              command.vy > 0.0f && command.vyaw > 0.0f && command.vz > 0.0f,
+          "框口重新出现当帧优先使用其中心控制横移、yaw 和升降");
     command = reacquired.update(fc, opposite_guide, timeAt(reacquire_time + 0.10));
     check(reacquired.state() == FlightState::ArmorAlign && stopped(command),
           "重新识别框口后再次单帧丢失时暂停运动");
     command = reacquired.update(fc, recovery_guide, timeAt(reacquire_time + 0.15),
                                 observation(-30.0f, 30.0f));
     check(reacquired.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
-              command.vy == 0.0f && command.vyaw > 0.0f && command.vz > 0.0f,
+              command.vy > 0.0f && command.vyaw > 0.0f && command.vz > 0.0f,
           "两类观测切换时重新检出的框口接管中心控制");
     const float tolerance = config.armor.center_tolerance_px;
     command = reacquired.update(fc, recovery_guide, timeAt(reacquire_time + 0.20),
                                 observation(tolerance + 0.01f, 0.0f));
     check(reacquired.state() == FlightState::ArmorAlign && command.vx == 0.0f &&
-              command.vy == 0.0f,
+              command.vy < 0.0f,
           "重新识别后任一方向仍超出中心区域时继续调整");
     confirmCenter(reacquired, fc, recovery_guide, observation(tolerance, -tolerance),
                   reacquire_time + 0.20, config.advance_speed_mps);

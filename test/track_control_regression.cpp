@@ -711,33 +711,33 @@ void checkAlignApproach() {
         for (int sample = 1; sample <= 3; ++sample)
             approach = aligning.update(fc, far, time(sample * 0.05), armor);
         check(aligning.state() == FlightState::ArmorAlign &&
-              std::abs(approach.vx + 0.06f) < 1e-6f,
+              std::abs(approach.vx + config.front_observe_forward_speed_mps) < 1e-6f,
               "居中阶段的低速接近独立于穿框速度");
     }
     FlightStateMachine machine(config);
     machine.update(fc, far, time(0.0));
     auto command = machine.update(fc, far, time(0.05), armor);
-    check(command.vx == 0.0f, "单次中心观测不启动居中接近");
+    check(command.vx == 0.0f && command.vy < 0.0f, "单次中心观测立即横移修正且不启动接近");
     machine.update(fc, far, time(0.10), armor);
     command = machine.update(fc, far, time(0.15), armor);
     check(machine.state() == FlightState::ArmorAlign && !machine.diagnostics().armor.complete &&
-          std::abs(command.vx + 0.06f) < 1e-6f && command.vyaw < 0.0f &&
-          std::abs(command.vy) <= config.max_lateral_speed_mps,
-          "大致正对且中心运动趋稳时按偏差减速接近，同时持续修正 yaw 和射线偏移");
+          std::abs(command.vx + config.front_observe_forward_speed_mps) < 1e-6f && command.vyaw < 0.0f &&
+          command.vy < 0.0f && std::abs(command.vy) <= config.max_lateral_speed_mps,
+          "大致正对且中心运动趋稳时按观察速度上限接近，同时修正 yaw 和射线偏移");
 
     auto near = far;
     near.z_m = config.target_distance_m + config.distance_tolerance_m;
     command = machine.update(fc, near, time(0.20), armor);
-    check(command.vx == 0.0f, "引导灯已到近处时不增加居中前进分量");
+    check(command.vx == 0.0f && command.vy < 0.0f, "引导灯已到近处时暂停前进并继续横移");
     fc.local_vy_mps = 0.5f;
     command = machine.update(fc, far, time(0.25), armor);
-    check(command.vx == 0.0f, "机体横向余速过大时居中阶段停止接近");
+    check(command.vx == 0.0f && command.vy > 0.0f, "机体向右余速过大时暂停接近并向左制动");
     fc.local_vy_mps = 0.0f;
     command = machine.update(fc, {}, time(0.30), armor);
-    check(command.vx == 0.0f, "缺少可靠距离时保持原有悬停居中");
+    check(command.vx == 0.0f && command.vy < 0.0f, "缺少可靠距离时暂停接近并继续横移");
     armor.partial = true;
     command = machine.update(fc, far, time(0.35), armor);
-    check(command.vx == 0.0f && command.vyaw < 0.0f && !machine.diagnostics().armor.complete,
+    check(command.vx == 0.0f && command.vy < 0.0f && command.vyaw < 0.0f && !machine.diagnostics().armor.complete,
           "残缺端点观测仅继续中心修正，不启动居中接近");
     armor.partial = false;
     armor.error_x_px = 21.0f;
@@ -758,7 +758,13 @@ void checkAlignApproach() {
     armor.front_axis_ratio_upper = 1.0f;
     fc.heading_valid = false;
     command = machine.update(fc, far, time(0.45), armor);
-    check(command.vx == 0.0f, "航向无效时禁止居中阶段叠加前进");
+    check(command.vx == 0.0f && command.vy == 0.0f, "航向无效时禁止居中阶段叠加水平平移");
+    fc.heading_valid = true;
+    fc.local_vy_mps = std::numeric_limits<float>::quiet_NaN();
+    command = machine.update(fc, far, time(0.50), armor);
+    check(command.vx == 0.0f && command.vy == 0.0f && command.vyaw < 0.0f,
+          "无效横向速度不参与平移，仍根据框中心调整偏航");
+    fc.local_vy_mps = 0.0f;
     for (float advance : {0.0f, 0.01f}) {
         auto transition = config;
         transition.max_forward_speed_mps = transition.front_observe_forward_speed_mps = 0.50f;

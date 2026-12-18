@@ -247,23 +247,23 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     check(continued.machine.needsArmorObservation(),
           "面积触发计时后继续获取框口观测");
     auto visible_drift = continued.projectedGate();
-    visible_drift.error_x_px = config.armor.center_tolerance_px * 1.5f;
-    visible_drift.error_y_px = -config.armor.center_tolerance_px * 1.5f;
+    visible_drift.error_x_px = config.armor.center_tolerance_px * 3.0f;
+    visible_drift.error_y_px = -config.armor.center_tolerance_px * 3.0f;
     visible_drift.bearing_error_rad = std::atan(visible_drift.error_x_px / 185.0f);
     visible_drift.elevation_error_rad = std::atan(visible_drift.error_y_px / 185.0f);
     auto approach_drift = visible_drift;
     approach_drift.area_ratio = centered.projectedGate().area_ratio;
     centered.update(centered.seconds + 0.05, approach_drift);
     check(centered.machine.state() == FlightState::FlyForward && !centered.machine.passageCommitted() &&
-              std::abs(centered.command.vx + 0.5f * speed_limit) < 1e-6f,
-          "面积确认前偏差达到容差的 1.5 倍时前飞速度减至有效上限的一半");
+              std::abs(centered.command.vx + 0.5f * speed_limit) < 1e-6f && centered.command.vy < 0.0f,
+          "面积确认前偏差达到三倍容差时前飞速度减半并继续横移");
     const double committed_at = continued.forward_started;
     continued.update(committed_at + 0.05, visible_drift);
     check(continued.machine.state() == FlightState::FlyForward && continued.machine.passageCommitted() &&
               std::abs(continued.command.vx + 0.5f * speed_limit) < 1e-6f &&
-              continued.command.vyaw < 0.0f && continued.command.vz < 0.0f &&
+              continued.command.vy < 0.0f && continued.command.vyaw < 0.0f && continued.command.vz < 0.0f &&
               continued.machine.needsArmorObservation(),
-          "面积确认后偏差达到容差的 1.5 倍时前飞速度减半，并修正朝向和高度");
+          "面积确认后偏差达到三倍容差时前飞速度减半，并修正横移、朝向和高度");
     continued.update(committed_at + 0.10, visible_drift);
     continued.update(committed_at + 0.15);
     check(continued.machine.state() == FlightState::FlyForward && continued.command.vx < 0.0f &&

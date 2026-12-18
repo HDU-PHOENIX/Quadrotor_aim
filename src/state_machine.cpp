@@ -410,7 +410,7 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
             }
             if (forward_handoff_complete_ && !armor.partial)
                 passage_peak_area_ = std::max(passage_peak_area_, armor.area_ratio);
-            // 前飞全过程按中心偏差减速，偏差达到两倍容差时暂停接近。
+            // 偏差超过两倍容差时减速，达到四倍容差时暂停接近。
             speed *= approachScale(armor, config_.armor.center_tolerance_px);
             passage_last_visible_ = now;
             captureMotionReference(fc);

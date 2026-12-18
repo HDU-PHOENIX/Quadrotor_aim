@@ -80,7 +80,7 @@ armor_response_seconds: 0.20
 advance_speed_mps: 0.6
 # 两根灯条围成的框口面积占整幅图像的比例；达到此值且连续增长、中心稳定时启动计时。
 # 0 表示取消面积大小门槛，仍要求连续增长及实际前进；面积为 1 表示占满整幅画面。
-armor_pass_area_ratio: 0.35
+armor_pass_area_ratio: 0.1
 # 面积确认后继续前飞的时间，单位：秒。到时立即后退，设为 0 时在确认当帧后退。
 advance_duration_seconds: 1.0
 # 未触发面积确认时前飞的总时长兜底，单位：秒。超时直接后退，应大于 advance_duration_seconds。

@@ -174,6 +174,12 @@ cv::Mat renderFixedPlane(const RuntimeConfig& runtime, const cv::Vec3d& camera, 
             if (point[2] <= 0.0) return cv::Mat(180, 320, CV_8UC3, cv::Scalar::all(0));
             points.emplace_back(point[0], point[1], point[2]);
         }
+        // 框面附近整根灯条可能已在相机视场之外，避免在标定域外外推高次畸变。
+        const auto outside = [&](double side) {
+            return std::all_of(points.begin(), points.end(),
+                               [side](const auto& p) { return side * p.x > p.z; });
+        };
+        if (outside(-1.0) || outside(1.0)) continue;
         std::vector<cv::Point2d> projected;
         cv::projectPoints(points, cv::Vec3d::all(0.0), cv::Vec3d::all(0.0), matrix,
                           runtime.dist_coeffs, projected);
@@ -244,7 +250,7 @@ void checkTrackCenterPriority(const RuntimeConfig& runtime) {
         result.pixel_center = pixel;
         return makeArmorTarget(result, cv::Size(320, 180), runtime.camera_matrix, runtime.dist_coeffs);
     };
-    const auto above = observe({185.0f, 60.0f});
+    const auto above = observe({170.0f, 80.0f});
     const auto centered = observe({160.0f, 90.0f});
     const auto below = observe({185.0f, 120.0f});
     check(above.valid && centered.valid && below.valid && guide.valid,
@@ -267,10 +273,11 @@ void checkTrackCenterPriority(const RuntimeConfig& runtime) {
         check(priority.state() == FlightState::ArmorAlign,
               "完整框口可见后保持中心调整状态");
         if (armor.valid) {
-            check(!priority.diagnostics().shape_probe_active && command.vx == 0.0f && command.vy == 0.0f &&
+            check(!priority.diagnostics().shape_probe_active && command.vx == 0.0f &&
+                      (armor.error_x_px == 0.0f ? command.vy == 0.0f : command.vy * armor.error_x_px < 0.0f) &&
                       std::abs(command.vyaw - expected.vyaw) < 1e-6 &&
                       std::abs(command.vz - expected.vz) < 1e-6,
-                  "完整框口出现后当帧停止圆周和平移，只根据框中心控制高度与偏航");
+                  "完整框口出现后当帧停止圆周，根据框中心控制横移、高度与偏航");
         }
         check(std::abs(command.vz) <= config.max_vertical_speed_mps &&
                   std::abs(command.vyaw) <= config.max_track_yaw_radps,
@@ -307,7 +314,7 @@ void checkTrackCenterPriority(const RuntimeConfig& runtime) {
     check(command.vz > 0.0f, "框口越过画面中心后立即采用下降方向");
     for (double elapsed : {120.0, 1000010.0}) {
         command = priority.update(fc, guide, timeAt(80.05 + elapsed), above);
-        check(priority.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy == 0.0f &&
+        check(priority.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy < 0.0f &&
                   command.vz < 0.0f && command.vyaw < 0.0f && !priority.diagnostics().armor.target_lost,
               "反复切换观测来源并长时间等待后，当前框口仍提供中心修正");
     }
@@ -402,8 +409,8 @@ void checkCenteredFrameDirection(const RuntimeConfig& runtime, const FcState& fc
                 return;
             }
             check(machine.state() == FlightState::ArmorAlign && !machine.passageCommitted() &&
-                      command.vx == 0.0f && command.vy == 0.0f,
-                  "缺少正面证据或中心稳定确认时保持水平停止");
+                      command.vx == 0.0f && std::abs(command.vy) < 1e-5f,
+                  "准确居中但缺少正面证据或稳定确认时保持水平停止");
         }
         check(!allow_forward, "清晰正面框口在引导灯不可见时能够独立确认并前飞");
     };
@@ -429,15 +436,15 @@ void checkFrameStageTransitions(const RuntimeConfig& runtime) {
     FlightStateMachine early(config);
     early.update(fc, front, timeAt(140.0));
     auto command = early.update(fc, front, timeAt(140.05), outside);
-    check(early.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy == 0.0f &&
+    check(early.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy < 0.0f &&
               command.vyaw < 0.0f && command.vz < 0.0f,
-          "提前识别完整框口时，当帧停止平移并进入中心调整");
+          "提前识别完整框口时，当帧暂停前进并向右修正");
 
     FlightStateMachine correcting(config);
     correcting.update(fc, oblique, timeAt(141.0));
     command = correcting.update(fc, oblique, timeAt(141.05), outside);
     check(correcting.state() == FlightState::ArmorAlign && !correcting.diagnostics().shape_probe_active &&
-              !correcting.passageCommitted() && command.vx == 0.0f && command.vy == 0.0f &&
+              !correcting.passageCommitted() && command.vx == 0.0f && command.vy < 0.0f &&
               command.vz < 0.0f && command.vyaw < 0.0f,
           "完整框口可见后轴比不足也停止圆周，先执行中心稳定调整");
 
@@ -472,7 +479,8 @@ void checkFrameStageTransitions(const RuntimeConfig& runtime) {
         visible.update(fc, {}, timeAt(seconds));
         command = visible.update(fc, {}, timeAt(seconds + 0.05), bars);
         check(visible.state() == FlightState::ArmorAlign && !visible.passageCommitted() &&
-                  !visible.diagnostics().shape_probe_active && command.vx == 0.0f && command.vy == 0.0f,
+                  !visible.diagnostics().shape_probe_active && command.vx == 0.0f &&
+                  command.vy * bars.error_x_px < 0.0f,
               "完整四角提供框中心后立即停止圆周，几何评分的不确定度不会重启绕行");
         seconds += 0.20;
     }
@@ -499,7 +507,7 @@ void checkFrameStageTransitions(const RuntimeConfig& runtime) {
         seconds += 0.05;
         command = alternating.update(fc, near, timeAt(seconds), centered);
         check(alternating.state() == FlightState::ArmorAlign && !alternating.passageCommitted() &&
-                  !alternating.diagnostics().shape_probe_active && command.vx == 0.0f && command.vy == 0.0f,
+                  !alternating.diagnostics().shape_probe_active && command.vx == 0.0f && std::abs(command.vy) < 1e-5f,
               "单双灯条交替时，单次完整中心观测不触发前飞");
         seconds += 0.05;
         command = alternating.update(fc, near, timeAt(seconds), right);
@@ -571,17 +579,17 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
             speed[1] += offset_sign * 0.06;
             disturbed = true;
         }
-        const auto image = renderFixedPlane(runtime, camera, heading, plane_z, half_width, half_height, 0.006);
         const bool observing = machine.needsArmorObservation();
-        const auto detected = observing
-            ? tracker.detect(image, runtime.armor, timeAt(160.0 + seconds),
-                              runtime.flight.armor.max_sample_gap_seconds)
-            : detectArmor(image, runtime.armor);
-        if (!observing) tracker.reset();
-        const auto observation = makeArmorTarget(detected, image.size(), runtime.camera_matrix,
-                                                 runtime.dist_coeffs);
-        if (observation.valid) ++observations;
-        if (committed && !backward && !observation.valid) observation_lost_after_commit = true;
+        ArmorTarget observation;
+        if (observing) {
+            const auto image = renderFixedPlane(runtime, camera, heading, plane_z, half_width, half_height, 0.006);
+            const auto detected = tracker.detect(image, runtime.armor, timeAt(160.0 + seconds),
+                                                  runtime.flight.armor.max_sample_gap_seconds);
+            observation = makeArmorTarget(detected, image.size(), runtime.camera_matrix,
+                                           runtime.dist_coeffs, runtime.armor_target_y_offset_ratio);
+            if (observation.valid) ++observations;
+            if (committed && !backward && !observation.valid) observation_lost_after_commit = true;
+        }
         FcState fc;
         fc.heartbeat_valid = fc.height_valid = fc.optical_flow_distance_valid = true;
         fc.local_position_valid = fc.heading_valid = true;
@@ -599,15 +607,14 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
             (machine.state() == FlightState::FlyForward && !machine.passageCommitted())) {
             const auto point = worldToCamera({0.0, 0.10, plane_z}, camera, heading);
             if (point[2] > 0.0) {
-                const float ratio = static_cast<float>(std::abs(std::cos(heading) * point[2] +
-                    std::sin(heading) * point[0]) / cv::norm(point));
+                // 框面法向为世界坐标的正 Z 轴，使用同一坐标系的引导灯视线计算轴比。
+                const float ratio = static_cast<float>(std::abs(plane_z - camera[2]) / cv::norm(point));
                 guide = {true, static_cast<float>(point[0]), static_cast<float>(point[1]),
                          static_cast<float>(point[2]), ratio};
             }
         }
         const auto previous = machine.state();
-        command = machine.update(fc, guide, timeAt(160.0 + seconds),
-                                  observing ? observation : ArmorTarget{});
+        command = machine.update(fc, guide, timeAt(160.0 + seconds), observation);
         if (previous == FlightState::FlyForward && observing && observation.valid &&
             !observation.partial && observation.area_ratio >= runtime.flight.armor_pass_area_ratio) {
             area_reached = true;
@@ -630,11 +637,15 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
                       << " 度，进入框口居中=" << alignment_at << " 秒，首次圆周修正="
                       << orbit_at << " 秒，进入前飞=" << flight_started << " 秒\n";
         }
-        if (disturbed && observation.valid && command.vx < 0.0f &&
-            command.vy * observation.error_x_px < 0.0f &&
-            command.vyaw * observation.error_x_px < 0.0f &&
-            command.vz * observation.error_y_px > 0.0f)
-            corrected = true;
+        if (disturbed && observation.valid && command.vx < 0.0f) {
+            // 目标射线可以偏离主点，分离沿射线前飞的分量后检查纠偏方向。
+            const float right_correction = -command.vy + command.vx * observation.center_ray.x;
+            const float down_correction = command.vz + command.vx * observation.center_ray.y;
+            if (right_correction * observation.error_x_px > 0.0f &&
+                command.vyaw * observation.error_x_px < 0.0f &&
+                down_correction * observation.error_y_px > 0.0f)
+                corrected = true;
+        }
         check(machine.state() != FlightState::Failsafe, "真实投影与连续运动反馈保持控制状态有效");
         const bool crossing = machine.state() == FlightState::FlyForward ||
                               machine.state() == FlightState::FlyBackward;
@@ -686,20 +697,32 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
                                   -command.vx * std::cos(heading) + command.vy * std::sin(heading));
         speed += alpha * (requested - speed);
         heading_speed += alpha * (-command.vyaw - heading_speed);
-        const double previous_z = camera[2];
+        const cv::Vec3d previous_camera = camera;
         camera += speed * dt;
         heading += heading_speed * dt;
-        if ((previous_z <= plane_z && camera[2] > plane_z) ||
-            (previous_z > plane_z && camera[2] <= plane_z)) {
-            if (camera[2] > plane_z) crossed = true;
-            check(std::abs(camera[0]) + 0.04 < half_width &&
-                      std::abs(camera[1]) + 0.03 < half_height,
+        if ((previous_camera[2] <= plane_z && camera[2] > plane_z) ||
+            (previous_camera[2] > plane_z && camera[2] <= plane_z)) {
+            // 用本周期的运动线段与框面的交点计算通过时的实际偏差。
+            const double fraction = (plane_z - previous_camera[2]) / (camera[2] - previous_camera[2]);
+            const auto intersection = previous_camera + fraction * (camera - previous_camera);
+            if (camera[2] > plane_z) {
+                crossed = true;
+                check(std::abs(intersection[0]) < half_width * 0.5 &&
+                          std::abs(intersection[1]) < half_height * 0.5,
+                      "前飞时穿越点位于框口中央一半宽度和高度内");
+                std::cout << "穿过框面时水平偏差 " << intersection[0] * 1000.0
+                          << " 毫米，垂直偏差 " << intersection[1] * 1000.0 << " 毫米\n";
+            }
+            check(std::abs(intersection[0]) + 0.04 < half_width &&
+                      std::abs(intersection[1]) + 0.03 < half_height,
                   "测试场景中的飞行器包络经过框口内部");
         }
     }
     check(backward && landed && machine.state() == FlightState::Finished && command.land_done,
           "正式检测、前飞、实测位移后退与降落组成完整流程");
     check(observations >= 8, "穿框行程使用多次正式图像检测观测");
+    if (passage_seconds >= 1.0)
+        check(crossed && tail_cleared_before_backward, "完整穿越场景中机尾通过框面后才后退");
     const double expected_backward = committed ? committed_at + passage_seconds
         : flight_started + runtime.flight.advance_timeout_seconds;
     check(backward_at + 1e-6 >= expected_backward && backward_at - dt < expected_backward + 1e-6,
@@ -800,6 +823,7 @@ void checkGuideOrbit(const RuntimeConfig& runtime) {
 }  // namespace
 
 int main() {
+    cv::setNumThreads(1);
     RuntimeConfig config;
     check(loadRuntimeConfig("config/fly_config.yaml", "config/camera_config.yaml",
                              "config/armor_config.yaml", config), "加载正式程序共用配置");
@@ -860,7 +884,7 @@ int main() {
     const auto visible = makeArmorTarget(right_above, cv::Size(320, 180), config.camera_matrix, config.dist_coeffs);
     seconds += 0.05;
     auto command = machine.update(fc, offset_guide, timeAt(seconds), visible);
-    check(machine.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy == 0.0f &&
+    check(machine.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy < 0.0f &&
               command.vyaw < 0.0f && command.vz < 0.0f,
           "Armor 可见时允许偏离引导灯目标中心进入二维调整");
     const auto ray = centerRay(config);
@@ -883,23 +907,27 @@ int main() {
     red.armor.color = "red";
     checkQuadrilateralDetection(red);
     auto fixed = config;
+    fixed.armor_target_y_offset_ratio = 0.0f;
     fixed.flight.advance_speed_mps = 0.60f;
     checkRenderedPassage(fixed, fixed.flight.advance_duration_seconds, false);
     checkRenderedPassage(fixed, 0.0, false);
     checkRenderedPassage(fixed, 0.05, false);
     checkRenderedPassage(fixed, 1.5, true);
-    // 对同一组偏移和速度扰动，分别验证中心稳定后计时和未稳定时超时两条路径。
+    // 在图像几何中心和配置目标像素下分别验证偏移、速度扰动和两种后退条件。
     auto slower = fixed;
     slower.flight.advance_speed_mps = 0.30f;
     for (double sign : {-1.0, 1.0}) {
         checkRenderedPassage(slower, slower.flight.advance_duration_seconds, false, sign);
         checkRenderedPassage(fixed, fixed.flight.advance_duration_seconds, false, sign, 0.0,
-                             PassageTrigger::Timeout);
+                             sign < 0 ? PassageTrigger::Area : PassageTrigger::Timeout);
     }
-    checkRenderedPassage(config, config.flight.advance_duration_seconds, false, 0.0, 0.0,
-                         PassageTrigger::Either);
+    for (double sign : {0.0, -1.0, 1.0})
+        checkRenderedPassage(config, config.flight.advance_duration_seconds, false, sign, 0.0,
+                             PassageTrigger::Either);
     for (double sign : {-1.0, 1.0}) {
         checkRenderedPassage(fixed, fixed.flight.advance_duration_seconds, false, 0.0, sign * CV_PI / 4.0);
+        checkRenderedPassage(config, config.flight.advance_duration_seconds, false, 0.0, sign * CV_PI / 4.0,
+                             PassageTrigger::Either);
     }
     std::cout << "通过：固定世界平面二维闭环、引导灯圆周、运动预测与短窗口中心确认\n";
 }
