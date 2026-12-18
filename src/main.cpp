@@ -359,6 +359,12 @@ int main(int argc, char** argv) {
                       << " 本地位置(x/y/z)=" << flight.local_x_m << "/" << flight.local_y_m << "/" << flight.local_z_m
                       << " 航向有效=" << flight.heading_valid
                       << " 直线运动时间=" << diagnostics.motion_elapsed_seconds
+                      << " 俯冲上升=" << diagnostics.armor_ascent_active
+                      << " 上升时间=" << diagnostics.armor_ascent_elapsed_seconds
+                      << " 上升进度=" << diagnostics.armor_ascent_progress_m
+                      << " 俯冲撞击=" << diagnostics.armor_attack_active
+                      << " 撞击时间=" << diagnostics.armor_attack_elapsed_seconds
+                      << " 俯冲后退=" << diagnostics.armor_retreat_active
                       << " 后退已行距离=" << diagnostics.retreat_travelled_m
                       << " 后退剩余距离=" << diagnostics.retreat_remaining_m
                       << " 后退超时=" << diagnostics.retreat_timed_out

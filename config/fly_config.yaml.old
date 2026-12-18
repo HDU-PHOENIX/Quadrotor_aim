@@ -1,0 +1,121 @@
+%YAML:1.0                                                                            
+---                                                                                  
+# 飞控串口与 MAVLink 通信参数                                                        
+# 飞控串口设备路径                                                                   
+serial_device: "/dev/ttyS1"                                                          
+# 串口波特率                                                                         
+baud_rate: 230400                                                                    
+# 飞控消息请求与速度指令发送频率，单位：赫兹                                         
+send_rate_hz: 20                                                                     
+# 是否保存带识别框和飞行遥测的 H.264 视频，1 表示启用，0 表示关闭
+record_video: 1
+# 是否在内录画面叠加飞行参数，1 表示启用，0 表示关闭；参数显示在画面底部且采用半透明小字
+record_overlay: 1
+                                                                                     
+# 飞行任务参数；高度、距离单位为米，速度单位为米/秒，角速度参数按各自注释使用
+# 调试参数不设置经验上限；时间、距离和速度大小使用非负有限数值。
+# distance_tolerance_m、light_diameter_m 参与计算，必须大于零。
+# 起飞和搜索阶段共同使用的目标高度，单位：米
+flight_height_m: 1.2
+# 起飞阶段的垂直上升速度                                                             
+takeoff_speed_mps: 0.8                                                               
+# 搜索目标的最长持续时间，超时后进入降落阶段，单位：秒                               
+search_timeout_seconds: 20.0                                                         
+# 目标短时丢失后继续使用最近一次识别位置的最长时间，单位：秒                         
+# 设为 0 表示不保持；超时后返回搜索状态                                              
+target_loss_hold_seconds: 0.50                                                       
+# 搜索阶段的偏航旋转速度                                                             
+search_yaw_speed_deg_s: 60.0                                                         
+# 引导灯测距的目标深度。回正期间过远时接近，过近时后退。
+target_distance_m: 0.40                                                              
+# 进入穿框前飞时，引导灯当前深度必须在目标距离加减此容差以内，单位为米。
+distance_tolerance_m: 0.1
+# 引导灯目标位置相对画面中心向下偏移的高度比例；0.35 在 320x180 画面对应 (160,153)
+# 比例允许任意有限数值，负值表示向上偏移。引导灯跟踪与圆周修正期间使用此高度目标。
+light_target_y_offset_ratio: 0.35
+# Armor 中心的目标位置相对画面中心向下偏移的比例；正值向下，负值向上。
+# 0 表示以画面正中心为目标，ArmorAlign 和前飞阶段均以此为高度对齐基准。
+# 引导灯可见时仍使用 light_target_y_offset_ratio 控制高度，看到 Armor 后切换到此参数。
+armor_target_y_offset_ratio: 0.15
+# 引导灯跟踪及居中接近的前后速度上限，独立于 advance_speed_mps，无数值上限；0 停止接近。
+forward_speed_mps: 0.60                                                              
+# 跟踪阶段的最大左右平移速度                                                         
+lateral_speed_mps: 0.30                                                              
+# 搜索阶段超出高度误差范围时用于升降修正的速度大小，单位：米/秒，填写非负值
+# 应用层和 BODY_NED 约定中，负值表示向上；该速度也作为跟踪阶段垂直对齐的速度上限     
+vertical_speed_mps: 0.25                                                             
+# 引导灯跟踪及 Armor 调整共用的偏航角速度上限，单位：弧度/秒
+yaw_max_radps: 0.50
+# 近处引导灯轴比和框口正面评分的共同门槛，0 表示关闭方向检查。
+# 双灯条出现后继续回正，初次确认采用一半的水平斜视角，连续满足正面条件后停止圆周。
+track_min_ellipse_ratio: 0.87
+# 远距离正面观察时椭圆轴比目标下限，接近过程中会逐步提高到 track_min_ellipse_ratio   
+front_observe_far_ellipse_ratio: 0.50                                                
+# 正面观察期间的前进速度上限，单位：米/秒                                            
+front_observe_forward_speed_mps: 0.5                                                 
+# 正面观察的远距离参考点；从此距离向目标距离接近时插值轴比要求，单位：米。
+# 此距离不大于 target_distance_m 时，始终使用 track_min_ellipse_ratio。
+front_observe_distance_m: 1.8                                                        
+# 圆周观察参数
+# 设定圆周角速度，单位：弧度/秒；切向速度为当前水平距离乘以角速度。
+# 平移和 yaw 触及上限时共同降低有效角速度，保持圆周速度对应关系。
+shape_probe_angular_speed_radps: 0.5
+
+# 引导灯目标像素及 Armor 画面中心共用的水平、垂直允许偏差，单位：像素。
+# 当前中心、短时预测中心和移动速度满足条件，并通过短窗口确认后进入 FLY_FORWARD。
+center_tolerance_px: 5.0
+# ARMOR_ALIGN 中 ARMOR 和引导灯同时连续不可见的最长时间，超时进入降落，单位：秒
+armor_loss_timeout_seconds: 5.0
+# 中心偏差的 EMA 时间常数，越小响应越快，单位：秒；0 表示直接使用当前观测。
+armor_center_filter_seconds: 0.05
+# 中心位置预测、偏航与升降制动、机体余速检查使用的响应时间，单位为秒。
+# 设为 0 时关闭预测、速度制动和余速限制，保留中心位置及短窗口确认。
+armor_response_seconds: 0.20
+
+# 当前测距合适、正面方向和框口中心稳定且机体余速足够低时开始穿框前飞。
+# 框口可见时持续修正横移、yaw 和高度，出画后按最后参考继续通过。
+# 穿框前飞速度及后退速度上限，单位：米/秒，独立于 forward_speed_mps，无数值上限。
+# 进入前飞当帧即按此速度计算指令，中心偏差和各轴速度上限仍会影响输出。
+# 0 停止穿框前后运动，前飞期限到达后进入降落；中心修正及其他方向的速度限制继续使用。
+advance_speed_mps: 1.2
+# 两根灯条围成的框口面积占整幅图像的比例；达到此值且连续增长、中心稳定时启动计时。
+# 0 表示取消面积大小门槛，仍要求连续增长及实际前进；面积为 1 表示占满整幅画面。
+armor_pass_area_ratio: 0.1
+# 面积确认后继续前飞的时间，单位：秒。到时立即后退，设为 0 时在确认当帧后退。
+advance_duration_seconds: 1.0
+# 未触发面积确认时前飞的总时长兜底，单位：秒。超时直接后退，应大于 advance_duration_seconds。
+advance_timeout_seconds: 2.0
+# 从进入后退时的位置开始，沿原航向反方向后退的距离，单位：米；0 表示跳过后退。
+# 使用 LOCAL_POSITION_NED 实测位移，接近目标时减速，完成后进入 LAND。
+# advance_speed_mps 为 0 时停止穿框前后运动，进入后退阶段后直接降落。
+retreat_distance_m: 0.40
+
+# ==================== 俯冲撞击参数 ====================
+# 撞击前飞距离 = target_distance_m + armor_forward_offset_m，单位：米。
+armor_forward_offset_m: 0.20
+# 俯冲结束时保留的相对高度偏移，单位：米；下降距离 = armor_ascent_height_m - armor_upward_offset_m。
+armor_upward_offset_m: 0.30
+# 对准完成后上升的攻击高度，单位：米。
+armor_ascent_height_m: 0.60
+# 上升阶段垂直速度，单位：米/秒；负值向上由程序内部处理。
+armor_ascent_speed_mps: 0.30
+# 上升阶段超时保护，超时后进入后退，单位：秒。
+armor_ascent_timeout_seconds: 4.0
+# 俯冲撞击阶段的前飞速度，单位：米/秒。
+armor_attack_speed_mps: 4.0
+# 俯冲撞击持续时间，单位：秒；到时进入后退。
+armor_attack_duration_seconds: 0.50
+# 俯冲撞击超时保护，单位：秒。
+armor_attack_timeout_seconds: 4.0
+# 撞击后开环后退距离，单位：米。
+armor_retreat_distance_m: 0.40
+# 撞击后开环后退速度，单位：米/秒。
+armor_retreat_speed_mps: 0.20
+
+# 降落阶段的下降速度，单位：米/秒。
+landing_speed_mps: 0.10
+                                                                                     
+# 引导灯圆形外径，用于根据成像尺寸估算距离，单位：米（55 毫米）                      
+light_diameter_m: 0.055                                                              
+# 状态与遥测信息的输出间隔，单位：秒；20 赫兹控制循环下设为 0.05 秒可逐周期输出      
+log_interval_seconds: 0.5 

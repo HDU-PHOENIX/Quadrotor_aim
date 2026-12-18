@@ -90,6 +90,16 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
         {"advance_duration_seconds", &config.flight.advance_duration_seconds},
         {"advance_timeout_seconds", &config.flight.advance_timeout_seconds},
         {"retreat_distance_m", &config.flight.retreat_distance_m},
+        {"armor_forward_offset_m", &config.flight.armor_forward_offset_m},
+        {"armor_upward_offset_m", &config.flight.armor_upward_offset_m},
+        {"armor_ascent_height_m", &config.flight.armor_ascent_height_m},
+        {"armor_ascent_speed_mps", &config.flight.armor_ascent_speed_mps},
+        {"armor_ascent_timeout_seconds", &config.flight.armor_ascent_timeout_seconds},
+        {"armor_attack_speed_mps", &config.flight.armor_attack_speed_mps},
+        {"armor_attack_duration_seconds", &config.flight.armor_attack_duration_seconds},
+        {"armor_attack_timeout_seconds", &config.flight.armor_attack_timeout_seconds},
+        {"armor_retreat_distance_m", &config.flight.armor_retreat_distance_m},
+        {"armor_retreat_speed_mps", &config.flight.armor_retreat_speed_mps},
         {"light_diameter_m", &config.light_diameter_m},
         {"light_target_y_offset_ratio", &config.light_target_y_offset_ratio},
         {"log_interval_seconds", &config.log_interval_seconds},
@@ -134,6 +144,16 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
         !nonnegative(config.flight.advance_timeout_seconds) ||
         !nonnegative(config.flight.retreat_distance_m) ||
         !nonnegative(config.flight.armor_pass_area_ratio) ||
+        !nonnegative(config.flight.armor_forward_offset_m) ||
+        !nonnegative(config.flight.armor_upward_offset_m) ||
+        !nonnegative(config.flight.armor_ascent_height_m) ||
+        !nonnegative(config.flight.armor_ascent_speed_mps) ||
+        !nonnegative(config.flight.armor_ascent_timeout_seconds) ||
+        !nonnegative(config.flight.armor_attack_speed_mps) ||
+        !nonnegative(config.flight.armor_attack_duration_seconds) ||
+        !nonnegative(config.flight.armor_attack_timeout_seconds) ||
+        !nonnegative(config.flight.armor_retreat_distance_m) ||
+        !nonnegative(config.flight.armor_retreat_speed_mps) ||
         !nonnegative(config.log_interval_seconds)) {
         std::cerr << "[配置] 飞行参数超出有效范围。\n";
         return false;
@@ -201,7 +221,15 @@ FlightStateMachine::FlightStateMachine(StateMachineConfig config)
                     config.armor.max_sample_gap_seconds) {
     if (!nonnegative(config.max_forward_speed_mps) || !nonnegative(config.advance_speed_mps) ||
         !nonnegative(config.advance_duration_seconds) ||
-        !nonnegative(config.retreat_distance_m) || !nonnegative(config.armor_pass_area_ratio))
+        !nonnegative(config.retreat_distance_m) || !nonnegative(config.armor_pass_area_ratio) ||
+        !nonnegative(config.armor_forward_offset_m) || !nonnegative(config.armor_upward_offset_m) ||
+        !nonnegative(config.armor_ascent_height_m) || !nonnegative(config.armor_ascent_speed_mps) ||
+        !nonnegative(config.armor_ascent_timeout_seconds) ||
+        !nonnegative(config.armor_attack_speed_mps) ||
+        !nonnegative(config.armor_attack_duration_seconds) ||
+        !nonnegative(config.armor_attack_timeout_seconds) ||
+        !nonnegative(config.armor_retreat_distance_m) ||
+        !nonnegative(config.armor_retreat_speed_mps))
         throw std::invalid_argument("前飞或后退参数无效");
     reset();
 }
@@ -223,6 +251,8 @@ void FlightStateMachine::reset() {
     motion_heading_rad_ = 0.0f;
     motion_origin_x_m_ = motion_origin_y_m_ = motion_origin_z_m_ = 0.0f;
     retreat_origin_x_m_ = retreat_origin_y_m_ = 0.0f;
+    armor_ascent_start_height_m_ = 0.0f;
+    armor_ascent_start_height_valid_ = false;
     motion_last_update_ = motion_last_position_at_ = {};
     motion_last_x_m_ = motion_last_y_m_ = motion_last_z_m_ = 0.0f;
     motion_last_speed_mps_ = 0.0;
@@ -252,6 +282,9 @@ const char* FlightStateMachine::stateName() const {
         case FlightState::Search: return "SEARCH";
         case FlightState::Track: return "TRACK";
         case FlightState::ArmorAlign: return "ARMOR_ALIGN";
+        case FlightState::ArmorAscent: return "ARMOR_ASCENT";
+        case FlightState::ArmorAttack: return "ARMOR_ATTACK";
+        case FlightState::ArmorRetreat: return "ARMOR_RETREAT";
         case FlightState::FlyForward: return "FLY_FORWARD";
         case FlightState::FlyBackward: return "FLY_BACKWARD";
         case FlightState::Land: return "LAND";
@@ -287,6 +320,10 @@ void FlightStateMachine::changeState(FlightState next,
     diagnostics_.shape_probe_speed_mps = 0.0f;
     diagnostics_.shape_probe_yaw_radps = 0.0f;
     if (next == FlightState::ArmorAlign) armor_aiming_.reset(now);
+    if (next == FlightState::ArmorAscent) {
+        armor_ascent_start_height_m_ = 0.0f;
+        armor_ascent_start_height_valid_ = false;
+    }
     if (next == FlightState::Search) resetTrackingHistory(false);
 }
 
@@ -363,11 +400,10 @@ FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTar
     command = alignArmor(fc, guide, armor, front, command);
     if (!diagnostics_.armor.complete) return command;
 
-    captureMotionReference(fc);
-    passage_samples_.clear();
-    motion_last_update_ = motion_last_position_at_ = {};
-    changeState(FlightState::FlyForward, now);
-    return updateMotion(fc, now, armor);
+    armor_ascent_start_height_m_ = 0.0f;
+    armor_ascent_start_height_valid_ = false;
+    changeState(FlightState::ArmorAscent, now);
+    return zeroCommand();
 }
 
 FcCommand FlightStateMachine::updateMotion(const FcState& fc,
@@ -634,6 +670,63 @@ FcCommand FlightStateMachine::update(const FcState& fc,
 
         case FlightState::ArmorAlign: {
             command = updateAlignment(fc, target, armor, now);
+            break;
+        }
+
+        case FlightState::ArmorAscent: {
+            diagnostics_.armor_ascent_active = true;
+            const float elapsed = std::chrono::duration<float>(now - state_started_).count();
+            diagnostics_.armor_ascent_elapsed_seconds = elapsed;
+            if (!armor_ascent_start_height_valid_) {
+                armor_ascent_start_height_m_ = fc.optical_flow_distance_m;
+                armor_ascent_start_height_valid_ = true;
+            }
+            const float ascent_progress = std::max(
+                0.0f, fc.optical_flow_distance_m - armor_ascent_start_height_m_);
+            diagnostics_.armor_ascent_progress_m = ascent_progress;
+            if (ascent_progress >= config_.armor_ascent_height_m) {
+                changeState(FlightState::ArmorAttack, now);
+                break;
+            }
+            if (elapsed >= config_.armor_ascent_timeout_seconds) {
+                changeState(FlightState::ArmorRetreat, now);
+                break;
+            }
+            // 只保持预设速度垂直上升到攻击高度。
+            command.vz = -config_.armor_ascent_speed_mps;
+            break;
+        }
+
+        case FlightState::ArmorAttack: {
+            diagnostics_.armor_attack_active = true;
+            const float elapsed = std::chrono::duration<float>(now - state_started_).count();
+            diagnostics_.armor_attack_elapsed_seconds = elapsed;
+            const float attack_distance =
+                config_.target_distance_m + config_.armor_forward_offset_m;
+            if (elapsed >= config_.armor_attack_duration_seconds ||
+                elapsed >= config_.armor_attack_timeout_seconds) {
+                changeState(FlightState::ArmorRetreat, now);
+                break;
+            }
+            // 固定斜线俯冲：前飞速度固定，垂直速度按高度差与前进距离比例计算。
+            command.vx = -config_.armor_attack_speed_mps;
+            const float descent_distance =
+                config_.armor_ascent_height_m - config_.armor_upward_offset_m;
+            command.vz = attack_distance > 0.0f
+                             ? config_.armor_attack_speed_mps * descent_distance / attack_distance
+                             : 0.0f;
+            break;
+        }
+
+        case FlightState::ArmorRetreat: {
+            diagnostics_.armor_retreat_active = true;
+            const float elapsed = std::chrono::duration<float>(now - state_started_).count();
+            if (config_.armor_retreat_speed_mps <= 0.0f ||
+                elapsed >= config_.armor_retreat_distance_m / config_.armor_retreat_speed_mps) {
+                changeState(FlightState::Land, now);
+                break;
+            }
+            command.vx = config_.armor_retreat_speed_mps;
             break;
         }
 

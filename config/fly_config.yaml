@@ -90,6 +90,28 @@ advance_timeout_seconds: 2.0
 # advance_speed_mps 为 0 时停止穿框前后运动，进入后退阶段后直接降落。
 retreat_distance_m: 0.40
 
+# ==================== 俯冲撞击参数 ====================
+# 撞击前飞距离 =   + armor_forward_offset_m，单位：米。
+armor_forward_offset_m: 0.20
+# 俯冲结束时保留的相对高度偏移，单位：米；下降距离 = armor_ascent_height_m - armor_upward_offset_m。
+armor_upward_offset_m: 0.20
+# 对准完成后上升的攻击高度，单位：米。
+armor_ascent_height_m: 0.50
+# 上升阶段垂直速度，单位：米/秒；负值向上由程序内部处理。
+armor_ascent_speed_mps: 0.30
+# 上升阶段超时保护，超时后进入后退，单位：秒。
+armor_ascent_timeout_seconds: 4.0
+# 俯冲撞击阶段的前飞速度，单位：米/秒。
+armor_attack_speed_mps: 10.0
+# 俯冲撞击持续时间，单位：秒；到时进入后退。
+armor_attack_duration_seconds: 0.60
+# 俯冲撞击超时保护，单位：秒。
+armor_attack_timeout_seconds: 4.0
+# 撞击后开环后退距离，单位：米。
+armor_retreat_distance_m: 0.40
+# 撞击后开环后退速度，单位：米/秒。
+armor_retreat_speed_mps: 0.20
+
 # 降落阶段的下降速度，单位：米/秒。
 landing_speed_mps: 0.10
                                                                                      

@@ -25,6 +25,9 @@ enum class FlightState {
     Search,
     Track,
     ArmorAlign,
+    ArmorAscent,
+    ArmorAttack,
+    ArmorRetreat,
     FlyForward,
     FlyBackward,
     Land,
@@ -119,6 +122,17 @@ struct StateMachineConfig {
     float advance_timeout_seconds = 3.0f;
     float retreat_distance_m = 0.40f;
     float armor_pass_area_ratio = 0.18f;
+    // 俯冲撞击参数：上升到攻击高度后，沿固定斜线俯冲前撞，再计时后退。
+    float armor_forward_offset_m = 0.20f;
+    float armor_upward_offset_m = 0.30f;
+    float armor_ascent_height_m = 0.60f;
+    float armor_ascent_speed_mps = 0.30f;
+    float armor_ascent_timeout_seconds = 4.0f;
+    float armor_attack_speed_mps = 4.0f;
+    float armor_attack_duration_seconds = 0.50f;
+    float armor_attack_timeout_seconds = 4.0f;
+    float armor_retreat_distance_m = 0.40f;
+    float armor_retreat_speed_mps = 0.20f;
 
     ArmorAimConfig armor;
     ArmorAimConfig armorAimConfig() const;
@@ -175,6 +189,12 @@ struct StateMachineDiagnostics {
     float shape_probe_speed_mps = 0.0f;
     float shape_probe_yaw_radps = 0.0f;
     float motion_elapsed_seconds = 0.0f;
+    bool armor_ascent_active = false;
+    bool armor_attack_active = false;
+    bool armor_retreat_active = false;
+    float armor_ascent_elapsed_seconds = 0.0f;
+    float armor_ascent_progress_m = 0.0f;
+    float armor_attack_elapsed_seconds = 0.0f;
     float retreat_travelled_m = 0.0f;
     float retreat_remaining_m = 0.0f;
     bool retreat_timed_out = false;
@@ -272,6 +292,8 @@ private:
     float motion_origin_z_m_ = 0.0f;
     float retreat_origin_x_m_ = 0.0f;
     float retreat_origin_y_m_ = 0.0f;
+    float armor_ascent_start_height_m_ = 0.0f;
+    bool armor_ascent_start_height_valid_ = false;
     std::chrono::steady_clock::time_point motion_last_update_{};
     std::chrono::steady_clock::time_point motion_last_position_at_{};
     float motion_last_x_m_ = 0.0f;
