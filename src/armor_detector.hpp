@@ -69,6 +69,7 @@ public:
 
 private:
     ArmorResult previous_;
+    std::vector<cv::Point2f> filtered_corners_;
     Clock::time_point last_seen_{};
     Clock::time_point last_frame_{};
     cv::Size image_size_;

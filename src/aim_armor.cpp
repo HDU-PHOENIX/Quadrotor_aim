@@ -146,9 +146,10 @@ bool loadArmorAimConfig(const cv::FileStorage& file, ArmorAimConfig& config) {
 
 ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
                            const cv::Mat& camera_matrix, const cv::Mat& dist_coeffs,
-                           float armor_target_y_offset_ratio) {
+                           float armor_target_y_offset_ratio, bool evaluate_front) {
     ArmorTarget target;
-    if ((!result.found && !result.single_bar_found) || image_size.width <= 0 || image_size.height <= 0 ||
+    if (!result.found && (!evaluate_front || !result.single_bar_found)) return target;
+    if (image_size.width <= 0 || image_size.height <= 0 ||
         camera_matrix.rows != 3 || camera_matrix.cols != 3 || camera_matrix.type() != CV_64F ||
         !cv::checkRange(camera_matrix) ||
         (!dist_coeffs.empty() && !cv::checkRange(dist_coeffs))) return target;
@@ -225,9 +226,9 @@ ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
             pixel_center = projected[0];
             target.area_ratio = static_cast<float>(cv::contourArea(result.corners) /
                 (static_cast<double>(image_size.width) * image_size.height));
-            target.front_geometry_valid = frameFrontRatio(result, rays, camera_matrix, dist_coeffs,
-                image_size, target.front_axis_ratio, target.front_axis_ratio_upper);
-            if (result.bar_axes_reliable) {
+            if (evaluate_front && result.bar_axes_reliable) {
+                target.front_geometry_valid = frameFrontRatio(result, rays, camera_matrix, dist_coeffs,
+                    image_size, target.front_axis_ratio, target.front_axis_ratio_upper);
                 const double left = cv::norm(rays[3] - rays[0]);
                 const double right = cv::norm(rays[2] - rays[1]);
                 // 等高灯条中较长的一侧更近。长度差需超过四个端点的定位误差。

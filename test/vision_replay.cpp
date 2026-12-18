@@ -40,7 +40,11 @@ int main(int argc, char** argv) {
             return 1;
         }
         const double reported_frames = video.get(cv::CAP_PROP_FRAME_COUNT);
+        const double fps = video.get(cv::CAP_PROP_FPS);
+        if (!std::isfinite(fps) || fps <= 0.0)
+            throw std::runtime_error("无法确定录像帧间隔");
         LightTracker tracker;
+        ArmorTracker armor_tracker;
         cv::Mat frame;
         int frames = 0;
         DetectionCounts guide_counts, armor_counts;
@@ -53,7 +57,10 @@ int main(int argc, char** argv) {
             const auto light = tracker.detect(frame, config.light, config.light_diameter_m,
                                                config.focal_x_px);
             const auto guide = makeVisionTarget(light, config);
-            const auto armor = detectArmor(frame, config.armor);
+            const auto observed_at = ArmorTracker::Clock::time_point{} +
+                std::chrono::duration_cast<ArmorTracker::Clock::duration>(std::chrono::duration<double>(frames / fps));
+            const auto armor = armor_tracker.detect(frame, config.armor, observed_at,
+                                                    config.flight.armor.max_sample_gap_seconds);
             elapsed_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - started).count();
             ++frames;
@@ -65,10 +72,15 @@ int main(int argc, char** argv) {
                     armor.pixel_center.x >= frame.cols || armor.pixel_center.y < 0.0f ||
                     armor.pixel_center.y >= frame.rows)
                     throw std::runtime_error("录像产生无效二维中心");
-                for (const auto& point : armor.corners)
-                    if (!std::isfinite(point.x) || !std::isfinite(point.y) || point.x < 0.0f ||
-                        point.x >= frame.cols || point.y < 0.0f || point.y >= frame.rows)
+                int outside = 0;
+                for (const auto& point : armor.corners) {
+                    if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+                        point.x < 0.0f || point.x >= frame.cols)
                         throw std::runtime_error("录像产生无效二维端点");
+                    if (point.y < 0.0f || point.y >= frame.rows) ++outside;
+                }
+                if (outside != (armor.partial ? 1 : 0))
+                    throw std::runtime_error("出画端点数量与框口观测类型不符");
                 if (armor_counts.consecutive_frames > 1)
                     maximum_center_change = std::max(maximum_center_change,
                         cv::norm(armor.pixel_center - previous_center));

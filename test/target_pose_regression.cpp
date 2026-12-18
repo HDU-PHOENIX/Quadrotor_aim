@@ -130,6 +130,14 @@ void checkQuadrilateralDetection(const RuntimeConfig& runtime) {
                                                      runtime.dist_coeffs);
                 check(target.valid && std::isfinite(target.bearing_error_rad) &&
                           std::isfinite(target.elevation_error_rad), "二维检测结果转换为有限视线角误差");
+                const auto forward = makeArmorTarget(detected, image.size(), runtime.camera_matrix,
+                                                      runtime.dist_coeffs, 0.0f, false);
+                check(forward.valid && !forward.front_geometry_valid && forward.orbit_hint == 0 &&
+                          forward.center_ray == target.center_ray && forward.area_ratio == target.area_ratio &&
+                          forward.error_x_px == target.error_x_px && forward.error_y_px == target.error_y_px &&
+                          forward.bearing_error_rad == target.bearing_error_rad &&
+                          forward.elevation_error_rad == target.elevation_error_rad,
+                      "前飞跳过方向评估后，框口中心、面积和视线误差保持一致");
                 ++observations;
             }
         }
@@ -137,7 +145,11 @@ void checkQuadrilateralDetection(const RuntimeConfig& runtime) {
     cv::Mat image(180, 320, CV_8UC3, cv::Scalar::all(0));
     check(!detectArmor(image, runtime.armor).found, "空白图像没有 Armor 观测");
     drawBar(image, {110.0f, 55.0f}, {110.0f, 115.0f}, 6.0f, panelColor(runtime.armor));
-    check(!detectArmor(image, runtime.armor).found, "单根灯条不能组成 Armor");
+    const auto single = detectArmor(image, runtime.armor);
+    check(!single.found && single.single_bar_found, "一根清晰灯条只提供方向线索");
+    const auto forward_single = makeArmorTarget(single, image.size(), runtime.camera_matrix,
+                                                 runtime.dist_coeffs, 0.0f, false);
+    check(!forward_single.valid && !forward_single.single_bar_valid, "前飞跳过单灯条方向计算");
     image.setTo(cv::Scalar::all(0));
     drawBar(image, {110.0f, 55.0f}, {110.0f, 115.0f}, 6.0f, cv::Scalar::all(255));
     drawBar(image, {200.0f, 55.0f}, {200.0f, 115.0f}, 6.0f, cv::Scalar::all(255));
@@ -337,9 +349,11 @@ void checkSearchAndGuideLossPriority(const RuntimeConfig& runtime) {
     fc.heartbeat_valid = fc.height_valid = fc.optical_flow_distance_valid = true;
     fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
     FlightStateMachine searching(config);
+    check(searching.needsGuideObservation() && !searching.needsArmorObservation(),
+          "起飞阶段只检测引导灯");
     searching.update(fc, {}, timeAt(110.0));
-    check(searching.state() == FlightState::Search && searching.needsArmorObservation(),
-          "搜索阶段持续获取框口观测");
+    check(searching.state() == FlightState::Search && searching.needsGuideObservation() &&
+              searching.needsArmorObservation(), "搜索阶段同时检测引导灯和框口");
     fc.height_m = config.flight_height_m + 2.0f * config.height_tolerance_m;
     auto command = searching.update(fc, {}, timeAt(110.05), above);
     check(searching.state() == FlightState::ArmorAlign && command.vx == 0.0f && command.vy == 0.0f &&
@@ -598,7 +612,8 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
             const auto detected = tracker.detect(image, runtime.armor, timeAt(160.0 + seconds),
                                                   runtime.flight.armor.max_sample_gap_seconds);
             observation = makeArmorTarget(detected, image.size(), runtime.camera_matrix,
-                                           runtime.dist_coeffs, runtime.armor_target_y_offset_ratio);
+                                           runtime.dist_coeffs, runtime.armor_target_y_offset_ratio,
+                                           machine.state() != FlightState::FlyForward);
             if (observation.valid) ++observations;
             if (committed && !backward && !observation.valid) observation_lost_after_commit = true;
         }
@@ -614,9 +629,7 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
         fc.local_vz_mps = static_cast<float>(speed[1]);
         fc.heading_rad = static_cast<float>(std::fmod(heading + 2.0 * CV_PI, 2.0 * CV_PI));
         VisionTarget guide;
-        if (machine.state() == FlightState::Takeoff || machine.state() == FlightState::Track ||
-            machine.state() == FlightState::Search || machine.state() == FlightState::ArmorAlign ||
-            (machine.state() == FlightState::FlyForward && !machine.passageCommitted())) {
+        if (machine.needsGuideObservation()) {
             const auto point = worldToCamera({0.0, 0.10, plane_z}, camera, heading);
             if (point[2] > 0.0) {
                 // 框面法向为世界坐标的正 Z 轴，使用同一坐标系的引导灯视线计算轴比。
@@ -691,6 +704,8 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
                   "正式检测器观测到足够大的框后开始计时");
         }
         if (previous == FlightState::FlyForward) {
+            check(!guide.valid && !machine.needsGuideObservation(),
+                  "前飞全程停止检测引导灯，面积确认前后均不依赖引导灯");
             check(flight_started >= 0.0, "前飞计时具有固定的进入时刻");
             const double deadline = committed
                 ? committed_at + passage_seconds : flight_started + runtime.flight.advance_timeout_seconds;

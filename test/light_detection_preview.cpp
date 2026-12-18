@@ -328,7 +328,7 @@ bool loadScaledCameraModel(int width, int height, cv::Mat& camera_matrix, cv::Ma
 }
 
 void drawPreview(const cv::Mat& frame, cv::Mat& preview, const LightResult& light,
-                 const ArmorResult& armor, const ArmorParams& params,
+                 const ArmorResult& armor, double area, const ArmorParams& params,
                  const ShapeProbePreview& shape_probe, double fps, bool show_details) {
     // 识别使用原始画面，文字只绘制在下方独立区域。
     cv::copyMakeBorder(frame, preview, 0, show_details ? 92 : 28, 0, 0,
@@ -358,7 +358,6 @@ void drawPreview(const cv::Mat& frame, cv::Mat& preview, const LightResult& ligh
     };
     const cv::Scalar amber(105, 211, 255), white(247, 242, 234), muted(179, 166, 153);
     if (found) {
-        const double area = cv::contourArea(armor.corners);
         const double ratio = area / frame.total();
         row(cv::format("ARMOR AREA   %.0f px^2   %.2f%%  (%.4f)", area, ratio * 100.0, ratio),
             19, 0.43, amber);
@@ -430,6 +429,7 @@ int main() {
               << "附加参数显示=" << (draw_text_overlay ? "开启" : "关闭")
               << "，识别框和面积栏始终显示，仅发送预览，不连接飞控。\n";
 
+    ArmorTracker armor_tracker;
     cv::Mat frame, preview;
     std::vector<std::uint8_t> jpeg;
     std::uint64_t frames = 0, failures = 0;
@@ -447,12 +447,20 @@ int main() {
             std::this_thread::sleep_until(next_frame);
             continue;
         }
+        const auto observed_at = ArmorTracker::Clock::now();
         const LightResult result = detectLight(frame, params, kLightDiameterM, focal_px);
-        const ArmorResult armor_result = detectArmor(frame, armor_params);
-        shape_probe.update(result, std::chrono::steady_clock::now());
+        const auto armor_result = armor_tracker.detect(frame, armor_params, observed_at, 4.0f / kStreamFps);
+        double area = 0.0;
+        if (armor_result.found) {
+            area = armor_result.partial
+                ? makeArmorTarget(armor_result, frame.size(), armor_camera_matrix,
+                                  armor_dist_coeffs).area_ratio * frame.total()
+                : cv::contourArea(armor_result.corners);
+        }
+        shape_probe.update(result, observed_at);
         const double elapsed = std::chrono::duration<double>(start - last_report).count();
         const double fps = elapsed > 0.0 ? 1.0 / elapsed : 0.0;
-        drawPreview(frame, preview, result, armor_result, armor_params, shape_probe, fps, draw_text_overlay);
+        drawPreview(frame, preview, result, armor_result, area, armor_params, shape_probe, fps, draw_text_overlay);
         last_report = start;
 
         if (!encodeJpeg(preview, jpeg)) {

@@ -135,6 +135,66 @@ bool quadrilateralCenter(const std::vector<cv::Point2f>& corners, const cv::Size
            center.x < image_size.width && center.y < image_size.height;
 }
 
+void filterCorners(ArmorResult& current, std::vector<cv::Point2f>& history,
+                   cv::Size image_size, float dt) {
+    // 画面外围的去畸变会放大端点误差，保留这些框口的原始观测。
+    const cv::Point2f image_center(image_size.width * 0.5f, image_size.height * 0.5f);
+    const float radius = 0.40f * image_size.width;
+    for (const auto& corner : current.corners) {
+        const auto offset = corner - image_center;
+        if (offset.dot(offset) > radius * radius) return;
+    }
+    // 两根灯条的中点连线提供当前帧的缩放和旋转，端点围绕各自中点调整。
+    const auto span = [](const std::vector<cv::Point2f>& p) {
+        return ((p[1] - p[0]) + (p[2] - p[3])) * 0.5f;
+    };
+    const auto before = span(history);
+    const auto now = span(current.corners);
+    const float before_sq = before.dot(before);
+    const float now_sq = now.dot(now);
+    if (before_sq < 1.0f || now_sq < 1.0f) return;
+    const float a = before.dot(now) / before_sq;
+    const float b = static_cast<float>(before.cross(now)) / before_sq;
+    cv::Point2f delta[2];
+    for (int i = 0; i < 2; ++i) {
+        const auto old_half = (history[3 - i] - history[i]) * 0.5f;
+        const auto half = (current.corners[3 - i] - current.corners[i]) * 0.5f;
+        delta[i] = cv::Point2f(a * old_half.x - b * old_half.y,
+                               b * old_half.x + a * old_half.y) - half;
+    }
+
+    // 面积等于中点连线与两条半轴之和的叉积，保留当前帧的法向分量之和。
+    const cv::Point2f normal(-now.y, now.x);
+    const auto common = normal * ((delta[0] + delta[1]).dot(normal) / (2.0f * now_sq));
+    delta[0] -= common;
+    delta[1] -= common;
+    const float shift = std::sqrt(std::max(delta[0].dot(delta[0]), delta[1].dot(delta[1])));
+    constexpr float kShapeFilterSeconds = 0.14f;
+    // 快速接近时减少历史影响，端点偏差从 2 到 6 像素时进一步降至零。
+    constexpr float kScaleChangeRatio = 0.10f;
+    const float scale_change = std::abs(std::sqrt(now_sq / before_sq) - 1.0f);
+    const float weight = std::exp(-dt / kShapeFilterSeconds - scale_change / kScaleChangeRatio) *
+                         std::clamp((6.0f - shift) / 4.0f, 0.0f, 1.0f);
+    if (weight <= 0.0f) return;
+    cv::Point2f center;
+    const auto candidate = [&](float w) {
+        for (int i = 0; i < 2; ++i) {
+            history[i] = current.corners[i] - delta[i] * w;
+            history[3 - i] = current.corners[3 - i] + delta[i] * w;
+        }
+        return quadrilateralCenter(history, image_size, center);
+    };
+    if (!candidate(weight)) return;
+    // 短灯条的微小转动可能放大对角线交点的偏移，将其限制在一个像素内。
+    const auto offset = center - current.pixel_center;
+    const float offset_sq = offset.dot(offset);
+    if (offset_sq > 1.0f) {
+        if (!candidate(weight / offset_sq) || cv::norm(center - current.pixel_center) > 1.0) return;
+    }
+    current.corners = history;
+    current.pixel_center = center;
+}
+
 bool trackingError(const ArmorResult& current, const ArmorResult& previous,
                    const cv::Point2f& previous_center, double& error) {
     const double width = (cv::norm(previous.corners[1] - previous.corners[0]) +
@@ -313,36 +373,48 @@ ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params,
         }
         return selected;
     };
-    cv::Mat mask = colorMask(params.saturation_min, params.value_min);
-    const cv::Mat color_seed = mask.clone();
+    const cv::Mat color_seed = colorMask(params.saturation_min, params.value_min);
+    if (cv::countNonZero(color_seed) < 2) return result;
 
     // 颜色用于确认灯条，连接的明亮区域保留低饱和度亮芯和完整端点。
-    std::vector<cv::Mat> hsv_channels;
-    cv::split(hsv, hsv_channels);
-    cv::Mat bright, labels, statistics, centers;
-    cv::threshold(hsv_channels[2], bright, static_cast<double>(params.value_min) - 1.0,
+    cv::Mat brightness, mask, labels;
+    cv::extractChannel(hsv, brightness, 2);
+    cv::threshold(brightness, mask, static_cast<double>(params.value_min) - 1.0,
                   255, cv::THRESH_BINARY);
     const cv::Mat dim_color = colorMask(std::max(1, params.saturation_min / 2),
                                         std::max(1, params.value_min / 2));
-    cv::bitwise_or(bright, dim_color, bright);
-    const int components = cv::connectedComponentsWithStats(bright, labels, statistics, centers);
-    std::vector<int> colored_pixels(static_cast<std::size_t>(components), 0);
-    for (int y = 0; y < mask.rows; ++y) {
-        const auto* colors = mask.ptr<unsigned char>(y);
+    cv::bitwise_or(mask, dim_color, mask);
+    // 只统计连通域的面积和颜色像素数，保留所有亮区以免截断相连的灯条。
+    const cv::Rect region = cv::boundingRect(mask);
+    if (region.empty()) return result;
+    cv::Mat active = mask(region);
+    const cv::Mat seeds = color_seed(region);
+    const int components = cv::connectedComponents(active, labels, 8, CV_32S);
+    struct PixelCounts { int area = 0, colored = 0; };
+    std::vector<PixelCounts> counts(components);
+    for (int y = 0; y < labels.rows; ++y) {
+        const auto* colors = seeds.ptr<unsigned char>(y);
         const auto* ids = labels.ptr<int>(y);
-        for (int x = 0; x < mask.cols; ++x)
-            if (colors[x]) ++colored_pixels[ids[x]];
+        for (int x = 0; x < labels.cols; ++x) {
+            if (ids[x] == 0) continue;
+            auto& count = counts[ids[x]];
+            ++count.area;
+            count.colored += colors[x] != 0;
+        }
     }
-    std::vector<unsigned char> accepted(static_cast<std::size_t>(components), 0);
+    std::vector<unsigned char> accepted(components, 0);
+    bool any_accepted = false;
     for (int id = 1; id < components; ++id) {
-        const int area = statistics.at<int>(id, cv::CC_STAT_AREA);
-        if (colored_pixels[id] >= 2 && colored_pixels[id] >= area * 0.10f)
+        if (counts[id].colored >= 2 && counts[id].colored >= counts[id].area * 0.10f) {
             accepted[id] = 255;
+            any_accepted = true;
+        }
     }
-    for (int y = 0; y < mask.rows; ++y) {
-        auto* output = mask.ptr<unsigned char>(y);
+    if (!any_accepted) return result;
+    for (int y = 0; y < labels.rows; ++y) {
+        auto* output = active.ptr<unsigned char>(y);
         const auto* ids = labels.ptr<int>(y);
-        for (int x = 0; x < mask.cols; ++x) output[x] = accepted[ids[x]];
+        for (int x = 0; x < labels.cols; ++x) output[x] = accepted[ids[x]];
     }
     const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
     cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, kernel);
@@ -371,7 +443,7 @@ ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params,
         if (bounds.x <= 0 || bounds.br().x >= image.cols ||
             (clipped && (!tracking || top_clipped == bottom_clipped))) continue;
         LightBar light = makeLightBar(contour);
-        if (!refineLightBar(light, hsv_channels[2])) continue;
+        if (!refineLightBar(light, brightness)) continue;
         if (light.width <= 0.0f || light.length / light.width < params.min_aspect_ratio ||
             light.length / light.width > params.max_aspect_ratio ||
             90.0f - std::abs(light.angle) > params.max_bar_angle_deg) continue;
@@ -453,6 +525,7 @@ ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params,
 
 void ArmorTracker::reset() {
     previous_ = {};
+    filtered_corners_.clear();
     last_seen_ = {};
     last_frame_ = {};
     image_size_ = {};
@@ -466,16 +539,25 @@ ArmorResult ArmorTracker::detect(const cv::Mat& image, const ArmorParams& params
     if ((timestamp_valid_ && now < last_frame_) ||
         (!image.empty() && image_size_ != image.size())) reset();
     if (!image.empty()) image_size_ = image.size();
-    if (previous_.found && std::chrono::duration<double>(now - last_seen_).count() > max_gap_seconds)
+    if (previous_.found && std::chrono::duration<double>(now - last_seen_).count() > max_gap_seconds) {
         previous_ = {};
+        filtered_corners_.clear();
+    }
     const bool new_timestamp = !timestamp_valid_ || now > last_frame_;
     ArmorResult result = detectArmor(image, params, previous_.found ? &previous_ : nullptr);
     if (new_timestamp) {
         last_frame_ = now;
         timestamp_valid_ = true;
         if (result.found && !result.partial) {
+            // 配对和残缺恢复只使用原始完整观测。
             previous_ = result;
+            if (!filtered_corners_.empty())
+                filterCorners(result, filtered_corners_, image_size_,
+                              std::chrono::duration<float>(now - last_seen_).count());
+            filtered_corners_ = result.corners;
             last_seen_ = now;
+        } else {
+            filtered_corners_.clear();
         }
     }
     return result;

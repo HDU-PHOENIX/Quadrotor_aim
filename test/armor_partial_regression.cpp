@@ -167,6 +167,18 @@ int main() {
                   "连续残缺观测不能刷新完整参考有效期");
             check(tracker.detect(full.image, params, start + std::chrono::milliseconds(300), 0.20f).found,
                   "重新看到完整框口后恢复完整检测");
+            const auto angled = project(roll, direction * 0.05f, 0.70f, 0.0f, 0.10f);
+            const auto raw = detectArmor(angled.image, params);
+            check(raw.found && tracker.detect(angled.image, params, start + std::chrono::milliseconds(350), 0.20f).found,
+                  "完整框口改变视角后保持连续观测");
+            const auto filtered = tracker.detect(full.image, params, start + std::chrono::milliseconds(400), 0.20f);
+            check(filtered.found && complete.corners != filtered.corners,
+                  "相邻完整投影的角点参与平滑");
+            const auto restored = tracker.detect(clipped.image, params, start + std::chrono::milliseconds(450), 0.20f);
+            check(restored.partial && partial.corners == restored.corners,
+                  "残缺恢复使用最近一次完整观测的原始角点");
+            check(tracker.detect(angled.image, params, start + std::chrono::milliseconds(500), 0.20f).corners ==
+                      raw.corners, "残缺观测后重新建立角点历史");
 
             const auto both_clipped = project(roll, direction * 0.30f);
             check(!detectArmor(both_clipped.image, params, &complete).found,

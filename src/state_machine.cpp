@@ -265,6 +265,11 @@ bool FlightStateMachine::terminal() const {
     return state_ == FlightState::Finished || state_ == FlightState::Failsafe;
 }
 
+bool FlightStateMachine::needsGuideObservation() const {
+    return state_ == FlightState::Takeoff || state_ == FlightState::Search ||
+           state_ == FlightState::Track || state_ == FlightState::ArmorAlign;
+}
+
 bool FlightStateMachine::needsArmorObservation() const {
     return state_ == FlightState::Search || state_ == FlightState::Track ||
            state_ == FlightState::ArmorAlign ||
@@ -362,12 +367,12 @@ FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTar
     passage_samples_.clear();
     motion_last_update_ = motion_last_position_at_ = {};
     changeState(FlightState::FlyForward, now);
-    return updateMotion(fc, now, armor, guide);
+    return updateMotion(fc, now, armor);
 }
 
 FcCommand FlightStateMachine::updateMotion(const FcState& fc,
                                           std::chrono::steady_clock::time_point now,
-                                          const ArmorTarget& armor, const VisionTarget& guide) {
+                                          const ArmorTarget& armor) {
     if (!fc.local_position_valid || !fc.heading_valid ||
         !std::isfinite(fc.local_x_m) || !std::isfinite(fc.local_y_m) ||
         !std::isfinite(fc.local_z_m) || !std::isfinite(fc.heading_rad) ||
@@ -422,7 +427,7 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
             if (forward_handoff_complete_) {
                 visual_command = armor_aiming_.trackCenter(armor, now);
             } else {
-                visual_command = armor_aiming_.update(armor, now, guide.valid, true);
+                visual_command = armor_aiming_.update(armor, now, false, true);
                 diagnostics_.armor = armor_aiming_.diagnostics();
                 if (passageAreaReady(fc, armor, now) && diagnostics_.armor.complete) {
                     passage_started_ = now;
@@ -634,7 +639,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
 
         case FlightState::FlyForward:
         case FlightState::FlyBackward:
-            command = updateMotion(fc, now, armor, target);
+            command = updateMotion(fc, now, armor);
             break;
 
         case FlightState::Land: {

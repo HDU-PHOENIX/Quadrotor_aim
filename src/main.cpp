@@ -47,15 +47,14 @@ bool waitForPreflight(Communicate& fc, int seconds, int timeout_ms) {
     return false;
 }
 
-cv::Mat makeRecordingFrame(const cv::Mat& source,
-                           const LightResult& light,
-                           const ArmorResult& armor,
-                           const VisionTarget& target,
-                           const FcState& flight,
-                           const FcCommand& command,
-                           const FlightStateMachine& state_machine,
-                           const RuntimeConfig& config) {
-    cv::Mat annotated = source.clone();
+void drawRecordingFrame(cv::Mat& annotated,
+                        const LightResult& light,
+                        const ArmorResult& armor,
+                        const VisionTarget& target,
+                        const FcState& flight,
+                        const FcCommand& command,
+                        const FlightStateMachine& state_machine,
+                        const RuntimeConfig& config) {
     if (light.found) {
         cv::rectangle(annotated, light.bounding_box, cv::Scalar(0, 255, 0), 2);
         cv::drawMarker(annotated, light.center, cv::Scalar(0, 0, 255),
@@ -74,7 +73,7 @@ cv::Mat makeRecordingFrame(const cv::Mat& source,
         cv::drawMarker(annotated, cv::Point(annotated.cols / 2, annotated.rows / 2),
                        cv::Scalar(255, 255, 255), cv::MARKER_CROSS, 7, 1);
     }
-    if (!config.record_overlay) return annotated;
+    if (!config.record_overlay) return;
 
     const float height = flight.height_valid
                              ? flight.height_m
@@ -98,8 +97,8 @@ cv::Mat makeRecordingFrame(const cv::Mat& source,
     text.str("");
     text.clear();
     if (armor_stage) {
-        text << "Offset: " << (armor.found ? armor.pixel_center.x - source.cols * 0.5f : 0.0f)
-             << "/" << (armor.found ? armor.pixel_center.y - source.rows * 0.5f : 0.0f)
+        text << "Offset: " << (armor.found ? armor.pixel_center.x - annotated.cols * 0.5f : 0.0f)
+             << "/" << (armor.found ? armor.pixel_center.y - annotated.rows * 0.5f : 0.0f)
              << "px Height: " << height << "m";
     } else {
         text << "Offset X/Y: " << (target.valid ? target.x_m : 0.0f) << "/"
@@ -114,32 +113,24 @@ cv::Mat makeRecordingFrame(const cv::Mat& source,
     const std::string command_line = text.str();
     text.str("");
     text.clear();
-    text << std::fixed << std::setprecision(2)
-         << "Shape avg/required: " << diagnostics.average_shape_ratio << "/"
-         << diagnostics.required_shape_ratio;
-    if (diagnostics.shape_probe_active) {
-        text.str("");
-        text.clear();
+    if (armor_stage) {
+        text << "Center: " << (diagnostics.armor.centered ? "IN" : "OUT")
+             << " Elapsed: " << diagnostics.armor.elapsed_seconds << "s";
+    } else if (diagnostics.shape_probe_active) {
         text << "Orbit R/w/v: " << diagnostics.shape_probe_radius_m << "/"
              << diagnostics.shape_probe_angular_speed_radps << "/"
              << diagnostics.shape_probe_speed_mps;
-    }
-    if (armor_stage) {
-        text.str("");
-        text.clear();
-        text << "Center: " << (diagnostics.armor.centered ? "IN" : "OUT")
-             << " Elapsed: " << diagnostics.armor.elapsed_seconds << "s";
+    } else {
+        text << "Shape avg/required: " << diagnostics.average_shape_ratio << "/"
+             << diagnostics.required_shape_ratio;
     }
     const std::string shape_line = text.str();
 
-    cv::Mat overlay = annotated.clone();
     constexpr int panel_height = 54;
     constexpr int line_height = 12;
-    const int panel_top = std::max(0, annotated.rows - panel_height);
-    cv::rectangle(overlay, cv::Point(0, panel_top),
-                  cv::Point(annotated.cols - 1, annotated.rows - 1),
-                  cv::Scalar(0, 0, 0), -1);
-    const int text_y = panel_top + 10;
+    cv::Mat panel = annotated.rowRange(std::max(0, annotated.rows - panel_height), annotated.rows);
+    cv::Mat overlay = cv::Mat::zeros(panel.size(), panel.type());
+    constexpr int text_y = 10;
     constexpr double font_scale = 0.27;
     const cv::Scalar white(245, 245, 245);
     cv::putText(overlay, state_line + "  " + target_line,
@@ -151,8 +142,7 @@ cv::Mat makeRecordingFrame(const cv::Mat& source,
                 cv::FONT_HERSHEY_SIMPLEX, font_scale, white, 1, cv::LINE_AA);
     cv::putText(overlay, shape_line, cv::Point(3, text_y + line_height * 3),
                 cv::FONT_HERSHEY_SIMPLEX, font_scale, white, 1, cv::LINE_AA);
-    cv::addWeighted(overlay, 0.62, annotated, 0.38, 0.0, annotated);
-    return annotated;
+    cv::addWeighted(overlay, 0.62, panel, 0.38, 0.0, panel);
 }
 }  // namespace
 
@@ -282,11 +272,7 @@ int main(int argc, char** argv) {
         }
         LightResult light;
         const auto observation_at = std::chrono::steady_clock::now();
-        if (state_machine.state() == FlightState::Takeoff ||
-            state_machine.state() == FlightState::Search ||
-            state_machine.state() == FlightState::Track ||
-            state_machine.state() == FlightState::ArmorAlign ||
-            (state_machine.state() == FlightState::FlyForward && !state_machine.passageCommitted())) {
+        if (state_machine.needsGuideObservation()) {
             light = light_tracker.detect(frame, config.light, config.light_diameter_m,
                                          config.focal_x_px);
         }
@@ -297,7 +283,8 @@ int main(int argc, char** argv) {
             armor_result = armor_tracker.detect(frame, config.armor, observation_at,
                                                 config.flight.armor.max_sample_gap_seconds);
             armor_target = makeArmorTarget(armor_result, frame.size(), config.camera_matrix,
-                                          config.dist_coeffs, config.armor_target_y_offset_ratio);
+                                          config.dist_coeffs, config.armor_target_y_offset_ratio,
+                                          state_machine.state() != FlightState::FlyForward);
         }
         const FcState flight = fc.readState();
         if (!g_running.load() || !fc.isOpen()) break;
@@ -311,10 +298,9 @@ int main(int argc, char** argv) {
         const FcCommand command = state_machine.update(flight, target, now, armor_target);
         fc.sendCommand(command);
         if (config.record_video) {
-            const cv::Mat annotated = makeRecordingFrame(frame, light, armor_result, target, flight,
-                                                         command, state_machine,
-                                                         config);
-            recorder.submit(annotated);
+            // 识别和控制已经完成，录像队列在提交时单独复制这一帧。
+            drawRecordingFrame(frame, light, armor_result, target, flight, command, state_machine, config);
+            recorder.submit(frame);
         }
         if (command.land_done && normal_mode) {
             std::cout << "[降落] 达到配置停桨高度，发送 PX4 强制解除武装命令。\n";

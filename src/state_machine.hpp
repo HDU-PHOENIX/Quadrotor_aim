@@ -189,6 +189,7 @@ public:
     FlightState state() const { return state_; }
     const char* stateName() const;
     bool terminal() const;
+    bool needsGuideObservation() const;
     bool needsArmorObservation() const;
     bool passageCommitted() const { return forward_handoff_complete_; }
     const StateMachineDiagnostics& diagnostics() const { return diagnostics_; }
@@ -213,7 +214,7 @@ private:
     FcCommand updateAlignment(const FcState& fc, const VisionTarget& guide, const ArmorTarget& armor,
                               std::chrono::steady_clock::time_point now);
     FcCommand updateMotion(const FcState& fc, std::chrono::steady_clock::time_point now,
-                           const ArmorTarget& armor, const VisionTarget& guide);
+                           const ArmorTarget& armor);
 
     // 视觉反馈和运动计算由 flight_control.cpp 实现。
     float clamp(float value, float limit) const;

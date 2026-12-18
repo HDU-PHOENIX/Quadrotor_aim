@@ -447,6 +447,108 @@ cv::Mat gateImage(int left, int right, const cv::Scalar& color, int top = 65, in
     return image;
 }
 
+void checkCornerFiltering(const ArmorParams& params, const cv::Scalar& color) {
+    const auto gate = [&](int tilt, int dx = 0, int dy = 0) {
+        cv::Mat image = cv::Mat::zeros(180, 320, CV_8UC3);
+        cv::line(image, {120 + dx + tilt, 70 + dy}, {120 + dx - tilt, 110 + dy}, color, 4, cv::LINE_AA);
+        cv::line(image, {200 + dx, 70 + dy}, {200 + dx, 110 + dy}, color, 4, cv::LINE_AA);
+        return image;
+    };
+    const auto left_tilt = [](const ArmorResult& result) {
+        return result.corners[3].x - result.corners[0].x;
+    };
+    constexpr float gap = 0.20f;
+    for (const int fps : {10, 20}) {
+        ArmorTracker tracker;
+        double raw_change = 0.0, filtered_change = 0.0;
+        float last_raw = 0.0f, last_filtered = 0.0f;
+        for (int i = 0; i < 12; ++i) {
+            const auto image = gate(i % 2 ? 1 : -1, i * 4, -i * 2);
+            const auto raw = detectArmor(image, params);
+            const auto result = tracker.detect(image, params, timeAt(i * 1.0 / fps), gap);
+            check(raw.found && result.found && !result.partial, "移动中的双灯条保持连续观测");
+            for (int j = 0; j < 2; ++j) {
+                const auto midpoint = (result.corners[j] + result.corners[3 - j]) * 0.5f;
+                const auto measured = (raw.corners[j] + raw.corners[3 - j]) * 0.5f;
+                check(cv::norm(midpoint - measured) < 1e-4, "每根灯条中点当帧跟随横移和升降");
+            }
+            cv::Point2f center;
+            check(armorQuadrilateralCenter(result.corners, center) &&
+                      cv::norm(center - result.pixel_center) < 1e-4 &&
+                      std::abs(cv::contourArea(result.corners) - cv::contourArea(raw.corners)) < 0.01,
+                  "滤波后中心与四角一致并保持实测面积");
+            if (i > 0) {
+                raw_change += std::abs(left_tilt(raw) - last_raw);
+                filtered_change += std::abs(left_tilt(result) - last_filtered);
+            }
+            last_raw = left_tilt(raw);
+            last_filtered = left_tilt(result);
+        }
+        check(raw_change > 0.0 && filtered_change < 0.6 * raw_change,
+              "每秒 10 帧和 20 帧时均抑制端点的交替抖动");
+    }
+
+    ArmorTracker tracker;
+    const auto first = gate(1);
+    const auto second = gate(-1);
+    const auto raw = detectArmor(second, params);
+    tracker.detect(first, params, timeAt(1.0), gap);
+    const auto filtered = tracker.detect(second, params, timeAt(1.1), gap);
+    tracker.reset();
+    tracker.detect(first, params, timeAt(1.0), gap);
+    tracker.detect(second, params, timeAt(1.0), gap);
+    check(filtered.found && filtered.corners != raw.corners &&
+              tracker.detect(second, params, timeAt(1.1), gap).corners == filtered.corners,
+          "重复时间戳不推进角点滤波");
+    const auto enlarged = gateImage(120, 240, color, 45, 115);
+    const auto scaled = tracker.detect(enlarged, params, timeAt(1.2), gap);
+    const auto measured = detectArmor(enlarged, params);
+    check(scaled.found && measured.found && cv::norm(scaled.pixel_center - measured.pixel_center) < 0.05 &&
+              std::abs(cv::contourArea(scaled.corners) - cv::contourArea(measured.corners)) < 0.01,
+          "快速放大的框口当帧更新中心和面积");
+
+    for (double time : {0.9, 1.3}) {
+        tracker.reset();
+        tracker.detect(first, params, timeAt(1.0), gap);
+        check(tracker.detect(second, params, timeAt(time), gap).corners == raw.corners,
+              "时间倒退和观测间隔超时均清除角点历史");
+    }
+    cv::Mat single = first.clone();
+    single.colRange(160, single.cols).setTo(0);
+    const cv::Mat blank = cv::Mat::zeros(first.size(), first.type());
+    for (const auto& missing : {single, blank}) {
+        tracker.reset();
+        tracker.detect(first, params, timeAt(1.0), gap);
+        check(!tracker.detect(missing, params, timeAt(1.05), gap).found &&
+                  tracker.detect(second, params, timeAt(1.1), gap).corners == raw.corners,
+              "单灯条或空白画面后首次完整观测直接使用实测角点");
+    }
+    tracker.reset();
+    tracker.detect(first, params, timeAt(1.0), gap);
+    const auto changed = gate(-9);
+    const auto abrupt = tracker.detect(changed, params, timeAt(1.1), gap);
+    check(abrupt.found && abrupt.corners == detectArmor(changed, params).corners,
+          "形状大幅变化时当帧采用新角点");
+
+    tracker.reset();
+    const auto edge = gate(-1, -105);
+    tracker.detect(gate(1, -105), params, timeAt(1.0), gap);
+    const auto peripheral = tracker.detect(edge, params, timeAt(1.05), gap);
+    check(peripheral.found && peripheral.corners == detectArmor(edge, params).corners,
+          "外围高畸变区域保留原始角点");
+
+    tracker.reset();
+    auto short_bars = gateImage(120, 200, color, 85, 95);
+    const auto small = tracker.detect(short_bars, params, timeAt(1.0), gap);
+    cv::rectangle(short_bars, {117, 83}, {123, 97}, color, cv::FILLED);
+    const auto asymmetric = detectArmor(short_bars, params);
+    const auto adjusted = tracker.detect(short_bars, params, timeAt(1.05), gap);
+    check(small.found && asymmetric.found && adjusted.found &&
+              cv::norm(small.pixel_center - asymmetric.pixel_center) > 3.0 &&
+              cv::norm(adjusted.pixel_center - asymmetric.pixel_center) <= 1.0,
+          "短灯条长度变化时滤波引起的交点偏移不超过一个像素");
+}
+
 void checkGateDetectionAndTracking() {
     ArmorParams params;
     check(loadArmorParams("config/armor_config.yaml", params), "读取真实灯条识别配置");
@@ -457,6 +559,7 @@ void checkGateDetectionAndTracking() {
     cv::cvtColor(hsv, bgr, cv::COLOR_HSV2BGR);
     const auto sample = bgr.at<cv::Vec3b>(0, 0);
     const cv::Scalar color(sample[0], sample[1], sample[2]);
+    checkCornerFiltering(params, color);
     const std::vector<cv::Point2f> unit{{-1.0f, -1.0f}, {1.0f, -1.0f},
                                          {1.0f, 1.0f}, {-1.0f, 1.0f}};
     const std::vector<cv::Point2f> quad{{85.0f, 50.0f}, {230.0f, 70.0f},

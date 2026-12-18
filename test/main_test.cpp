@@ -167,13 +167,9 @@ int main(int argc, char** argv) {
         }
         LightResult detection;
         const auto observation_at = std::chrono::steady_clock::now();
-        if (state_machine.state() == FlightState::Takeoff ||
-            state_machine.state() == FlightState::Search ||
-            state_machine.state() == FlightState::Track ||
-            state_machine.state() == FlightState::ArmorAlign ||
-            (state_machine.state() == FlightState::FlyForward && !state_machine.passageCommitted())) {
+        if (state_machine.needsGuideObservation()) {
             detection = light_tracker.detect(frame, config.light, config.light_diameter_m,
-                                    config.focal_x_px);
+                                             config.focal_x_px);
         }
         const VisionTarget target = makeVisionTarget(detection, config);
         ArmorTarget armor_target;
@@ -182,7 +178,7 @@ int main(int argc, char** argv) {
                 armor_tracker.detect(frame, config.armor, observation_at,
                                      config.flight.armor.max_sample_gap_seconds),
                 frame.size(), config.camera_matrix, config.dist_coeffs,
-                config.armor_target_y_offset_ratio);
+                config.armor_target_y_offset_ratio, state_machine.state() != FlightState::FlyForward);
         }
 
         const FcState flight_state = fc.readState();
