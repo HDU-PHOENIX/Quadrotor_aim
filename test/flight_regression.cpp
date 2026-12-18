@@ -122,11 +122,11 @@ void checkPassageLateralControl() {
         return start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(seconds));
     };
-    const auto observation = [&](float offset) {
+    const auto observation = [&](float offset, float vertical = 0.0f) {
         ArmorResult result;
         result.found = true;
         result.pixel_center = {160.0f + offset,
-            180.0f * (0.5f + runtime.armor_target_y_offset_ratio)};
+            180.0f * (0.5f + runtime.armor_target_y_offset_ratio) + vertical};
         return makeArmorTarget(result, {320, 180}, runtime.camera_matrix,
                                runtime.dist_coeffs, runtime.armor_target_y_offset_ratio);
     };
@@ -176,7 +176,8 @@ void checkPassageLateralControl() {
                     check(target.valid, "左右偏移通过正式相机模型换算");
                     const auto command = machine.update(fc, guide, time(0.30), target);
                     const auto control = comparison.update(fc, guide, time(0.30), target);
-                    check(command.vx == control.vx && command.vz == control.vz &&
+                    check(command.vx == -config.advance_speed_mps && command.vx == control.vx &&
+                              command.vz == control.vz &&
                               command.vyaw == control.vyaw && machine.state() == comparison.state(),
                           "横移反馈不改变前进、升降、yaw 和状态切换");
                     check(std::abs(command.vy) <= limit + 1e-6f, "横移反馈遵守原有速度上限");
@@ -185,10 +186,10 @@ void checkPassageLateralControl() {
                                                            -limit, limit);
                         check(std::abs(command.vy + expected) < 1e-6f, "中心无偏差时保留原有射线前馈");
                     } else if (std::abs(offset) > 4.0f * config.armor.center_tolerance_px) {
-                        const float expected = std::clamp((0.44f + config.advance_speed_mps) *
-                                                          target.bearing_error_rad, -limit, limit);
-                        check(command.vx == 0.0f && std::abs(command.vy + expected) < 1e-6f,
-                              "暂停前进时补偿减速减少的横移修正，静态反馈不随接近距离改变");
+                        const float expected = std::clamp(0.44f * target.bearing_error_rad +
+                            config.advance_speed_mps * target.center_ray.x, -limit, limit);
+                        check(std::abs(command.vy + expected) < 1e-6f,
+                              "大偏差时横移叠加前飞射线前馈和水平角反馈，并独立限幅");
                     }
                 }
             }
@@ -198,6 +199,20 @@ void checkPassageLateralControl() {
                 return machine.update(state, guide, time(0.30), target);
             };
             const float speed = config.advance_speed_mps;
+            auto faster_config = config;
+            faster_config.advance_speed_mps = 2.0f * speed;
+            auto vertical_motion = enterForward(faster_config);
+            double at = 0.3;
+            for (float dy : {-2.0f, -22.0f, -34.0f, -38.0f, -21.0f, 3.0f, 24.0f}) {
+                const auto target = observation(0.0f, dy);
+                const auto command = vertical_motion.update(fc, {}, time(at), target);
+                check(target.valid && vertical_motion.state() == FlightState::FlyForward &&
+                          command.vx == -faster_config.advance_speed_mps,
+                      "每秒十帧下框口快速上下移动时仍保持穿框速度");
+                if (std::abs(dy) >= 24.0f)
+                    check(command.vz * dy > 0.0f, "大幅上下偏移时保持升降纠偏");
+                at += 0.1;
+            }
             const float along_ray = speed * centered.center_ray.x;
             const auto straight = forward(moving(speed, along_ray), centered);
             check(std::abs(straight.vy + along_ray) < 1e-6f, "沿框中心射线飞行时不产生额外制动");
@@ -208,11 +223,16 @@ void checkPassageLateralControl() {
                           brake.vz == straight.vz && brake.vyaw == straight.vyaw,
                       "画面居中时按实际航向抑制侧滑，其他方向的指令保持不变");
                 float last = 0.0f;
-                for (float factor : {2.0f, 3.0f, 4.0f}) {
+                for (float factor : {2.0f, 3.0f, 4.0f, 5.0f}) {
                     const auto target = observation(side * factor * config.armor.center_tolerance_px);
                     const auto output = forward(fc, target);
-                    check(std::abs(output.vx + speed * (2.0f - factor * 0.5f)) < 1e-6f &&
-                              -output.vy * side > last, "偏差增大到暂停前进期间仍加强横向修正");
+                    check(output.vx == -speed && -output.vy * side > last,
+                          "水平偏差增大时保持前飞速度并加强横向修正");
+                    auto faster = enterForward(faster_config);
+                    const auto fast = faster.update(fc, guide, time(0.30), target);
+                    check(fast.vx == -faster_config.advance_speed_mps &&
+                              std::abs(fast.vy - output.vy + speed * target.center_ray.x) < 1e-6f,
+                          "穿框速度加倍时按当前射线增加横移前馈，角度反馈保持独立");
                     last = -output.vy * side;
                 }
             }

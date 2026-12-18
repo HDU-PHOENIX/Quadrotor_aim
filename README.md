@@ -13,7 +13,7 @@
 
 `target_distance_m` 表示引导灯前向距离目标。距离不大于 `target_distance_m + distance_tolerance_m`、连续三帧检测到可靠单灯条或首次看到完整框口，满足任一条件即进入近处阶段。回正期间根据当前测距调整距离，过远时接近，过近时后退。二维检测阈值配置在 `config/armor_config.yaml`，中心调整与穿越参数配置在 `config/fly_config.yaml`。
 
-`armor_pass_area_ratio` 设置穿越计时的面积门槛，`advance_duration_seconds` 设置从面积确认到开始后退的时间，`advance_timeout_seconds` 限制未确认面积时的前飞时间。实际前进距离受速度限制、中心偏差和飞控响应影响，计时结束无法单独证明整机已经穿过框口。
+`armor_pass_area_ratio` 设置穿越计时的面积门槛，`advance_duration_seconds` 设置从面积确认到开始后退的时间，`advance_timeout_seconds` 限制未确认面积时的前飞时间。实际前进距离取决于速度设定、计时起点和飞控响应，计时结束无法单独证明整机已经穿过框口。
 
 ## 2. 硬件与软件基线
 
@@ -289,7 +289,7 @@ ffmpeg -framerate 20 -i armor_flight.h264 -c:v copy armor_flight.mp4
 
 ### 前飞、后退与降落
 
-进入 `FLY_FORWARD` 的当帧就按 `advance_speed_mps` 计算前飞指令。只要框口仍在持续跟踪，程序就根据中心误差修正横向速度、yaw 和高度，容差内的小偏差也参与控制。偏差超过两倍容差时逐步降低前进速度，达到四倍容差时暂停前进。减速期间补偿横移修正量，横移仍受 `lateral_speed_mps` 限制。完整框口的面积确认后使用 `advance_duration_seconds` 计时，尚未确认时使用 `advance_timeout_seconds` 限制前飞时间。
+从进入 `FLY_FORWARD` 的当帧起，机体前进速度指令保持为 `advance_speed_mps`。完整框口和可恢复的残缺框口均参与横移、yaw 和升降修正，容差内的小偏差也参与控制。横移前馈为前进速度乘以框中心射线的横坐标，叠加角度反馈与侧滑制动后受 `lateral_speed_mps` 独立限制。面积确认后使用 `advance_duration_seconds` 计时，尚未确认时使用 `advance_timeout_seconds` 限制前飞时间。
 
 框口四边形面积除以整幅图像面积得到 `area_ratio`。取连续观测的首帧和最近三帧，要求面积至少增大两次，任一次回落不超过 3%。相对首帧的线性尺度增大至少 10%，实测前进至少 0.02 米，面积达到 `armor_pass_area_ratio` 且中心稳定时，开始穿越计时。计算方式见 [飞行控制说明](control.md)。
 
@@ -297,7 +297,7 @@ ffmpeg -framerate 20 -i armor_flight.h264 -c:v copy armor_flight.mp4
 
 | 参数 | 当前值 | 含义 |
 | --- | --- | --- |
-| `advance_speed_mps` | `0.6` 米/秒 | 独立的穿框前飞目标速度及后退速度上限，零值停止穿框前后运动 |
+| `advance_speed_mps` | `1.2` 米/秒 | 独立的穿框前飞目标速度及后退速度上限，零值停止穿框前后运动 |
 | `armor_pass_area_ratio` | `0.10` | 穿越计时的框口面积比例门槛 |
 | `advance_duration_seconds` | `1.0` 秒 | 从面积确认到开始后退的时间 |
 | `retreat_distance_m` | `0.40` 米 | 从后退起点沿固定航向退回的距离 |

@@ -255,18 +255,18 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     approach_drift.area_ratio = centered.projectedGate().area_ratio;
     centered.update(centered.seconds + 0.05, approach_drift);
     check(centered.machine.state() == FlightState::FlyForward && !centered.machine.passageCommitted() &&
-              std::abs(centered.command.vx + 0.5f * speed_limit) < 1e-6f && centered.command.vy < 0.0f,
-          "面积确认前偏差达到三倍容差时前飞速度减半并继续横移");
+              centered.command.vx == -speed_limit && centered.command.vy < 0.0f,
+          "面积确认前偏差达到三倍容差时保持前飞速度并继续横移");
     const double committed_at = continued.forward_started;
     continued.update(committed_at + 0.05, visible_drift);
     check(continued.machine.state() == FlightState::FlyForward && continued.machine.passageCommitted() &&
-              std::abs(continued.command.vx + 0.5f * speed_limit) < 1e-6f &&
+              continued.command.vx == -speed_limit &&
               continued.command.vy < 0.0f && continued.command.vyaw < 0.0f && continued.command.vz < 0.0f &&
               continued.machine.needsArmorObservation(),
-          "面积确认后偏差达到三倍容差时前飞速度减半，并修正横移、朝向和高度");
+          "面积确认后偏差达到三倍容差时保持前飞速度，并修正横移、朝向和高度");
     continued.update(committed_at + 0.10, visible_drift);
     continued.update(committed_at + 0.15);
-    check(continued.machine.state() == FlightState::FlyForward && continued.command.vx < 0.0f &&
+    check(continued.machine.state() == FlightState::FlyForward && continued.command.vx == -speed_limit &&
               continued.machine.needsArmorObservation(),
           "短暂漏检时使用导航保持且继续允许重新识别");
     auto recovered_drift = visible_drift;
@@ -275,7 +275,7 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     recovered_drift.bearing_error_rad = -visible_drift.bearing_error_rad;
     recovered_drift.elevation_error_rad = -visible_drift.elevation_error_rad;
     continued.update(committed_at + 0.20, recovered_drift);
-    check(continued.command.vyaw > 0.0f && continued.command.vz > 0.0f &&
+    check(continued.command.vx == -speed_limit && continued.command.vyaw > 0.0f && continued.command.vz > 0.0f &&
               continued.machine.needsArmorObservation(),
           "有效间隔内重获框口后恢复当前方向的视觉修正");
     continued.update(committed_at + 0.25);
@@ -346,7 +346,7 @@ void checkStateBoundaries(const StateMachineConfig& config) {
         intermittent.update(intermittent.approach_started + frame * 0.05,
             visible ? intermittent.projectedGate() : ArmorTarget{}, recovery_guide);
         if (visible) ++recoveries;
-        check(intermittent.machine.state() == FlightState::FlyForward &&
+        check(intermittent.machine.state() == FlightState::FlyForward && intermittent.command.vx == -speed_limit &&
                   !intermittent.machine.passageCommitted() &&
                   !intermittent.machine.diagnostics().shape_probe_active,
               "面积确认前反复丢失和重获框口仍保持前飞且不启动圆周");
@@ -477,6 +477,9 @@ void checkMotionModel(StateMachineConfig config, float heading, bool disturb) {
         scenario.stepMotion(dt);
         check(scenario.machine.state() != FlightState::Failsafe,
               "连续运动学反馈保持位置有效");
+        if (scenario.machine.state() == FlightState::FlyForward)
+            check(scenario.command.vx == -config.advance_speed_mps,
+                  "出画后修正航向和横向位置期间保持前进速度");
         check(std::abs(scenario.command.vx) <= config.advance_speed_mps + 1e-6f &&
               std::abs(scenario.command.vy) <= config.max_lateral_speed_mps + 1e-6f &&
               std::abs(scenario.command.vz) <= config.max_vertical_speed_mps + 1e-6f &&
@@ -552,8 +555,33 @@ void checkConfiguration(const StateMachineConfig& parameters) {
     limited.max_lateral_speed_mps = 0.0f;
     Scenario no_lateral(limited);
     no_lateral.update(no_lateral.forward_started + 0.01);
-    check(no_lateral.command.vx < 0.0f && no_lateral.command.vy == 0.0f,
+    check(no_lateral.command.vx == -limited.advance_speed_mps && no_lateral.command.vy == 0.0f,
           "横向速度上限为零时仍保留直线前进");
+    no_lateral.fc.heading_rad += 0.10f;
+    no_lateral.update(no_lateral.forward_started + 0.06);
+    check(no_lateral.command.vx == -limited.advance_speed_mps && no_lateral.command.vy == 0.0f &&
+              no_lateral.command.vyaw > 0.0f,
+          "出画后横移受限仍保持前飞并通过偏航恢复参考方向");
+    for (float side : {-1.0f, 1.0f}) {
+        Scenario navigation(parameters);
+        navigation.update(navigation.seconds + 0.05);
+        navigation.fc.heading_rad += side * 0.1f;
+        navigation.update(navigation.seconds + 0.05);
+        const float lateral = std::min(parameters.max_lateral_speed_mps,
+                                       parameters.advance_speed_mps * std::tan(0.1f));
+        check(navigation.command.vx == -parameters.advance_speed_mps &&
+                  std::abs(navigation.command.vy - side * lateral) < 1e-6f,
+              "航向偏移时横移补偿机体前进速度在路径侧向的分量");
+        navigation.fc.heading_rad = side * 1.57f;
+        navigation.update(navigation.seconds + 0.05);
+        check(navigation.command.vx == -parameters.advance_speed_mps &&
+                  std::abs(navigation.command.vy - side * parameters.max_lateral_speed_mps) < 1e-6f,
+              "接近直角时横向补偿受限且保持有限值");
+        navigation.fc.heading_rad = side * 3.14f;
+        navigation.update(navigation.seconds + 0.05);
+        check(navigation.command.vx > 0.0f && navigation.command.vyaw * side > 0.0f,
+              "机头朝向路径反方向时维持参考路径和偏航恢复方向");
+    }
 
     auto disabled_forward = parameters;
     disabled_forward.max_forward_speed_mps = 0.0f;

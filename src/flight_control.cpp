@@ -59,15 +59,14 @@ BodyVelocity bodyVelocity(const FcState& fc) {
 }
 
 float gateRightSpeed(const StateMachineConfig& config, const ArmorTarget& armor,
-                     BodyVelocity measured, float speed, float speed_reduction = 0.0f) {
+                     BodyVelocity measured, float forward_speed) {
     // 沿框中心射线运动时横向余速为零，机头旋转引起的图像移动不参与制动。
     const float drift = measured.right - measured.forward * armor.center_ray.x;
     const float travel = kPassageLateralGain * config.armor.response_seconds;
     const float damping = travel > 0.0f ? travel / std::max(config.target_distance_m, travel) : 0.0f;
-    // 前飞减速时补偿减少的横向纠偏量，主点偏移的补偿仍随前飞指令减小。
-    const float gain = kPassageLateralGain + speed_reduction;
-    const float correction = gain * armor.bearing_error_rad - damping * drift;
-    return withFeedforward(correction, speed * armor.center_ray.x, config.max_lateral_speed_mps);
+    // 横移前馈随前进速度和框中心射线变化，优先保留纠偏与侧滑制动。
+    const float correction = kPassageLateralGain * armor.bearing_error_rad - damping * drift;
+    return withFeedforward(correction, forward_speed * armor.center_ray.x, config.max_lateral_speed_mps);
 }
 }  // namespace
 
@@ -242,7 +241,7 @@ float FlightStateMachine::clamp(float value, float limit) const {
 
 float FlightStateMachine::approachScale(const ArmorTarget& armor, float tolerance) {
     const float error = std::max(std::abs(armor.error_x_px), std::abs(armor.error_y_px));
-    // 两倍容差内全速，四倍容差处才完全停止，避免误差大时前飞和横向修正同时归零。
+    // 仅用于 ARMOR_ALIGN 阶段的低速接近。
     return tolerance > 0.0f ? std::clamp(2.0f - error / (2.0f * tolerance), 0.0f, 1.0f)
                             : (error == 0.0f ? 1.0f : 0.0f);
 }
@@ -330,36 +329,40 @@ bool FlightStateMachine::passageAreaReady(const FcState& fc, const ArmorTarget& 
 FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc, const ArmorTarget& armor,
                                               cv::Point2f heading, float speed,
                                               const FcCommand* visual_command) const {
-    // 使用当前参考保持航向、高度和直线路径，NED 位置用于计算横向偏差。
-    const float cross_error = -(fc.local_x_m - motion_origin_x_m_) * heading.y +
-                               (fc.local_y_m - motion_origin_y_m_) * heading.x;
-    float right_speed;
-    if (visual_command) {
-        right_speed = gateRightSpeed(config_, armor, bodyVelocity(fc), speed, config_.advance_speed_mps - speed);
-    } else {
-        right_speed = -StateMachineConfig::kTrackPositionGain * cross_error;
-    }
-    const float heading_error = std::remainder(motion_heading_rad_ - fc.heading_rad,
-                                                static_cast<float>(2.0 * CV_PI));
-    const float body_forward = speed * std::cos(heading_error) -
-                               right_speed * std::sin(heading_error);
-    const float body_right = speed * std::sin(heading_error) +
-                             right_speed * std::cos(heading_error);
-    const float scale = std::min(componentScale(body_forward, config_.advance_speed_mps),
-                                 componentScale(body_right, config_.max_lateral_speed_mps));
     FcCommand command;
-    command.vx = -body_forward * scale;
-    command.vy = -body_right * scale;
     if (visual_command) {
-        // 视觉中心修正优先，前馈（沿装甲板射线下降）只用剩余余量，防止前馈饱和挤掉修正。
+        // 框口可见时直接使用机体系速度，各方向独立限幅。
+        command.vx = -speed;
+        command.vy = -gateRightSpeed(config_, armor, bodyVelocity(fc), speed);
         command.vz = withFeedforward(visual_command->vz, speed * armor.center_ray.y,
                                      config_.max_vertical_speed_mps);
-    } else {
-        command.vz = clamp(kTrackVerticalGain * (motion_origin_z_m_ - fc.local_z_m),
-                           config_.max_vertical_speed_mps);
+        command.vyaw = visual_command->vyaw;
+        return command;
     }
-    command.vyaw = visual_command ? visual_command->vyaw :
-        clamp(-0.8f * heading_error, config_.max_track_yaw_radps);
+
+    // 按最近的航向和位置参考维持直线路径。
+    const float cross_error = -(fc.local_x_m - motion_origin_x_m_) * heading.y +
+                               (fc.local_y_m - motion_origin_y_m_) * heading.x;
+    const float right_speed = -StateMachineConfig::kTrackPositionGain * cross_error;
+    const float heading_error = std::remainder(motion_heading_rad_ - fc.heading_rad,
+                                                static_cast<float>(2.0 * CV_PI));
+    const float c = std::cos(heading_error), s = std::sin(heading_error);
+    if (state_ == FlightState::FlyForward && c > 0.0f) {
+        // 固定机体前进速度，令路径横向速度等于 body_right * c - speed * s。
+        command.vx = -speed;
+        command.vy = -clamp(right_speed + speed * s, config_.max_lateral_speed_mps * c) / c;
+    } else {
+        // 后退或机头已偏离参考航向至少 90 度时，沿参考路径投影并共同限幅。
+        const float body_forward = speed * c - right_speed * s;
+        const float body_right = speed * s + right_speed * c;
+        const float scale = std::min(componentScale(body_forward, config_.advance_speed_mps),
+                                     componentScale(body_right, config_.max_lateral_speed_mps));
+        command.vx = -body_forward * scale;
+        command.vy = -body_right * scale;
+    }
+    command.vz = clamp(kTrackVerticalGain * (motion_origin_z_m_ - fc.local_z_m),
+                       config_.max_vertical_speed_mps);
+    command.vyaw = clamp(-0.8f * heading_error, config_.max_track_yaw_radps);
     return command;
 }
 

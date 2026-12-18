@@ -414,8 +414,7 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
     float elapsed = std::chrono::duration<float>(now - state_started_).count();
     FcCommand visual_command;
     bool use_visual = false;
-    const float effective_speed = config_.advance_speed_mps;
-    float speed = effective_speed;
+    float speed = config_.advance_speed_mps;
     if (state_ == FlightState::FlyForward && !passage_visual_finished_) {
         // 进入前飞后不再退回对齐状态，丢失目标时按最后参考方向继续穿越。
         passage_visual_finished_ = forward_handoff_complete_ &&
@@ -436,8 +435,6 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
             }
             if (forward_handoff_complete_ && !armor.partial)
                 passage_peak_area_ = std::max(passage_peak_area_, armor.area_ratio);
-            // 偏差超过两倍容差时减速，达到四倍容差时暂停接近。
-            speed *= approachScale(armor, config_.armor.center_tolerance_px);
             passage_last_visible_ = now;
             captureMotionReference(fc);
         } else {
@@ -473,20 +470,20 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
         // 小距离任务使用相同比例的容差，避免直接跳过整个后退过程。
         const float tolerance = std::min(config_.distance_tolerance_m,
                                           config_.retreat_distance_m * 0.10f);
-        if (remaining <= tolerance || effective_speed == 0.0f) {
+        if (remaining <= tolerance || speed == 0.0f) {
             changeState(FlightState::Land, now);
             return zeroCommand();
         }
         // 超时同时计入匀速行程与比例减速时间，适用于不同速度和距离。
         const double timeout = std::max(5.0, 2.0 * (config_.retreat_distance_m /
-            effective_speed + std::log(config_.retreat_distance_m / tolerance) /
+            speed + std::log(config_.retreat_distance_m / tolerance) /
             StateMachineConfig::kTrackPositionGain));
         diagnostics_.retreat_timed_out = elapsed >= timeout;
         if (diagnostics_.retreat_timed_out) {
             changeState(FlightState::Land, now);
             return zeroCommand();
         }
-        speed = -std::min(effective_speed, StateMachineConfig::kTrackPositionGain * remaining);
+        speed = -std::min(speed, StateMachineConfig::kTrackPositionGain * remaining);
     }
     return moveAlongHeading(fc, armor, heading, speed, use_visual ? &visual_command : nullptr);
 }

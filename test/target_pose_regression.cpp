@@ -567,14 +567,15 @@ enum class PassageTrigger { Area, Timeout, Either, EarlyRetreat };
 // 测试场景给定框宽 0.22 米、高 0.14 米、相机到机尾 0.08 米，不代表实机尺寸。
 void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds, bool stay_beyond_frame,
                           double offset_sign = 0.0, double initial_angle = 0.0,
-                          PassageTrigger expected = PassageTrigger::Area, bool side_obstacles = false) {
+                          PassageTrigger expected = PassageTrigger::Area, bool side_obstacles = false,
+                          int periods_per_frame = 1) {
     RuntimeConfig runtime = supplied;
     runtime.flight.advance_duration_seconds = static_cast<float>(passage_seconds);
     constexpr double plane_z = 0.40;
     constexpr double half_width = 0.11;
     constexpr double half_height = 0.07;
     constexpr double camera_to_tail = 0.08;
-    const double dt = 1.0 / runtime.communication.send_rate_hz;
+    const double dt = static_cast<double>(periods_per_frame) / runtime.communication.send_rate_hz;
     FlightStateMachine machine(runtime.flight);
     ArmorTracker tracker;
     cv::Vec3d camera(offset_sign * 0.05, offset_sign * 0.04, 0.0), speed(0.0, 0.0, 0.0);
@@ -688,6 +689,9 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
                 corrected = true;
         }
         check(machine.state() != FlightState::Failsafe, "真实投影与连续运动反馈保持控制状态有效");
+        if (machine.state() == FlightState::FlyForward)
+            check(command.vx == -runtime.flight.advance_speed_mps,
+                  "渲染闭环中从开始穿越到切换后退前每帧保持前飞速度");
         const bool crossing = machine.state() == FlightState::FlyForward ||
                               machine.state() == FlightState::FlyBackward;
         const float forward_limit = crossing ? runtime.flight.advance_speed_mps
@@ -789,7 +793,8 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
     std::cout << "通过：实际灯条渲染穿越，初始视角=" << initial_angle * 180.0 / CV_PI
               << " 度，附加横向偏移=" << offset_sign * 0.05
               << " 米，穿框速度=" << runtime.flight.advance_speed_mps
-              << " 米/秒，后退触发=" << (committed ? "面积确认计时" : "最大前飞期限")
+              << " 米/秒，视觉帧率=" << 1.0 / dt
+              << "，后退触发=" << (committed ? "面积确认计时" : "最大前飞期限")
               << "，前飞开始=" << flight_started << " 秒，面积确认=" << (committed ? committed_at : -1.0)
               << " 秒，开始后退=" << backward_at << " 秒，面积确认后前飞时间=" << passage_seconds
               << " 秒，开始后退位置=" << backward_z << " 米，降落位置=" << land_z
@@ -971,9 +976,11 @@ int main() {
         checkRenderedPassage(fixed, fixed.flight.advance_duration_seconds, false, sign, 0.0,
                              sign < 0 ? PassageTrigger::Area : PassageTrigger::Timeout);
     }
-    for (double sign : {0.0, -1.0, 1.0})
-        checkRenderedPassage(config, config.flight.advance_duration_seconds, false, sign, 0.0,
-                             PassageTrigger::Either);
+    // 保持发送频率和观测超时配置，分别检查每个周期和每两个周期更新一次视觉的情况。
+    for (int periods : {1, 2})
+        for (double sign : {0.0, -1.0, 1.0})
+            checkRenderedPassage(config, config.flight.advance_duration_seconds, false, sign, 0.0,
+                                 PassageTrigger::Either, false, periods);
     for (double sign : {-1.0, 1.0}) {
         checkRenderedPassage(fixed, fixed.flight.advance_duration_seconds, false, 0.0, sign * CV_PI / 4.0);
         checkRenderedPassage(config, config.flight.advance_duration_seconds, false, 0.0, sign * CV_PI / 4.0,

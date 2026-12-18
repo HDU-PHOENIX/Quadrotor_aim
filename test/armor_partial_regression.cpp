@@ -134,8 +134,8 @@ int main() {
             const auto correction = machine.update(fc, {},
                 start + std::chrono::milliseconds(350), observation);
             check(machine.state() == FlightState::FlyForward && !machine.passageCommitted() &&
-                  correction.vz * observation.error_y_px > 0.0f,
-                  "前飞中的残缺观测持续修正中心且不触发面积计时");
+                  correction.vx == -flight.advance_speed_mps && correction.vz * observation.error_y_px > 0.0f,
+                  "残缺观测下保持前飞速度并修正高度，裁剪面积不触发计时");
             check(!detectArmor(clipped.image, params, &partial).found,
                   "残缺观测不能替代完整框口成为几何参考");
             const auto shifted = project(roll, direction * 0.13f, 0.70f, 0.40f);
