@@ -20,12 +20,10 @@ namespace {
 float clamp01(float value) {
     return std::max(0.0f, std::min(1.0f, value));
 }
-}  // namespace
 
-LightResult detectLight(const cv::Mat& image,
-                        const LightDetectorParams& params,
-                        float physical_diameter_m,
-                        float camera_focal_px) {
+LightResult detectRegion(const cv::Mat& image, const LightDetectorParams& params,
+                         float physical_diameter_m, float camera_focal_px, bool input_hsv,
+                         cv::Mat& mask) {
     LightResult result;
     if (image.empty() || (image.type() != CV_8UC1 && image.type() != CV_8UC3) ||
         !validLightDetectorParams(params) || !std::isfinite(physical_diameter_m) || physical_diameter_m <= 0.0f ||
@@ -33,11 +31,11 @@ LightResult detectLight(const cv::Mat& image,
         return result;
     }
 
-    cv::Mat mask;
-    bool color_mode = image.type() == CV_8UC3;
+    const bool color_mode = image.type() == CV_8UC3;
     if (color_mode) {
         cv::Mat hsv;
-        cv::cvtColor(image, hsv, cv::COLOR_BGR2HSV);
+        if (input_hsv) hsv = image;
+        else cv::cvtColor(image, hsv, cv::COLOR_BGR2HSV);
         cv::inRange(hsv,
                     cv::Scalar(params.green_hue_min, params.green_saturation_min, params.green_value_min),
                     cv::Scalar(params.green_hue_max, 255, 255), mask);
@@ -46,7 +44,7 @@ LightResult detectLight(const cv::Mat& image,
         cv::threshold(image, mask, params.binary_threshold, 255, cv::THRESH_BINARY);
     }
 
-    const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3));
+    static const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3));
     cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, kernel);
     cv::morphologyEx(mask, mask, cv::MORPH_OPEN, kernel);
 
@@ -68,10 +66,7 @@ LightResult detectLight(const cv::Mat& image,
 
         float green_ratio = 0.0f;
         if (color_mode) {
-            // The contour already came from this mask. Count the mask pixels in
-            // its bounding ROI instead of rasterizing the contour a second time.
-            // This keeps the score tied to the actual post-morphology mask and
-            // avoids a per-candidate allocation plus fillPoly call on Nano.
+            // 在形态学处理后的掩膜上直接统计候选区域的绿色像素。
             const cv::Mat mask_roi = mask(box);
             const int box_pixels = box.area();
             green_ratio = box_pixels > 0
@@ -125,10 +120,18 @@ LightResult detectLight(const cv::Mat& image,
     }
     return result;
 }
+}  // namespace
+
+LightResult detectLight(const cv::Mat& image, const LightDetectorParams& params,
+                        float physical_diameter_m, float camera_focal_px) {
+    cv::Mat mask;
+    return detectRegion(image, params, physical_diameter_m, camera_focal_px, false, mask);
+}
 
 void LightTracker::reset() {
     roi_ = {};
     lost_frames_ = 0;
+    last_image_size_ = {};
 }
 
 void LightTracker::updateRoi(const LightResult& result, const cv::Size& image_size) {
@@ -153,33 +156,46 @@ LightResult LightTracker::detect(const cv::Mat& image,
                                  const LightDetectorParams& params,
                                  float physical_diameter_m,
                                  float camera_focal_px) {
-    if (image.empty()) return LightResult{};
+    return track(image, params, physical_diameter_m, camera_focal_px, false);
+}
+
+LightResult LightTracker::detectHsv(const cv::Mat& hsv, const LightDetectorParams& params,
+                                    float physical_diameter_m, float camera_focal_px) {
+    CV_Assert(hsv.empty() || hsv.type() == CV_8UC3);
+    return track(hsv, params, physical_diameter_m, camera_focal_px, true);
+}
+
+LightResult LightTracker::track(const cv::Mat& image, const LightDetectorParams& params,
+                                float physical_diameter_m, float camera_focal_px, bool input_hsv) {
+    if (image.empty()) {
+        reset();
+        return {};
+    }
+    if (image.size() != last_image_size_) {
+        reset();
+        last_image_size_ = image.size();
+    }
 
     const cv::Rect image_rect(0, 0, image.cols, image.rows);
     const cv::Rect search_roi = roi_ & image_rect;
     const bool use_roi = search_roi.width >= 24 && search_roi.height >= 24 &&
                          search_roi.area() < image_rect.area() * 0.8;
 
-    if (use_roi) {
-        const LightResult local = detectLight(image(search_roi), params,
-                                              physical_diameter_m, camera_focal_px);
-        if (local.found) {
-            lost_frames_ = 0;
-            LightResult result = local;
-            result.center.x += static_cast<float>(search_roi.x);
-            result.center.y += static_cast<float>(search_roi.y);
-            result.bounding_box.x += search_roi.x;
-            result.bounding_box.y += search_roi.y;
-            updateRoi(result, image.size());
-            return result;
+    const auto detect_window = [&](const cv::Rect& window) {
+        LightResult result = detectRegion(image(window), params, physical_diameter_m, camera_focal_px,
+                                          input_hsv, mask_);
+        if (result.found) {
+            result.center += cv::Point2f(window.tl());
+            result.bounding_box += window.tl();
         }
-        ++lost_frames_;
-        if (lost_frames_ < 3) return LightResult{};
+        return result;
+    };
+    LightResult result = detect_window(use_roi ? search_roi : image_rect);
+    if (use_roi && !result.found) {
+        if (++lost_frames_ < 3) return result;
+        result = detect_window(image_rect);
     }
-
-    roi_ = {};
     lost_frames_ = 0;
-    const LightResult result = detectLight(image, params, physical_diameter_m, camera_focal_px);
     updateRoi(result, image.size());
     return result;
 }

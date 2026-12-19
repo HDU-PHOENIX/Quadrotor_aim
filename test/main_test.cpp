@@ -144,8 +144,7 @@ int main(int argc, char** argv) {
     }
 
     FlightStateMachine state_machine(config.flight);
-    LightTracker light_tracker;
-    ArmorTracker armor_tracker;
+    FlightVision vision(config, {kOutputWidth, kOutputHeight});
     cv::Mat frame;
     FlightState last_state = state_machine.state();
     auto last_log = std::chrono::steady_clock::now();
@@ -165,21 +164,9 @@ int main(int argc, char** argv) {
             fc.sendCommand(FcCommand{});
             break;
         }
-        LightResult detection;
         const auto observation_at = std::chrono::steady_clock::now();
-        if (state_machine.needsGuideObservation()) {
-            detection = light_tracker.detect(frame, config.light, config.light_diameter_m,
-                                             config.focal_x_px);
-        }
-        const VisionTarget target = makeVisionTarget(detection, config);
-        ArmorTarget armor_target;
-        if (state_machine.needsArmorObservation()) {
-            armor_target = makeArmorTarget(
-                armor_tracker.detect(frame, config.armor, observation_at,
-                                     config.flight.armor.max_sample_gap_seconds),
-                frame.size(), config.camera_matrix, config.dist_coeffs,
-                config.armor_target_y_offset_ratio, state_machine.state() != FlightState::FlyForward);
-        }
+        const auto [detection, target, armor_result, armor_target] =
+            vision.observe(frame, state_machine, observation_at);
 
         const FcState flight_state = fc.readState();
         if (!g_running.load() || !fc.isOpen()) break;

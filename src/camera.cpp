@@ -461,6 +461,13 @@ struct Camera::Impl {
             for (int row = 0; row < expected_height; ++row) {
                 std::memcpy(output.ptr(row), source + static_cast<size_t>(row) * video_frame.u32Stride[0], expected_width);
             }
+        } else if (is_nv21) {
+            // 在映射有效期内直接读取 Y 和 VU，两个平面的行步长可以不同。
+            const cv::Mat y(expected_height, expected_width, CV_8UC1,
+                            y_plane.data(), video_frame.u32Stride[0]);
+            const cv::Mat vu(chroma_height, chroma_width, CV_8UC2,
+                             chroma_plane.data(), video_frame.u32Stride[1]);
+            cv::cvtColorTwoPlane(y, vu, output, cv::COLOR_YUV2BGR_NV21);
         } else {
             cv::Mat yuv(expected_height + chroma_height, expected_width, CV_8UC1);
             const auto* y_source = static_cast<const std::uint8_t*>(y_plane.data());
@@ -469,23 +476,15 @@ struct Camera::Impl {
                             y_source + static_cast<size_t>(row) * video_frame.u32Stride[0], expected_width);
             }
             const auto* c_source = static_cast<const std::uint8_t*>(chroma_plane.data());
-            if (is_nv21) {
-                for (int row = 0; row < chroma_height; ++row) {
-                    std::memcpy(yuv.ptr<std::uint8_t>(expected_height + row),
-                                c_source + static_cast<size_t>(row) * video_frame.u32Stride[1], expected_width);
-                }
-                cv::cvtColor(yuv, output, cv::COLOR_YUV2BGR_NV21);
-            } else {
-                for (int row = 0; row < chroma_height; ++row) {
-                    auto* chroma_row = yuv.ptr<std::uint8_t>(expected_height + row);
-                    std::memcpy(chroma_row,
-                                c_source + static_cast<size_t>(row) * video_frame.u32Stride[1], chroma_width);
-                    std::memcpy(chroma_row + chroma_width,
-                                static_cast<const std::uint8_t*>(v_plane.data()) +
-                                    static_cast<size_t>(row) * video_frame.u32Stride[2], chroma_width);
-                }
-                cv::cvtColor(yuv, output, cv::COLOR_YUV2BGR_I420);
+            for (int row = 0; row < chroma_height; ++row) {
+                auto* chroma_row = yuv.ptr<std::uint8_t>(expected_height + row);
+                std::memcpy(chroma_row,
+                            c_source + static_cast<size_t>(row) * video_frame.u32Stride[1], chroma_width);
+                std::memcpy(chroma_row + chroma_width,
+                            static_cast<const std::uint8_t*>(v_plane.data()) +
+                                static_cast<size_t>(row) * video_frame.u32Stride[2], chroma_width);
             }
+            cv::cvtColor(yuv, output, cv::COLOR_YUV2BGR_I420);
         }
         return true;
     }

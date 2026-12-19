@@ -81,23 +81,75 @@ AxisRatioProbe::AxisRatioProbe(float interval_seconds, float min_ratio_drop,
 
 void AxisRatioProbe::reset() {
     direction_ = 1;
-    last_sample_ = last_hint_seen_ = {};
-    applied_hint_direction_ = 0;
+    last_sample_ = last_confirmed_single_ = {};
     pause();
 }
 
-void AxisRatioProbe::pause() {
+void AxisRatioProbe::clearTrend() {
     window_started_ = {};
     ratio_sum_ = 0.0;
     sample_count_ = 0;
     best_average_ = 0.0f;
     baseline_valid_ = false;
+    declining_ = false;
+}
+
+void AxisRatioProbe::pause() {
+    clearTrend();
+    last_single_observation_ = {};
     pending_hint_direction_ = 0;
     hint_confirmations_ = 0;
 }
 
+int AxisRatioProbe::singleBarHint(Clock::time_point now) const {
+    // 单灯条之间允许短暂出现完整框口，每次观测仍需连续，双灯条不刷新单灯条时间。
+    const auto gap = std::chrono::duration<float>(max_sample_gap_seconds_);
+    if (!pending_single_bar_ || !hint_confirmations_ || now < last_sample_ ||
+        now - last_sample_ > gap || now - last_single_observation_ > 2 * gap) return 0;
+    return pending_hint_direction_;
+}
+
+bool AxisRatioProbe::hasSingleBarDirection(Clock::time_point now) const {
+    if (hint_confirmations_ == kSingleBarConfirmations && singleBarHint(now) != 0) return true;
+    // 配对和单灯条观测均中断时，仅短暂保留上次确认的方向。
+    return last_confirmed_single_ != Clock::time_point{} && now >= last_confirmed_single_ &&
+        now - last_confirmed_single_ <= std::chrono::duration<float>(max_sample_gap_seconds_);
+}
+
+void AxisRatioProbe::observeHint(int hint, bool single_bar, Clock::time_point now) {
+    const int recent_single = singleBarHint(now);
+    if (!single_bar && recent_single != 0) return;
+    const bool confirmed = hasSingleBarDirection(now);
+    if (hint == 0 || (confirmed && !single_bar)) {
+        pending_hint_direction_ = 0;
+        hint_confirmations_ = 0;
+        return;
+    }
+    if (pending_hint_direction_ != hint || pending_single_bar_ != single_bar ||
+        (single_bar && recent_single == 0)) {
+        pending_hint_direction_ = hint;
+        pending_single_bar_ = single_bar;
+        hint_confirmations_ = 0;
+    }
+    // 同侧单灯条在短暂失配后重现时延续确认。双灯条长度差只在连续确认时采用一次。
+    if (single_bar) {
+        last_single_observation_ = now;
+        if (confirmed && hint == direction_) {
+            last_confirmed_single_ = now;
+            hint_confirmations_ = kSingleBarConfirmations;
+            return;
+        }
+    }
+    if (hint_confirmations_ == kSingleBarConfirmations) return;
+    if (++hint_confirmations_ == kSingleBarConfirmations) {
+        if (single_bar) last_confirmed_single_ = now;
+        if (direction_ != hint) clearTrend();
+        direction_ = hint;
+    }
+}
+
 int AxisRatioProbe::update(float ratio, Clock::time_point now, bool active,
-                          int suggested_direction) {
+                          int suggested_direction, bool single_bar) {
     if (suggested_direction < -1 || suggested_direction > 1)
         throw std::invalid_argument("单灯条圆周方向无效");
     if (!active) {
@@ -112,50 +164,28 @@ int AxisRatioProbe::update(float ratio, Clock::time_point now, bool active,
         if (gap == 0.0f) return direction_;
         if (gap > max_sample_gap_seconds_) {
             pause();
-            applied_hint_direction_ = 0;
-            last_hint_seen_ = {};
+            last_confirmed_single_ = {};
         }
     }
-    if (last_hint_seen_ != Clock::time_point{} &&
-        now - last_hint_seen_ > std::chrono::duration<double>(max_sample_gap_seconds_)) {
-        applied_hint_direction_ = pending_hint_direction_ = 0;
-        hint_confirmations_ = 0;
-        last_hint_seen_ = {};
-    }
-    if (suggested_direction == 0) {
-        pending_hint_direction_ = 0;
-        hint_confirmations_ = 0;
-    } else {
-        last_hint_seen_ = now;
-        if (pending_hint_direction_ != suggested_direction) {
-            pending_hint_direction_ = suggested_direction;
-            hint_confirmations_ = 0;
-        }
-        hint_confirmations_ = std::min(hint_confirmations_ + 1, kSingleBarConfirmations);
-        if (hint_confirmations_ >= kSingleBarConfirmations &&
-            applied_hint_direction_ != suggested_direction) {
-            applied_hint_direction_ = suggested_direction;
-            // 同侧提示只采用一次，后续轴比反向不会被持续遮挡覆盖。
-            if (direction_ != suggested_direction) {
-                direction_ = suggested_direction;
-                pause();
-            }
-        }
+    last_sample_ = now;
+    observeHint(suggested_direction, single_bar, now);
+    if (hasSingleBarDirection(now) || singleBarHint(now) != 0) {
+        clearTrend();
+        return direction_;
     }
     if (window_started_ == Clock::time_point{}) window_started_ = now;
-    last_sample_ = now;
     ratio_sum_ += ratio;
     ++sample_count_;
     if (sample_count_ >= 2 &&
         now - window_started_ >= std::chrono::duration<float>(interval_seconds_)) {
         const float average = static_cast<float>(ratio_sum_ / sample_count_);
-        // 相对当前方向的最佳窗口判断下降，缓慢累积的退化也会触发反向。
-        if (baseline_valid_ && best_average_ - average > min_ratio_drop_) {
+        // 两个连续窗口都明显低于当前方向的最佳均值，才允许轴比触发反向。
+        const bool below_best = baseline_valid_ && best_average_ - average > min_ratio_drop_;
+        if (below_best && declining_) {
             direction_ = -direction_;
-            // 反向后的完整窗口重新建立基准，避免旧方向的混合样本连续反向。
-            best_average_ = 0.0f;
-            baseline_valid_ = false;
+            clearTrend();
         } else {
+            declining_ = below_best;
             best_average_ = std::max(best_average_, average);
             baseline_valid_ = true;
         }
@@ -212,14 +242,15 @@ ShapeProbeMotion makeShapeProbeMotion(const StateMachineConfig& config,
 
 VisionTarget makeVisionTarget(const LightResult& light, const RuntimeConfig& config) {
     VisionTarget target;
-    if (!light.found || !std::isfinite(light.estimated_distance) ||
+    if (!light.found || !std::isfinite(light.center.x) || !std::isfinite(light.center.y) ||
+        !std::isfinite(light.estimated_distance) ||
         light.estimated_distance <= 0.05f || light.estimated_distance > 20.0f ||
         !std::isfinite(light.ellipse_axis_ratio) || light.ellipse_axis_ratio <= 0.0f ||
-        light.ellipse_axis_ratio > 1.0f || !std::isfinite(light.center.x) ||
-        !std::isfinite(light.center.y)) return target;
+        light.ellipse_axis_ratio > 1.0f) return target;
     std::vector<cv::Point2f> rays;
     cv::undistortPoints(std::vector<cv::Point2f>{light.center}, rays,
                        config.camera_matrix, config.dist_coeffs);
+    if (!std::isfinite(rays[0].x) || !std::isfinite(rays[0].y)) return target;
     const float distance = light.estimated_distance * std::sqrt(light.ellipse_axis_ratio);
     target.x_m = rays[0].x * distance;
     target.y_m = rays[0].y * distance;
@@ -232,6 +263,15 @@ VisionTarget makeVisionTarget(const LightResult& light, const RuntimeConfig& con
 float StateMachineConfig::guideYawRate(const VisionTarget& target) const {
     const float bearing = std::atan2(target.x_m, target.z_m) - std::atan(guide_ray_x);
     return -kTrackYawGain * bearing;
+}
+
+int StateMachineConfig::singleBarDirection(const VisionTarget& guide, const ArmorTarget& armor) const {
+    if (!guide.valid || !positive(guide.z_m) || armor.valid || !armor.single_bar_valid) return 0;
+    // 灯条倾斜时端点可能跨过引导灯，用去畸变后横向范围的中点判断所在侧。
+    const float midpoint = 0.5f * armor.single_bar_left_ray_x + 0.5f * armor.single_bar_right_ray_x;
+    const float offset = midpoint - guide.x_m / guide.z_m;
+    if (std::abs(offset) <= guide_tolerance_x) return 0;
+    return offset > 0.0f ? -1 : 1;
 }
 
 float FlightStateMachine::clamp(float value, float limit) const {
@@ -326,20 +366,20 @@ bool FlightStateMachine::passageAreaReady(const FcState& fc, const ArmorTarget& 
            std::isfinite(scale) && scale >= 1.10f;
 }
 
-FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc, const ArmorTarget& armor,
-                                              cv::Point2f heading, float speed,
-                                              const FcCommand* visual_command) const {
+FcCommand FlightStateMachine::flyWithVision(const FcState& fc, const ArmorTarget& armor,
+                                           const FcCommand& correction) const {
+    // 框口可见时直接使用机体系速度，各方向独立限幅。
+    const float speed = config_.advance_speed_mps;
     FcCommand command;
-    if (visual_command) {
-        // 框口可见时直接使用机体系速度，各方向独立限幅。
-        command.vx = -speed;
-        command.vy = -gateRightSpeed(config_, armor, bodyVelocity(fc), speed);
-        command.vz = withFeedforward(visual_command->vz, speed * armor.center_ray.y,
-                                     config_.max_vertical_speed_mps);
-        command.vyaw = visual_command->vyaw;
-        return command;
-    }
+    command.vx = -speed;
+    command.vy = -gateRightSpeed(config_, armor, bodyVelocity(fc), speed);
+    command.vz = withFeedforward(correction.vz, speed * armor.center_ray.y, config_.max_vertical_speed_mps);
+    command.vyaw = correction.vyaw;
+    return command;
+}
 
+FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc, cv::Point2f heading, float speed) const {
+    FcCommand command;
     // 按最近的航向和位置参考维持直线路径。
     const float cross_error = -(fc.local_x_m - motion_origin_x_m_) * heading.y +
                                (fc.local_y_m - motion_origin_y_m_) * heading.x;
@@ -366,28 +406,44 @@ FcCommand FlightStateMachine::moveAlongHeading(const FcState& fc, const ArmorTar
     return command;
 }
 
-FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const ArmorTarget& armor,
-                                        std::chrono::steady_clock::time_point now, float dt,
-                                        bool correct_oblique) {
-    FcCommand command{};
-    const bool close_control = armor.single_bar_valid || close_tracking_;
-    const VisionTarget& active_target = target.valid ? target : last_target_;
-    const float distance_error = active_target.z_m - config_.target_distance_m;
-    const float lateral_error = active_target.x_m - config_.guide_ray_x * active_target.z_m;
-    const float vertical_error = active_target.y_m - config_.guide_ray_y * active_target.z_m;
-    const float lateral_tolerance = config_.guide_tolerance_x * active_target.z_m;
-    const float vertical_tolerance = config_.guide_tolerance_y * active_target.z_m;
+struct FlightStateMachine::GuideFrame {
+    const VisionTarget& target;
+    const ArmorTarget& armor;
+    std::chrono::steady_clock::time_point now;
+    float dt;
+    float lateral_error;
+    bool observed;
+    bool close_control;
+    bool correct_oblique;
 
-    // 重复时间戳仍更新位置，速度和积分共用有效的采样间隔。
-    const bool valid_interval = target.valid && dt > 0.0f && dt <= 0.5f;
-    const float previous_error = filtered_lateral_error_m_;
-    if (target.valid) {
-        filtered_lateral_error_m_ = last_target_.valid
-            ? smooth(previous_error, lateral_error, kLateralEmaWeight) : lateral_error;
+    float motionScale(const StateMachineConfig& config, const FcCommand& command,
+                      float vertical_feedback) const {
+        // 斜视修正时由 Armor 接管高度，引导灯的高度误差不占用平移余量。
+        const float feedback = correct_oblique && armor.valid ? 0.0f : vertical_feedback;
+        const float feedforward = -config.guide_ray_y * (command.vx - command.vyaw * target.x_m);
+        if (feedforward > 0.0f)
+            return std::clamp((config.max_vertical_speed_mps - feedback) / feedforward, 0.0f, 1.0f);
+        if (feedforward < 0.0f)
+            return std::clamp((-config.max_vertical_speed_mps - feedback) / feedforward, 0.0f, 1.0f);
+        return 1.0f;
     }
-    if (valid_interval && last_target_.valid) {
-        const float lateral_rate = (filtered_lateral_error_m_ - previous_error) / dt;
-        const float distance_rate = (target.z_m - last_target_.z_m) / dt;
+};
+
+struct FlightStateMachine::GuideAlignment {
+    bool active;
+    bool satisfactory;
+    float speed_scale;
+};
+
+void FlightStateMachine::filterGuideMotion(const GuideFrame& frame) {
+    const float previous_error = filtered_lateral_error_m_;
+    if (frame.observed) {
+        filtered_lateral_error_m_ = last_target_.valid
+            ? smooth(previous_error, frame.lateral_error, kLateralEmaWeight) : frame.lateral_error;
+    }
+    if (frame.dt > 0.0f && last_target_.valid) {
+        const float lateral_rate = (filtered_lateral_error_m_ - previous_error) / frame.dt;
+        const float distance_rate = (frame.target.z_m - last_target_.z_m) / frame.dt;
         filtered_lateral_rate_mps_ = smooth(filtered_lateral_rate_mps_, lateral_rate, kLateralEmaWeight);
         filtered_distance_rate_mps_ = smooth(filtered_distance_rate_mps_, distance_rate, kDistanceRateEmaWeight);
     } else {
@@ -395,14 +451,19 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
         filtered_distance_rate_mps_ = 0.0f;
     }
 
-    const float shape_ratio = active_target.ellipse_axis_ratio;
-    if (target.valid) {
-        last_target_ = target;
-        last_target_seen_ = now;
+    if (frame.observed) {
+        last_target_ = frame.target;
+        last_target_seen_ = frame.now;
+    }
+}
+
+FlightStateMachine::GuideAlignment FlightStateMachine::evaluateGuideAlignment(const GuideFrame& frame) {
+    const float shape_ratio = frame.target.ellipse_axis_ratio;
+    if (frame.observed) {
         const auto trend_window = std::chrono::duration<double>(config_.shape_probe_interval_seconds);
-        ellipse_ratio_samples_.emplace_back(now, shape_ratio);
+        ellipse_ratio_samples_.emplace_back(frame.now, shape_ratio);
         while (!ellipse_ratio_samples_.empty() &&
-               now - ellipse_ratio_samples_.front().first > trend_window * 2) {
+               frame.now - ellipse_ratio_samples_.front().first > trend_window * 2) {
             ellipse_ratio_samples_.pop_front();
         }
     }
@@ -417,14 +478,14 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
     const float alignment_span = config_.front_observe_distance_m - config_.target_distance_m;
     // 没有远近距离跨度时，直接使用目标位置的轴比要求。
     const float alignment_progress = alignment_span > 0.0f ? std::clamp(
-        (config_.front_observe_distance_m - active_target.z_m) / alignment_span, 0.0f, 1.0f) : 1.0f;
-    const float required_shape_ratio = close_control ? config_.preferred_ellipse_axis_ratio :
+        (config_.front_observe_distance_m - frame.target.z_m) / alignment_span, 0.0f, 1.0f) : 1.0f;
+    const float required_shape_ratio = frame.close_control ? config_.preferred_ellipse_axis_ratio :
         config_.front_observe_far_ellipse_ratio +
         alignment_progress * (config_.preferred_ellipse_axis_ratio -
                               config_.front_observe_far_ellipse_ratio);
     const bool shape_is_satisfactory = shape_ratio >= required_shape_ratio &&
                                         average_shape_ratio >= required_shape_ratio;
-    if (target.valid && !shape_is_satisfactory) {
+    if (frame.observed && !shape_is_satisfactory) {
         front_alignment_complete_ = false;
         front_stable_started_ = {};
         hold_integral_forward_ = 0.0f;
@@ -436,7 +497,35 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
     diagnostics_.front_alignment_active = front_alignment_active;
     const float shape_scale = required_shape_ratio > 0.0f ? std::clamp(
         average_shape_ratio / required_shape_ratio, 0.25f, 1.0f) : 1.0f;
-    command.vx = clamp(-StateMachineConfig::kTrackPositionGain * distance_error * shape_scale -
+    return {front_alignment_active, shape_is_satisfactory, shape_scale};
+}
+
+void FlightStateMachine::updateFrontStability(const GuideFrame& frame, const GuideAlignment& alignment) {
+    if (alignment.active && frame.observed && alignment.satisfactory) {
+        if (front_stable_started_ == std::chrono::steady_clock::time_point{})
+            front_stable_started_ = frame.now;
+        if (frame.now - front_stable_started_ >= std::chrono::duration<double>(config_.front_stable_seconds)) {
+            front_alignment_complete_ = true;
+            front_stable_started_ = {};
+        }
+    } else if (alignment.active) {
+        front_stable_started_ = {};
+    }
+    diagnostics_.front_alignment_complete = front_alignment_complete_;
+    if (front_stable_started_ != std::chrono::steady_clock::time_point{}) {
+        diagnostics_.front_stable_elapsed_seconds =
+            std::chrono::duration<float>(frame.now - front_stable_started_).count();
+    }
+}
+
+FcCommand FlightStateMachine::guideFeedback(const GuideFrame& frame, const GuideAlignment& alignment) {
+    const VisionTarget& active_target = frame.target;
+    const float distance_error = active_target.z_m - config_.target_distance_m;
+    const float vertical_error = active_target.y_m - config_.guide_ray_y * active_target.z_m;
+    const float lateral_tolerance = config_.guide_tolerance_x * active_target.z_m;
+    const float vertical_tolerance = config_.guide_tolerance_y * active_target.z_m;
+    FcCommand command{};
+    command.vx = clamp(-StateMachineConfig::kTrackPositionGain * distance_error * alignment.speed_scale -
                            kTrackForwardDampingGain * filtered_distance_rate_mps_,
                        config_.max_forward_speed_mps);
     command.vyaw = clamp(config_.guideYawRate(active_target), config_.max_track_yaw_radps);
@@ -452,17 +541,17 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
         : 0.0f;
     const float lateral_damping_speed = -kTrackLateralDampingGain *
                                         filtered_lateral_rate_mps_;
-    const bool hold_region = target.valid &&
+    const bool hold_region = frame.observed &&
         std::abs(distance_error) <= kTrackHoldDistanceWindowM &&
-        std::abs(lateral_error) <= 2.0f * lateral_tolerance &&
+        std::abs(frame.lateral_error) <= 2.0f * lateral_tolerance &&
         std::abs(vertical_error) <= 2.0f * vertical_tolerance;
-    if (hold_region && valid_interval) {
-        if (!close_control)
-            hold_integral_forward_ = clamp(hold_integral_forward_ + distance_error * dt,
+    if (hold_region && frame.dt > 0.0f) {
+        if (!frame.close_control)
+            hold_integral_forward_ = clamp(hold_integral_forward_ + distance_error * frame.dt,
                                            kTrackHoldIntegralLimit);
-        hold_integral_lateral_ = clamp(hold_integral_lateral_ + filtered_lateral_error_m_ * dt,
+        hold_integral_lateral_ = clamp(hold_integral_lateral_ + filtered_lateral_error_m_ * frame.dt,
                                        kTrackHoldIntegralLimit);
-    } else if (target.valid && !hold_region) {
+    } else if (frame.observed && !hold_region) {
         hold_integral_forward_ = 0.0f;
         hold_integral_lateral_ = 0.0f;
     }
@@ -473,95 +562,86 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
         command.vx = std::max(0.0f, command.vx);
     }
     const float lateral_integral_speed = -kTrackHoldIntegralGain * hold_integral_lateral_;
-    const bool probe_condition = target.valid && (correct_oblique || armor.single_bar_valid || !shape_is_satisfactory);
-    if (front_alignment_active && target.valid &&
-        shape_is_satisfactory) {
-        if (front_stable_started_ == std::chrono::steady_clock::time_point{}) {
-            front_stable_started_ = now;
-        }
-        if (now - front_stable_started_ >=
-            std::chrono::duration<double>(config_.front_stable_seconds)) {
-            front_alignment_complete_ = true;
-            front_stable_started_ = {};
-        }
-    } else if (front_alignment_active) {
-        front_stable_started_ = {};
-    }
-    diagnostics_.front_alignment_complete = front_alignment_complete_;
-    if (front_stable_started_ != std::chrono::steady_clock::time_point{}) {
-        diagnostics_.front_stable_elapsed_seconds =
-            std::chrono::duration<float>(now - front_stable_started_).count();
-    }
-    const float lateral_correction = lateral_position_speed + lateral_damping_speed +
-                                     lateral_integral_speed;
-    if (front_alignment_active || close_control) {
-        command.vx = clamp(command.vx,
-                           config_.front_observe_forward_speed_mps);
-    }
+    updateFrontStability(frame, alignment);
+    command.vy = lateral_position_speed + lateral_damping_speed + lateral_integral_speed;
+    if (alignment.active || frame.close_control)
+        command.vx = clamp(command.vx, config_.front_observe_forward_speed_mps);
     if (config_.inApproachRange(active_target)) command.vx = 0.0f;
-    if (close_control) {
+    if (frame.close_control) {
         // 单灯条尚未确认时暂停接近；回正期间只用当前测距修正径向距离。
-        if (!target.valid || (!close_tracking_ && distance_error > 0.0f)) command.vx = 0.0f;
+        if (!frame.observed || (!close_tracking_ && distance_error > 0.0f)) command.vx = 0.0f;
         if (distance_error > 0.0f) command.vx = std::min(0.0f, command.vx);
         hold_integral_forward_ = 0.0f;
     }
-    const float vertical_feedback = std::abs(vertical_error) > vertical_tolerance
+    command.vz = std::abs(vertical_error) > vertical_tolerance
         ? clamp(kTrackVerticalGain * vertical_error, config_.max_vertical_speed_mps) : 0.0f;
-    // 斜视圆周修正时垂直通道由 Armor 指令接管（调用方覆盖 vz），
-    // 引导灯垂直误差不参与水平运动缩放，避免两个高度控制互相挤压平移预算。
-    const float scale_feedback = correct_oblique && armor.valid ? 0.0f : vertical_feedback;
-    const auto guideMotionScale = [&](const FcCommand& candidate) {
-        const float feedforward = -config_.guide_ray_y *
-            (candidate.vx - candidate.vyaw * active_target.x_m);
-        if (feedforward > 0.0f)
-            return std::clamp((config_.max_vertical_speed_mps - scale_feedback) / feedforward,
-                              0.0f, 1.0f);
-        if (feedforward < 0.0f)
-            return std::clamp((-config_.max_vertical_speed_mps - scale_feedback) / feedforward,
-                              0.0f, 1.0f);
-        return 1.0f;
-    };
-    if (probe_condition) {
-        const double x = active_target.x_m;
-        const double z = active_target.z_m;
-        const float centering_yaw = clamp(command.vyaw +
-            static_cast<float>(z * lateral_correction / (x * x + z * z)),
-            config_.max_track_yaw_radps);
-        int probe_direction = shape_probe_.direction();
-        int suggested_direction = correct_oblique ? armor.orbit_hint : 0;
-        if (!armor.valid && armor.single_bar_valid) {
-            // 遮挡关系：右灯条可见时向右绕行，左灯条可见时向左绕行。
-            const float guide_ray_x = target.x_m / target.z_m;
-            if (armor.single_bar_left_ray_x > guide_ray_x + config_.guide_tolerance_x)
-                suggested_direction = -1;
-            else if (armor.single_bar_right_ray_x < guide_ray_x - config_.guide_tolerance_x)
-                suggested_direction = 1;
-        }
-        const float depth_speed = close_control
-            ? command.vx - centering_yaw * active_target.x_m : command.vx;
-        ShapeProbeMotion motion = makeShapeProbeMotion(
-            config_, active_target, probe_direction, depth_speed, centering_yaw);
-        const int next_direction = shape_probe_.update(
-            shape_ratio, now, motion.angular_speed_radps * guideMotionScale(motion.command) > 0.0f,
-            suggested_direction);
-        if (next_direction != probe_direction) {
-            probe_direction = next_direction;
-            motion = makeShapeProbeMotion(
-                config_, active_target, probe_direction, depth_speed, centering_yaw);
-        }
-        command = motion.command;
-        diagnostics_.shape_probe_active = motion.angular_speed_radps > 0.0f;
-        diagnostics_.shape_probe_direction = probe_direction;
-        diagnostics_.shape_probe_radius_m = motion.radius_m;
-        diagnostics_.shape_probe_angular_speed_radps = motion.angular_speed_radps;
-        diagnostics_.shape_probe_speed_mps = motion.radius_m * motion.angular_speed_radps;
-        diagnostics_.shape_probe_yaw_radps = -probe_direction * motion.angular_speed_radps;
+    return command;
+}
+
+float FlightStateMachine::applyShapeProbe(const GuideFrame& frame, float vertical_feedback, FcCommand& command) {
+    const auto& target = frame.target;
+    const auto& armor = frame.armor;
+    const double x = target.x_m;
+    const double z = target.z_m;
+    const float centering_yaw = clamp(command.vyaw +
+        static_cast<float>(z * command.vy / (x * x + z * z)), config_.max_track_yaw_radps);
+    int probe_direction = shape_probe_.direction();
+    const int single_direction = config_.singleBarDirection(target, armor);
+    const int suggested_direction = frame.correct_oblique && armor.valid ? armor.orbit_hint : single_direction;
+    const float depth_speed = frame.close_control
+        ? command.vx - centering_yaw * target.x_m : command.vx;
+    ShapeProbeMotion motion = makeShapeProbeMotion(
+        config_, target, probe_direction, depth_speed, centering_yaw);
+    float scale = frame.motionScale(config_, motion.command, vertical_feedback);
+    const int next_direction = shape_probe_.update(
+        target.ellipse_axis_ratio, frame.now, motion.angular_speed_radps * scale > 0.0f,
+        suggested_direction, !armor.valid);
+    // 方向冲突尚未确认时，过渡的双灯条帧也保持水平暂停。
+    const int pending = shape_probe_.singleBarHint(frame.now);
+    if (motion.angular_speed_radps > 0.0f && pending != 0 && pending != next_direction &&
+        !shape_probe_.hasSingleBarDirection(frame.now)) {
+        command.vx = command.vy = 0.0f;
+        command.vyaw = centering_yaw;
+        return frame.motionScale(config_, command, vertical_feedback);
+    }
+    if (next_direction != probe_direction) {
+        probe_direction = next_direction;
+        motion = makeShapeProbeMotion(config_, target, probe_direction, depth_speed, centering_yaw);
+        scale = frame.motionScale(config_, motion.command, vertical_feedback);
+    }
+    command = motion.command;
+    diagnostics_.shape_probe_active = motion.angular_speed_radps > 0.0f;
+    diagnostics_.shape_probe_direction = probe_direction;
+    diagnostics_.shape_probe_radius_m = motion.radius_m;
+    diagnostics_.shape_probe_angular_speed_radps = motion.angular_speed_radps;
+    diagnostics_.shape_probe_speed_mps = motion.radius_m * motion.angular_speed_radps;
+    diagnostics_.shape_probe_yaw_radps = -probe_direction * motion.angular_speed_radps;
+    return scale;
+}
+
+FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const ArmorTarget& armor,
+                                        std::chrono::steady_clock::time_point now, float dt,
+                                        bool correct_oblique) {
+    const VisionTarget& active_target = target.valid ? target : last_target_;
+    // 重复时间戳仍更新位置，速度和积分共用有效的采样间隔。
+    const float interval = target.valid && dt > 0.0f && dt <= 0.5f ? dt : 0.0f;
+    const float lateral_error = active_target.x_m - config_.guide_ray_x * active_target.z_m;
+    const GuideFrame frame{active_target, armor, now, interval, lateral_error, target.valid,
+                           armor.single_bar_valid || close_tracking_, correct_oblique};
+    filterGuideMotion(frame);
+    const GuideAlignment alignment = evaluateGuideAlignment(frame);
+    FcCommand command = guideFeedback(frame, alignment);
+    const float vertical_feedback = command.vz;
+    float motion_scale;
+    if (frame.observed && (correct_oblique || armor.single_bar_valid ||
+                           shape_probe_.hasSingleBarDirection(now) || !alignment.satisfactory)) {
+        motion_scale = applyShapeProbe(frame, vertical_feedback, command);
     } else {
         shape_probe_.pause();
         // 相机主点与目标像素不同，接近时补偿目标水平射线对应的位置变化。
-        command.vy = clamp(lateral_correction + config_.guide_ray_x * command.vx,
+        command.vy = clamp(command.vy + config_.guide_ray_x * command.vx,
                            config_.max_lateral_speed_mps);
-        if (close_control) {
+        if (frame.close_control) {
             // 横移产生的径向分量由前后速度抵消，两个方向共同缩放保持运动方向。
             command.vx -= active_target.x_m * command.vy / active_target.z_m;
             const float limit = std::min(config_.max_forward_speed_mps, config_.front_observe_forward_speed_mps);
@@ -569,9 +649,9 @@ FcCommand FlightStateMachine::trackGuide(const VisionTarget& target, const Armor
             command.vx *= scale;
             command.vy *= scale;
         }
+        motion_scale = frame.motionScale(config_, command, vertical_feedback);
     }
     // 垂直速度不足时共同降低平移和 yaw，保持下移射线与圆周运动关系。
-    const float motion_scale = guideMotionScale(command);
     command.vx *= motion_scale;
     command.vy *= motion_scale;
     command.vyaw *= motion_scale;

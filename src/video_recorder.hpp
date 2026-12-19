@@ -2,7 +2,6 @@
 
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -42,9 +41,10 @@ private:
     bool failed_ = false;
     std::uint64_t encoded_frames_ = 0;
     std::uint64_t dropped_frames_ = 0;
+    // 提交期间保持帧池有效，编码线程只使用队列锁。
+    std::mutex submit_mutex_;
     mutable std::mutex mutex_;
     std::condition_variable condition_;
-    std::deque<cv::Mat> frames_;
     std::thread worker_;
     struct EncoderBuffer;
     EncoderBuffer* buffer_ = nullptr;

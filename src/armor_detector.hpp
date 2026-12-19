@@ -35,6 +35,10 @@ struct LightBar {
     float width = 0.0f;
     float angle = 0.0f;
     cv::RotatedRect rect;
+
+    bool hasReliableAxis() const {
+        return length >= 12.0f && width > 0.0f && length / width >= 2.0f;
+    }
 };
 
 struct ArmorResult {
@@ -59,15 +63,22 @@ bool armorQuadrilateralCenter(const std::vector<cv::Point2f>& corners, cv::Point
 ArmorResult detectArmor(const cv::Mat& image, const ArmorParams& params,
                         const ArmorResult* previous = nullptr);
 
+struct ArmorDetectionBuffers {
+    cv::Mat color_seed, high_red, dim_color, brightness, mask, labels;
+};
+
 class ArmorTracker {
 public:
     using Clock = std::chrono::steady_clock;
 
     ArmorResult detect(const cv::Mat& image, const ArmorParams& params,
                        Clock::time_point now, float max_gap_seconds);
+    ArmorResult detectHsv(const cv::Mat& hsv, const ArmorParams& params,
+                          Clock::time_point now, float max_gap_seconds);
     void reset();
 
 private:
+    ArmorDetectionBuffers buffers_;
     ArmorResult previous_;
     std::vector<cv::Point2f> filtered_corners_;
     Clock::time_point last_seen_{};

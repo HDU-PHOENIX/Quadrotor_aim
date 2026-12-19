@@ -97,11 +97,17 @@ void checkAxisRatioTrend() {
     observe(0.60f, 4);
     check(probe.direction() == 1, "下降尚未超过阈值时保持圆周方向");
     observe(0.58f, 4);
-    check(probe.direction() == -1, "累计下降超过阈值后在当前窗口结束时反转圆周方向");
+    check(probe.direction() == 1, "单个窗口显著下降时保持圆周方向");
+    observe(0.61f, 4);
+    observe(0.58f, 4);
+    check(probe.direction() == 1, "中间恢复的两个低轴比窗口不得触发反向");
+    observe(0.57f, 4);
+    check(probe.direction() == -1, "连续两个窗口下降超过阈值后反转圆周方向");
     observe(0.58f, 4);
     observe(0.59f, 4);
     check(probe.direction() == -1, "反向后轴比保持或改善时继续当前方向");
     observe(0.55f, 4);
+    observe(0.54f, 4);
     check(probe.direction() == 1, "反向后再次下降时再次反转圆周方向");
     const auto pause_time = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
         std::chrono::duration<double>(step++ * 0.0625));
@@ -142,23 +148,27 @@ void checkSingleBarDirectionHints() {
         probe.update(0.60f, time(frame * 0.05), true, -1);
     for (int frame = 13; frame <= 24; ++frame)
         probe.update(0.57f, time(frame * 0.05), true, -1);
-    check(probe.direction() == 1, "持续右灯条提示期间轴比明显下降仍然触发圆周反向");
+    check(probe.direction() == -1, "连续右灯条有效时轴比下降不改变遮挡方向");
     for (int frame = 25; frame <= 36; ++frame)
         probe.update(0.58f, time(frame * 0.05), true, -1);
-    check(probe.direction() == 1, "持续同侧灯条不能覆盖轴比反馈确认的反向结果");
+    check(probe.direction() == -1, "轴比恢复后继续按右灯条向右绕行");
     probe.update(0.58f, time(1.85), true, 0);
-    probe.update(0.58f, time(2.10), true, -1);
-    probe.update(0.58f, time(2.15), true, -1);
-    check(probe.direction() == 1, "观测中断后需要重新确认单灯条侧别");
-    probe.update(0.58f, time(2.20), true, -1);
-    check(probe.direction() == -1, "长时间中断后的连续单灯条可以重新提供方向");
-    probe.update(0.58f, time(2.25), true, 1);
-    probe.update(0.58f, time(2.30), true, -1);
-    probe.update(0.58f, time(2.35), true, 1);
-    probe.update(0.58f, time(2.40), true, 1);
-    check(probe.direction() == -1, "单帧换侧噪声和未完成确认的侧别不会改变方向");
-    probe.update(0.58f, time(2.45), true, 1);
-    check(probe.direction() == 1, "连续三帧相反侧别可以更新圆周方向");
+    probe.update(0.58f, time(2.10), true, 1);
+    probe.update(0.58f, time(2.15), true, 1);
+    check(probe.direction() == -1 && !probe.hasSingleBarDirection(time(2.15)),
+          "观测中断后需要重新确认单灯条侧别");
+    probe.update(0.58f, time(2.20), true, 1);
+    check(probe.direction() == 1, "长时间中断后的连续单灯条可以重新提供方向");
+    probe.update(0.58f, time(2.25), true, -1);
+    probe.update(0.58f, time(2.30), true, 1);
+    probe.update(0.58f, time(2.35), true, -1);
+    probe.update(0.58f, time(2.40), true, -1);
+    check(probe.direction() == 1, "单帧换侧噪声和未完成确认的侧别不会改变方向");
+    probe.update(0.58f, time(2.45), true, -1);
+    check(probe.direction() == -1, "连续三帧相反侧别可以更新圆周方向");
+    for (int frame = 1; frame <= 3; ++frame)
+        probe.update(0.50f, time(2.45 + frame * 0.05), true, 1, false);
+    check(probe.direction() == -1, "短暂双灯条长度差不能推翻刚确认的单灯条方向");
 
     AxisRatioProbe paused(0.125f, 0.02f, 0.20f);
     for (int frame = 0; frame < 6; ++frame)
@@ -185,6 +195,31 @@ void checkSingleBarDirectionHints() {
     missing.update(0.60f, time(4.25), true, -1);
     check(missing.direction() == -1, "中断后重新取得三帧观测才更新方向");
 
+    AxisRatioProbe alternating(0.125f, 0.02f, 0.20f);
+    for (int i = 0; i < 9; ++i) {
+        const bool single = i % 2 == 0;
+        const auto now = time(5.0 + i * 0.11);
+        alternating.update(0.7f, now, true, single ? -1 : 1, single);
+        check(alternating.direction() == (i < 4 ? 1 : -1) &&
+                  alternating.hasSingleBarDirection(now) == (i >= 4),
+              "相邻观测间隔 110 毫秒时，双灯条只保留同侧计数，第三次单灯条确认方向");
+    }
+    for (int i = 1; i <= 5; ++i) {
+        const bool single = i % 2 == 1;
+        const auto now = time(5.88 + i * 0.05);
+        alternating.update(0.7f, now, true, single ? 1 : 0, single);
+        check(alternating.direction() == (i < 5 ? -1 : 1),
+              "单双灯条交替时换侧也需要三次同侧观测");
+    }
+
+    AxisRatioProbe expired(0.125f, 0.02f, 0.20f);
+    expired.update(0.6f, time(7.0), true, -1);
+    expired.update(0.6f, time(7.1), true, -1);
+    for (int i = 1; i <= 4; ++i)
+        expired.update(0.6f, time(7.1 + i * 0.11), true, 0, false);
+    expired.update(0.6f, time(7.65), true, -1);
+    check(expired.direction() == 1, "持续双灯条不能无限延长未确认的单灯条记录");
+
     AxisRatioProbe large_drop(0.125f, 0.02f, 0.20f);
     int frame_index = 0;
     unsigned int direction_changes = 0;
@@ -199,14 +234,14 @@ void checkSingleBarDirectionHints() {
     check(large_drop.direction() == -1, "大幅轴比变化测试先确认右灯条圆周方向");
     direction_changes = 0;
     observe(0.45f, 20);
-    check(large_drop.direction() == 1 && direction_changes == 1,
-          "轴比大幅阶跃下降后只反向一次，连续同侧灯条与混合窗口均不导致反复切换");
+    check(large_drop.direction() == -1 && direction_changes == 0,
+          "轴比大幅阶跃下降时连续同侧灯条仍决定方向");
     observe(0.49f, 12);
-    check(large_drop.direction() == 1 && direction_changes == 1,
-          "新方向轴比改善后保持当前圆周方向");
     observe(0.43f, 20);
-    check(large_drop.direction() == -1 && direction_changes == 2,
-          "新方向建立完整轴比基准后再次恶化仍能触发一次反向");
+    check(large_drop.direction() == -1 && direction_changes == 0, "同侧灯条可见期间反复波动不引发反向");
+    for (int frame = 0; frame < 22; ++frame)
+        large_drop.update(frame < 11 ? 0.60f : 0.52f, time(10.0 + frame_index++ * 0.05), true);
+    check(large_drop.direction() == 1, "单灯条消失后重新建立基准，连续退化允许轴比反向");
 }
 
 void checkSingleBarFlightControl() {
@@ -260,11 +295,11 @@ void checkSingleBarFlightControl() {
         changing.update(fc, guide, time(1.0 + frame * 0.05), right);
     check(changing.diagnostics().shape_probe_direction == -1, "右灯条连续可见时建立向右圆周方向");
     guide.ellipse_axis_ratio = 0.57f;
-    FcCommand reversed;
+    FcCommand held;
     for (int frame = 13; frame <= 30; ++frame)
-        reversed = changing.update(fc, guide, time(1.0 + frame * 0.05), right);
-    check(changing.diagnostics().shape_probe_direction == 1 && reversed.vy > 0.0f && reversed.vyaw < 0.0f,
-          "引导灯轴比下降会实际反转横向速度及 yaw，持续单灯条不会反复覆盖");
+        held = changing.update(fc, guide, time(1.0 + frame * 0.05), right);
+    check(changing.diagnostics().shape_probe_direction == -1 && held.vy < 0.0f && held.vyaw > 0.0f,
+          "引导灯轴比下降期间横向速度和 yaw 保持右灯条确定的绕行方向");
 
     ArmorTarget ambiguous = right;
     ambiguous.single_bar_left_ray_x = -0.01f;
@@ -274,7 +309,13 @@ void checkSingleBarFlightControl() {
     for (int frame = 1; frame <= 8; ++frame)
         uncertain.update(fc, guide, time(3.0 + frame * 0.05), ambiguous);
     check(uncertain.diagnostics().shape_probe_direction == 1,
-          "灯条跨过引导灯射线或位于容差区域时不提供圆周方向");
+          "灯条中点位于引导灯容差区域时不提供圆周方向");
+    ArmorTarget inclined = ambiguous;
+    inclined.single_bar_right_ray_x = 0.16f;
+    for (int frame = 9; frame <= 11; ++frame)
+        uncertain.update(fc, guide, time(3.0 + frame * 0.05), inclined);
+    check(uncertain.diagnostics().shape_probe_direction == -1,
+          "倾斜右灯条一端跨过引导灯时仍按其横向中点判断方向");
 
     auto saturated_config = config;
     saturated_config.shape_probe_angular_speed_radps = 0.0f;
@@ -286,6 +327,21 @@ void checkSingleBarFlightControl() {
           "没有有效圆周角速度时不采用单灯条方向提示");
 
     ArmorTarget full{true, 0.0f, -20.0f, 0.0f, -0.10f, 0.02f};
+    FlightStateMachine pending(config);
+    pending.update(fc, guide, time(4.50));
+    pending.update(fc, guide, time(4.55), right);
+    pending.update(fc, guide, time(4.60), full);
+    pending.update(fc, guide, time(4.65), right);
+    for (bool missing_guide : {false, true}) {
+        auto interrupted = pending;
+        auto interrupted_frame = full;
+        interrupted_frame.partial = !missing_guide;
+        interrupted.update(fc, missing_guide ? VisionTarget{} : guide, time(4.70), interrupted_frame);
+        const auto command = interrupted.update(fc, guide, time(4.75), right);
+        check(!interrupted.diagnostics().shape_probe_active && command.vy == 0.0f &&
+                  !interrupted.passageCommitted(),
+              "引导灯丢失或框口残缺时清除尚未完成的单灯条确认");
+    }
     full.single_bar_valid = true;
     full.single_bar_left_ray_x = right.single_bar_left_ray_x;
     full.single_bar_right_ray_x = right.single_bar_right_ray_x;
@@ -315,16 +371,21 @@ void checkSingleBarFlightControl() {
     guide.ellipse_axis_ratio = 0.60f;
     auto recovered = recovery.update(fc, guide, time(7.10), right);
     check(recovery.state() == FlightState::ArmorAlign && !recovery.diagnostics().shape_probe_active &&
-              recovered.vx == 0.0f && recovered.vy == 0.0f && recovered.vz == 0.0f && recovered.vyaw == 0.0f,
-          "完整框口丢失一帧时暂停修正");
+              recovered.vx == 0.0f && recovered.vy == 0.0f && !recovery.diagnostics().armor.complete,
+          "完整框口变为右灯条时开始确认方向，不按默认方向左移");
     recovered = recovery.update(fc, guide, time(7.15), right);
-    check(recovery.diagnostics().shape_probe_active && recovered.vy * recovered.vyaw < 0.0f,
-          "第二帧仍然缺少完整框口时恢复引导灯圆周修正");
-    recovery.update(fc, guide, time(7.20), right);
-    recovered = recovery.update(fc, guide, time(7.25), right);
+    check(!recovery.diagnostics().shape_probe_active && recovered.vy == 0.0f,
+          "右灯条第二帧仍在确认期间，不能向左绕行");
+    recovered = recovery.update(fc, guide, time(7.20), right);
     check(recovery.state() == FlightState::ArmorAlign && recovery.diagnostics().shape_probe_active &&
               recovery.diagnostics().shape_probe_direction == -1 && recovered.vy < 0.0f && recovered.vyaw > 0.0f,
           "Armor 调整期间失去配对后，单灯条参与引导灯圆周恢复控制");
+    recovery.update(fc, {}, time(7.25), right);
+    guide.ellipse_axis_ratio = 1.0f;
+    recovered = recovery.update(fc, guide, time(7.30), full);
+    check(recovery.diagnostics().shape_probe_active && recovered.vy < 0.0f && recovered.vyaw > 0.0f &&
+              !recovery.diagnostics().armor.complete,
+          "一帧遮挡后重获完整框口仍延续已确认的右绕方向，等待正面稳定");
 
     FlightStateMachine no_guide(config);
     no_guide.update(fc, {}, time(8.0));
@@ -377,6 +438,7 @@ void checkSingleBarImageControl() {
                     guide_color, cv::FILLED);
         cv::rectangle(image, cv::Point(bar_x - 3, 60), cv::Point(bar_x + 3, 112),
                       bar_color, cv::FILLED);
+        const cv::Mat single_image = image.clone();
         ArmorTracker tracker;
         FlightStateMachine machine(config.flight);
         for (int frame = 0; frame <= 4; ++frame) {
@@ -415,7 +477,94 @@ void checkSingleBarImageControl() {
                       std::abs(angular_translation - direction * diagnostics.shape_probe_angular_speed_radps) < 1e-6,
                   "左右遮挡决定圆周方向，首次恢复双灯条时仍保持同方向切向速度");
         }
+
+        struct Sampling { double dt; int spacing; };
+        for (auto [dt, spacing] : {Sampling{0.05, 2}, Sampling{0.10, 2}, Sampling{0.11, 2},
+                                   Sampling{0.10, 3}}) {
+            FlightVision vision(config, image.size());
+            FlightStateMachine alternating(config.flight);
+            const int direction = bar_x < 160 ? 1 : -1;
+            for (int frame = 0; frame <= 12; ++frame) {
+                const bool single = frame % spacing == 1;
+                const auto now = time(4.0 + dt * frame);
+                const auto result = vision.observe(single ? single_image : image, alternating, now);
+                const auto command = alternating.update(fc, result.guide, now, result.armor_target);
+                if (frame == 0) continue;
+                check(result.guide.valid && (single ? result.armor_target.single_bar_valid
+                                                   : result.armor_target.valid && !result.armor_target.partial),
+                      "从首次单灯条开始，正式检测器交替检出单灯条和完整框口");
+                check(!alternating.passageCommitted() && !alternating.diagnostics().armor.complete &&
+                          (frame == 1 || alternating.state() == FlightState::ArmorAlign),
+                      "交替检测不能代替连续正面与中心确认");
+                if (!single) check(command.vz < 0.0f, "短暂出现完整框口时仍由框中心控制高度");
+                if (frame < 1 + 2 * spacing && direction < 0) {
+                    check(command.vx == 0.0f && command.vy == 0.0f && !alternating.diagnostics().shape_probe_active,
+                          "方向待确认时，双灯条过渡帧也不能触发反向平移");
+                    continue;
+                }
+                check(alternating.diagnostics().shape_probe_active &&
+                          alternating.diagnostics().shape_probe_direction == direction &&
+                          command.vy * direction > 0.0f && command.vyaw * direction < 0.0f,
+                      "同侧单灯条累计三次后，单双灯条交替时横移和偏航持续回正");
+            }
+        }
     }
+
+    config.flight.target_loss_hold_seconds = 0.50f;
+    config.flight.armor.loss_timeout_seconds = 1.0f;
+    for (bool align : {false, true}) {
+        for (int x : {100, 220}) {
+            cv::Mat full = cv::Mat::zeros(180, 320, CV_8UC3);
+            cv::circle(full, {x, 140}, 14, guide_color, cv::FILLED);
+            cv::Mat partial = full.clone();
+            partial.colRange(0, x + 5).setTo(cv::Scalar::all(0));
+            cv::rectangle(partial, {217, 60}, {223, 112}, bar_color, cv::FILLED);
+            if (align) {
+                for (int bar_x : {100, 220})
+                    cv::rectangle(full, {bar_x - 3, 60}, {bar_x + 3, 112}, bar_color, cv::FILLED);
+            }
+            FlightStateMachine machine(config.flight);
+            FlightVision vision(config, full.size());
+            const auto observe = [&](const cv::Mat& image, double seconds) {
+                const auto now = time(seconds);
+                const auto frame = vision.observe(image, machine, now);
+                return machine.update(fc, frame.guide, now, frame.armor_target);
+            };
+            observe(full, 1.0);
+            observe(full, 1.05);
+            check(machine.state() == (align ? FlightState::ArmorAlign : FlightState::Track),
+                  "完整灯与双灯条检测驱动状态切换");
+            const auto frame = vision.observe(partial, machine, time(1.10));
+            check(!frame.light.found && !frame.guide.valid && frame.armor_target.single_bar_valid,
+                  "引导灯形状无效时保留独立的单灯条观测");
+            auto missing = machine;
+            const auto expected = missing.update(fc, {}, time(1.10), frame.armor_target);
+            const auto command = machine.update(fc, frame.guide, time(1.10), frame.armor_target);
+            check(command.vyaw == expected.vyaw && command.vx == expected.vx &&
+                      command.vy == expected.vy && command.vz == expected.vz &&
+                      !machine.diagnostics().shape_probe_active && !machine.diagnostics().armor.complete,
+                  "不合格的绿色轮廓与普通丢灯产生相同的控制指令");
+            if (align)
+                check(command.vx == 0.0f && command.vy == 0.0f && command.vz == 0.0f && command.vyaw == 0.0f,
+                      "居中阶段同时丢失引导灯和框口时所有速度归零");
+            observe(partial, 1.60);
+            check(machine.state() == (align ? FlightState::ArmorAlign : FlightState::Search),
+                  "无效轮廓不会延长跟踪时间");
+            if (align) {
+                observe(partial, 2.10);
+                check(machine.state() == FlightState::Land, "单灯条不会延长双重丢失保护时间");
+            }
+        }
+    }
+
+    FlightStateMachine immediate_loss(config.flight);
+    const VisionTarget guide{true, 0.10f, 0.0f, 1.0f, 0.80f};
+    immediate_loss.update(fc, guide, time(3.0));
+    const auto waiting = immediate_loss.update(fc, {}, time(3.10));
+    check(immediate_loss.state() == FlightState::Track && waiting.vx == 0.0f && waiting.vy == 0.0f &&
+              waiting.vz == 0.0f && waiting.vyaw == 0.0f, "刚进入跟踪即丢灯时等待新的有效位置");
+    immediate_loss.update(fc, {}, time(3.55));
+    check(immediate_loss.state() == FlightState::Search, "首次跟踪等待超时后恢复搜索");
 }
 
 void checkConfigurationBoundaries() {
@@ -456,6 +605,8 @@ void checkConfigurationBoundaries() {
     immediate.update(0.8f, time(1.05), true);
     immediate.update(0.7f, time(1.10), true);
     immediate.update(0.7f, time(1.15), true);
+    immediate.update(0.7f, time(1.20), true);
+    immediate.update(0.7f, time(1.25), true);
     check(immediate.direction() == -1, "零观察间隔和零退化阈值仍可通过真实观测反转方向");
 }
 

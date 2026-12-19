@@ -1,6 +1,7 @@
 #include "state_machine.hpp"
 #include "camera_intrinsics.hpp"
 
+#include <opencv2/imgproc.hpp>
 #if CV_VERSION_MAJOR >= 5
 #include <opencv2/geometry.hpp>
 #else
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -18,6 +20,10 @@ namespace {
 using flight_detail::kSingleBarConfirmations;
 using flight_detail::nonnegative;
 using flight_detail::positive;
+
+double motionSpeed(double vx, double vy, double vz) {
+    return std::hypot(std::hypot(vx, vy), vz);
+}
 
 bool readNumber(const cv::FileStorage& file, const char* key, float& value) {
     const cv::FileNode node = file[key];
@@ -188,6 +194,31 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
     return true;
 }
 
+FlightVision::FlightVision(const RuntimeConfig& config, cv::Size image_size)
+    : config_(config), image_size_(image_size),
+      projection_(image_size, config.camera_matrix, config.dist_coeffs, config.armor_target_y_offset_ratio) {}
+
+FrameObservation FlightVision::observe(const cv::Mat& frame, const FlightStateMachine& machine,
+                                      std::chrono::steady_clock::time_point observed_at) {
+    CV_Assert(frame.size() == image_size_ && frame.type() == CV_8UC3);
+    FrameObservation result;
+    const bool need_armor = machine.needsArmorObservation();
+    if (need_armor) cv::cvtColor(frame, hsv_, cv::COLOR_BGR2HSV);
+    if (machine.needsGuideObservation()) {
+        // 单独跟踪引导灯时仅转换搜索区域，双检测时从全图 HSV 截取相同区域。
+        result.light = need_armor
+            ? light_.detectHsv(hsv_, config_.light, config_.light_diameter_m, config_.focal_x_px)
+            : light_.detect(frame, config_.light, config_.light_diameter_m, config_.focal_x_px);
+        result.guide = makeVisionTarget(result.light, config_);
+    }
+    if (need_armor) {
+        result.armor = armor_.detectHsv(hsv_, config_.armor, observed_at,
+                                        config_.flight.armor.max_sample_gap_seconds);
+        result.armor_target = projection_.makeTarget(result.armor, machine.state() != FlightState::FlyForward);
+    }
+    return result;
+}
+
 ArmorAimConfig StateMachineConfig::armorAimConfig() const {
     ArmorAimConfig result = armor;
     result.max_vertical_speed_mps = max_vertical_speed_mps;
@@ -203,6 +234,16 @@ FlightStateMachine::FlightStateMachine(StateMachineConfig config)
         !nonnegative(config.advance_duration_seconds) ||
         !nonnegative(config.retreat_distance_m) || !nonnegative(config.armor_pass_area_ratio))
         throw std::invalid_argument("前飞或后退参数无效");
+    configured_motion_speed_mps_ = motionSpeed(config.advance_speed_mps, config.max_lateral_speed_mps,
+                                               config.max_vertical_speed_mps);
+    // 小距离任务使用相同比例的容差，超时同时计入匀速行程和比例减速时间。
+    retreat_tolerance_m_ = std::min(config.distance_tolerance_m, config.retreat_distance_m * 0.10f);
+    retreat_timeout_seconds_ = std::numeric_limits<double>::infinity();
+    if (config.advance_speed_mps > 0.0f && config.retreat_distance_m > 0.0f && retreat_tolerance_m_ != 0.0f) {
+        retreat_timeout_seconds_ = std::max(5.0, 2.0 * (config.retreat_distance_m /
+            config.advance_speed_mps + std::log(config.retreat_distance_m / retreat_tolerance_m_) /
+            StateMachineConfig::kTrackPositionGain));
+    }
     reset();
 }
 
@@ -305,7 +346,8 @@ FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTar
     using Time = std::chrono::steady_clock::time_point;
     const auto gap = std::chrono::duration<double>(config_.armor.max_sample_gap_seconds);
     const bool had_pair = last_pair_at_ != Time{} && now >= last_pair_at_ && now - last_pair_at_ <= gap;
-    const bool orbiting = correcting_oblique_ && now >= last_target_seen_ && now - last_target_seen_ <= gap;
+    const bool orbiting = (correcting_oblique_ && now >= last_target_seen_ && now - last_target_seen_ <= gap) ||
+                          shape_probe_.hasSingleBarDirection(now);
     if (!had_pair || !armor.valid || armor.partial || !guide.valid) pair_front_since_ = {};
     const auto stableAt = [&](Time time) {
         return pair_front_since_ != Time{} &&
@@ -320,7 +362,7 @@ FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTar
         return zeroCommand();
     }
     if (!armor.valid) {
-        if (!guide.valid || (had_pair && !orbiting)) {
+        if (!guide.valid || (had_pair && !orbiting && !armor.single_bar_valid)) {
             resetTrackingHistory(false);
             return zeroCommand();
         }
@@ -340,9 +382,9 @@ FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTar
     if (!front) pair_front_since_ = {};
     if (front && guide.valid && !armor.partial && pair_front_since_ == Time{}) pair_front_since_ = now;
     const bool confirmed = stableAt(now);
-    // 已经在绕行时保留方向和轴比窗口，偶然出现的完整框口仅接管高度。
+    // 完整框口短暂出现时保留绕行方向或尚未完成的单灯条确认，框中心接管高度。
     if (guide.valid && !armor.partial && !confirmed && threshold > 0.0f &&
-        (orbiting || (!front && diagnostics_.armor.complete))) {
+        (orbiting || shape_probe_.singleBarHint(now) != 0 || (!front && diagnostics_.armor.complete))) {
         diagnostics_.armor.complete = false;
         FcCommand tracking = updateTracking(guide, armor, now, true);
         diagnostics_.front_alignment_complete = false;
@@ -350,7 +392,7 @@ FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTar
         tracking.vz = clamp(command.vz - depth_rate * armor.center_ray.y, config_.max_vertical_speed_mps);
         return tracking;
     }
-    if (orbiting) {
+    if (correcting_oblique_ && orbiting) {
         // 停止绕行后重新采集居中观测，避免使用绕行期间积累的稳定帧直接进入前飞。
         armor_aiming_.reset(now);
         diagnostics_.armor.complete = false;
@@ -370,39 +412,28 @@ FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTar
     return updateMotion(fc, now, armor);
 }
 
-FcCommand FlightStateMachine::updateMotion(const FcState& fc,
-                                          std::chrono::steady_clock::time_point now,
-                                          const ArmorTarget& armor) {
+bool FlightStateMachine::updateMotionPosition(const FcState& fc, std::chrono::steady_clock::time_point now) {
     if (!fc.local_position_valid || !fc.heading_valid ||
         !std::isfinite(fc.local_x_m) || !std::isfinite(fc.local_y_m) ||
         !std::isfinite(fc.local_z_m) || !std::isfinite(fc.heading_rad) ||
         !std::isfinite(fc.local_vx_mps) || !std::isfinite(fc.local_vy_mps) ||
         !std::isfinite(fc.local_vz_mps) || now < state_started_ ||
-        (motion_last_update_ != std::chrono::steady_clock::time_point{} && now < motion_last_update_)) {
-        changeState(FlightState::Failsafe, now);
-        return zeroCommand();
-    }
-    const auto previous_update = motion_last_update_;
+        (motion_last_update_ != std::chrono::steady_clock::time_point{} && now < motion_last_update_))
+        return false;
     motion_last_update_ = now;
     const float position_change = std::hypot(
         std::hypot(fc.local_x_m - motion_last_x_m_, fc.local_y_m - motion_last_y_m_),
         fc.local_z_m - motion_last_z_m_);
-    const double measured_speed = std::hypot(std::hypot(static_cast<double>(fc.local_vx_mps),
-        static_cast<double>(fc.local_vy_mps)), static_cast<double>(fc.local_vz_mps));
+    const double measured_speed = motionSpeed(fc.local_vx_mps, fc.local_vy_mps, fc.local_vz_mps);
     if (motion_last_position_at_ != std::chrono::steady_clock::time_point{} && position_change > 0.0f) {
         const float dt = std::chrono::duration<float>(now - motion_last_position_at_).count();
         const float bounded_dt = std::min(dt, config_.armor.max_sample_gap_seconds);
-        const double configured_speed = std::hypot(std::hypot(
-            static_cast<double>(config_.advance_speed_mps), static_cast<double>(config_.max_lateral_speed_mps)),
-            static_cast<double>(config_.max_vertical_speed_mps));
         // 前飞速度改变时保留实测余速，正常减速位移不作为定位跳变。
-        const double speed_bound = std::max({configured_speed, measured_speed, motion_last_speed_mps_});
+        const double speed_bound = std::max({configured_motion_speed_mps_, measured_speed, motion_last_speed_mps_});
         // 给位置噪声和响应延迟保留余量，拒绝估计器坐标跳变造成的虚假位移。
         if (dt <= 0.0f || position_change > 2.0f * speed_bound * bounded_dt +
-                                                   2.0f * config_.distance_tolerance_m) {
-            changeState(FlightState::Failsafe, now);
-            return zeroCommand();
-        }
+                                                   2.0f * config_.distance_tolerance_m)
+            return false;
     }
     if (motion_last_position_at_ == std::chrono::steady_clock::time_point{} || position_change > 0.0f) {
         motion_last_x_m_ = fc.local_x_m;
@@ -411,10 +442,21 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
         motion_last_speed_mps_ = measured_speed;
         motion_last_position_at_ = now;
     }
+    return true;
+}
+
+FcCommand FlightStateMachine::updateMotion(const FcState& fc,
+                                          std::chrono::steady_clock::time_point now,
+                                          const ArmorTarget& armor) {
+    const auto previous_update = motion_last_update_;
+    if (!updateMotionPosition(fc, now)) {
+        changeState(FlightState::Failsafe, now);
+        return zeroCommand();
+    }
     float elapsed = std::chrono::duration<float>(now - state_started_).count();
     FcCommand visual_command;
     bool use_visual = false;
-    float speed = config_.advance_speed_mps;
+    bool begin_retreat = false;
     if (state_ == FlightState::FlyForward && !passage_visual_finished_) {
         // 进入前飞后不再退回对齐状态，丢失目标时按最后参考方向继续穿越。
         passage_visual_finished_ = forward_handoff_complete_ &&
@@ -441,17 +483,14 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
             armor_aiming_.trackCenter({}, now);
             if (passage_last_visible_ == previous_update) captureMotionReference(fc);
         }
-        // 面积未达标时，以 advance_timeout_seconds 为前飞总时长兜底，到时直接后退。
-        if (!forward_handoff_complete_ && elapsed >= config_.advance_timeout_seconds) {
-            use_visual = false;
-            retreat_origin_x_m_ = fc.local_x_m;
-            retreat_origin_y_m_ = fc.local_y_m;
-            changeState(FlightState::FlyBackward, now);
-            elapsed = 0.0f;
-        }
+        // 先处理本帧面积确认，仅在尚未确认时检查前飞总时长。
+        begin_retreat = !forward_handoff_complete_ && elapsed >= config_.advance_timeout_seconds;
     }
-    if (state_ == FlightState::FlyForward && forward_handoff_complete_ &&
-        std::chrono::duration<float>(now - passage_started_).count() >= config_.advance_duration_seconds) {
+    if (state_ == FlightState::FlyForward && forward_handoff_complete_) {
+        const float passage_elapsed = std::chrono::duration<float>(now - passage_started_).count();
+        begin_retreat = passage_elapsed >= config_.advance_duration_seconds;
+    }
+    if (begin_retreat) {
         // 到时当帧使用后退控制，框口仍在画面中时也停止视觉修正。
         use_visual = false;
         retreat_origin_x_m_ = fc.local_x_m;
@@ -460,6 +499,9 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
         elapsed = 0.0f;
     }
     diagnostics_.motion_elapsed_seconds = elapsed;
+    if (use_visual) return flyWithVision(fc, armor, visual_command);
+
+    float speed = config_.advance_speed_mps;
     const cv::Point2f heading{std::cos(motion_heading_rad_), std::sin(motion_heading_rad_)};
     if (state_ == FlightState::FlyBackward) {
         const float travelled = -((fc.local_x_m - retreat_origin_x_m_) * heading.x +
@@ -467,25 +509,18 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
         const float remaining = config_.retreat_distance_m - travelled;
         diagnostics_.retreat_travelled_m = travelled;
         diagnostics_.retreat_remaining_m = std::max(0.0f, remaining);
-        // 小距离任务使用相同比例的容差，避免直接跳过整个后退过程。
-        const float tolerance = std::min(config_.distance_tolerance_m,
-                                          config_.retreat_distance_m * 0.10f);
-        if (remaining <= tolerance || speed == 0.0f) {
+        if (remaining <= retreat_tolerance_m_ || speed == 0.0f) {
             changeState(FlightState::Land, now);
             return zeroCommand();
         }
-        // 超时同时计入匀速行程与比例减速时间，适用于不同速度和距离。
-        const double timeout = std::max(5.0, 2.0 * (config_.retreat_distance_m /
-            speed + std::log(config_.retreat_distance_m / tolerance) /
-            StateMachineConfig::kTrackPositionGain));
-        diagnostics_.retreat_timed_out = elapsed >= timeout;
+        diagnostics_.retreat_timed_out = elapsed >= retreat_timeout_seconds_;
         if (diagnostics_.retreat_timed_out) {
             changeState(FlightState::Land, now);
             return zeroCommand();
         }
         speed = -std::min(speed, StateMachineConfig::kTrackPositionGain * remaining);
     }
-    return moveAlongHeading(fc, armor, heading, speed, use_visual ? &visual_command : nullptr);
+    return moveAlongHeading(fc, heading, speed);
 }
 
 FcCommand FlightStateMachine::updateTracking(const VisionTarget& target, const ArmorTarget& armor,
@@ -498,10 +533,13 @@ FcCommand FlightStateMachine::updateTracking(const VisionTarget& target, const A
         shape_probe_.pause();
         front_stable_started_ = {};
         const auto hold_duration = std::chrono::duration<double>(config_.target_loss_hold_seconds);
-        if (last_target_seen_ == std::chrono::steady_clock::time_point{} || elapsed > hold_duration) {
+        // 起飞后直接进入 TRACK 时，首次跟踪尚未保存位置，只保留等待时间。
+        const auto last_seen = last_target_.valid ? last_target_seen_ : state_started_;
+        if (now - last_seen > hold_duration) {
             changeState(FlightState::Search, now);
             return zeroCommand();
         }
+        if (!last_target_.valid) return zeroCommand();
     } else if (last_target_seen_ == std::chrono::steady_clock::time_point{} ||
                dt > config_.armor.max_sample_gap_seconds || dt < 0.0f) {
         resetTrackingHistory(false);

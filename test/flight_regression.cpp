@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 #include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
 #include <chrono>
 #include <cmath>
 #include <iostream>
@@ -137,6 +138,8 @@ void checkPassageLateralControl() {
             auto config = runtime.flight;
             config.target_distance_m = distance;
             config.advance_speed_mps = 0.60f;
+            // 速度反馈测试在第 0.30 到 0.90 秒连续采集七帧，期间需要保持前飞。
+            config.advance_timeout_seconds = 2.0f;
             config.armor.center_tolerance_px = 5.0f;
             config.armor.response_seconds = 0.20f;
             FcState fc;
@@ -245,7 +248,34 @@ void checkPassageLateralControl() {
     std::cout << "通过：穿框独立横移反馈、左右方向、速度上限和其他控制通道\n";
 }
 
+void checkGuideContourAndRoi() {
+    LightDetectorParams params;
+    params.max_aspect_ratio_diff = 0.55f;
+    const cv::Scalar green(0, 255, 0);
+    cv::Mat full = cv::Mat::zeros(180, 320, CV_8UC3);
+    cv::circle(full, {100, 90}, 14, green, cv::FILLED);
+    cv::Mat visible = full.clone();
+    visible.colRange(0, 105).setTo(cv::Scalar::all(0));
+    cv::Mat hsv;
+    cv::cvtColor(visible, hsv, cv::COLOR_BGR2HSV);
+    LightTracker tracker;
+    const LightResult complete = tracker.detect(full, params, 0.055f, 300.f);
+    check(complete.found && complete.estimated_distance > 0.f && !tracker.lastRoi().empty(),
+          "有效引导灯提供测距并建立搜索区域");
+    const cv::Rect original_roi = tracker.lastRoi();
+    for (int miss = 1; miss <= 3; ++miss) {
+        const auto current = miss == 2 ? tracker.detect(visible, params, 0.055f, 300.f)
+                                       : tracker.detectHsv(hsv, params, 0.055f, 300.f);
+        check(!current.found && current.estimated_distance < 0.f && current.center == cv::Point2f{},
+              "未通过形状检查的绿色轮廓不提供位置和距离");
+        check(miss < 3 ? tracker.lastRoi() == original_roi : tracker.lastRoi().empty(),
+              "连续三次丢失引导灯后恢复全图搜索");
+    }
+    check(tracker.detect(full, params, 0.055f, 300.f).found, "恢复有效引导灯检测");
+}
+
 int main() {
+    checkGuideContourAndRoi();
     checkHeightSpeedControl();
     checkPassageLateralControl();
     cv::FileStorage fly("config/fly_config.yaml", cv::FileStorage::READ);

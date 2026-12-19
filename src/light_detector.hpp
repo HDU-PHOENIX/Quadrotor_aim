@@ -47,12 +47,18 @@ public:
                        const LightDetectorParams& params,
                        float physical_diameter_m = 0.055f,
                        float camera_focal_px = 0.0f);
+    LightResult detectHsv(const cv::Mat& hsv, const LightDetectorParams& params,
+                          float physical_diameter_m, float camera_focal_px);
     void reset();
     cv::Rect lastRoi() const { return roi_; }
 
 private:
+    LightResult track(const cv::Mat& image, const LightDetectorParams& params,
+                      float physical_diameter_m, float camera_focal_px, bool input_hsv);
     void updateRoi(const LightResult& result, const cv::Size& image_size);
 
+    cv::Mat mask_;
     cv::Rect roi_{};
     int lost_frames_ = 0;
+    cv::Size last_image_size_{};
 };

@@ -1,10 +1,10 @@
 #include "video_recorder.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iostream>
-#include <utility>
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -22,6 +22,15 @@ constexpr CVI_U32 kGop = 20;
 }
 
 struct VideoRecorder::EncoderBuffer {
+    EncoderBuffer(int width, int height) {
+        for (auto& image : images) image.create(height, width, CV_8UC3);
+    }
+
+    // 队首出队后仍由编码线程独占，额外保留一帧避免环绕时覆盖。
+    std::array<cv::Mat, kQueueCapacity + 1> images;
+    std::size_t first = 0;
+    std::size_t queued = 0;
+    cv::Mat i420;
     VIDEO_FRAME_INFO_S frame{};
     VB_BLK block = VB_INVALID_HANDLE;
     std::ofstream output;
@@ -34,6 +43,7 @@ VideoRecorder::~VideoRecorder() {
 }
 
 bool VideoRecorder::start(const std::string& path, int width, int height, int fps) {
+    std::lock_guard<std::mutex> submit_lock(submit_mutex_);
     if (running_ || width <= 0 || height <= 0 || fps <= 0 ||
         (width & 1) != 0 || (height & 1) != 0) {
         return false;
@@ -43,7 +53,7 @@ bool VideoRecorder::start(const std::string& path, int width, int height, int fp
     width_ = width;
     height_ = height;
     fps_ = fps;
-    buffer_ = new EncoderBuffer{};
+    buffer_ = new EncoderBuffer(width, height);
     buffer_->output.open(path_, std::ios::binary | std::ios::trunc);
     if (!buffer_->output.is_open()) {
         std::cerr << "[内录] 无法创建文件：" << path_ << '\n';
@@ -56,6 +66,13 @@ bool VideoRecorder::start(const std::string& path, int width, int height, int fp
         return false;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = false;
+        failed_ = false;
+        encoded_frames_ = 0;
+        dropped_frames_ = 0;
+    }
     running_ = true;
     worker_ = std::thread(&VideoRecorder::encodeLoop, this);
     std::cout << "[内录] Nano H.264 硬件编码已启用，文件=" << path_
@@ -65,22 +82,34 @@ bool VideoRecorder::start(const std::string& path, int width, int height, int fp
 }
 
 bool VideoRecorder::submit(const cv::Mat& annotated_bgr) {
+    std::lock_guard<std::mutex> submit_lock(submit_mutex_);
     if (!running_ || annotated_bgr.empty() || annotated_bgr.cols != width_ ||
         annotated_bgr.rows != height_ || annotated_bgr.type() != CV_8UC3) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     if (stopping_ || failed_) return false;
-    if (frames_.size() >= kQueueCapacity) {
+    if (buffer_->queued >= kQueueCapacity) {
         ++dropped_frames_;
         return false;
     }
-    frames_.push_back(annotated_bgr.clone());
+    // 出队时队首前移且排队数量减少，复制期间队尾位置保持不变。
+    const auto next = (buffer_->first + buffer_->queued) % buffer_->images.size();
+    lock.unlock();
+    annotated_bgr.copyTo(buffer_->images[next]);
+    lock.lock();
+    if (failed_) {
+        ++dropped_frames_;
+        return false;
+    }
+    ++buffer_->queued;
+    lock.unlock();
     condition_.notify_one();
     return true;
 }
 
 void VideoRecorder::close() {
+    std::lock_guard<std::mutex> submit_lock(submit_mutex_);
     if (!running_ && worker_.joinable() == false) return;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -103,10 +132,12 @@ void VideoRecorder::close() {
 }
 
 std::uint64_t VideoRecorder::encodedFrames() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     return encoded_frames_;
 }
 
 std::uint64_t VideoRecorder::droppedFrames() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     return dropped_frames_;
 }
 
@@ -216,10 +247,9 @@ void VideoRecorder::releaseEncoder() {
 }
 
 bool VideoRecorder::encodeFrame(const cv::Mat& bgr) {
-    cv::Mat i420;
-    cv::cvtColor(bgr, i420, cv::COLOR_BGR2YUV_I420);
+    cv::cvtColor(bgr, buffer_->i420, cv::COLOR_BGR2YUV_I420);
     VIDEO_FRAME_S& frame = buffer_->frame.stVFrame;
-    const CVI_U8* source = i420.ptr<CVI_U8>();
+    const CVI_U8* source = buffer_->i420.ptr<CVI_U8>();
     for (int row = 0; row < height_; ++row) {
         std::memcpy(frame.pu8VirAddr[0] + static_cast<std::size_t>(row) * frame.u32Stride[0],
                     source + static_cast<std::size_t>(row) * width_, width_);
@@ -289,22 +319,22 @@ bool VideoRecorder::encodeFrame(const cv::Mat& bgr) {
 
 void VideoRecorder::encodeLoop() {
     for (;;) {
-        cv::Mat frame;
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            condition_.wait(lock, [this] { return stopping_ || !frames_.empty(); });
-            if (frames_.empty() && stopping_) break;
-            frame = std::move(frames_.front());
-            frames_.pop_front();
-        }
-        if (!encodeFrame(frame)) {
-            std::lock_guard<std::mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
+        condition_.wait(lock, [this] { return stopping_ || buffer_->queued != 0; });
+        if (buffer_->queued == 0) break;
+        const cv::Mat& frame = buffer_->images[buffer_->first];
+        buffer_->first = (buffer_->first + 1) % buffer_->images.size();
+        --buffer_->queued;
+        lock.unlock();
+        const bool encoded = encodeFrame(frame);
+        lock.lock();
+        if (!encoded) {
             failed_ = true;
-            dropped_frames_ += frames_.size();
-            frames_.clear();
+            dropped_frames_ += buffer_->queued;
+            buffer_->queued = 0;
             stopping_ = true;
-        } else {
-            ++encoded_frames_;
+            break;
         }
+        ++encoded_frames_;
     }
 }

@@ -66,6 +66,21 @@ ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
                            float armor_target_y_offset_ratio = 0.0f,
                            bool evaluate_front = true);
 
+// 相机标定、图像尺寸及目标偏移量固定时，跨帧复用目标点的视线角。
+class ArmorProjection {
+public:
+    ArmorProjection(cv::Size image_size, const cv::Mat& camera_matrix,
+                    const cv::Mat& dist_coeffs = {}, float armor_target_y_offset_ratio = 0.0f);
+    ArmorTarget makeTarget(const ArmorResult& result, bool evaluate_front = true) const;
+
+private:
+    cv::Size image_size_;
+    cv::Mat camera_matrix_;
+    cv::Mat dist_coeffs_;
+    cv::Point2f target_pixel_;
+    cv::Point2f target_angles_;
+};
+
 // 通过中心位置与移动速度控制 yaw 和高度，短窗口确认后完成。
 class ArmorAiming {
 public:

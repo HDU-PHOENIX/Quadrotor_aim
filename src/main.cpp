@@ -47,7 +47,7 @@ bool waitForPreflight(Communicate& fc, int seconds, int timeout_ms) {
     return false;
 }
 
-void drawRecordingFrame(cv::Mat& annotated,
+void drawRecordingFrame(cv::Mat& annotated, cv::Mat& overlay,
                         const LightResult& light,
                         const ArmorResult& armor,
                         const VisionTarget& target,
@@ -129,7 +129,8 @@ void drawRecordingFrame(cv::Mat& annotated,
     constexpr int panel_height = 54;
     constexpr int line_height = 12;
     cv::Mat panel = annotated.rowRange(std::max(0, annotated.rows - panel_height), annotated.rows);
-    cv::Mat overlay = cv::Mat::zeros(panel.size(), panel.type());
+    overlay.create(panel.size(), panel.type());
+    overlay.setTo(cv::Scalar::all(0));
     constexpr int text_y = 10;
     constexpr double font_scale = 0.27;
     const cv::Scalar white(245, 245, 245);
@@ -213,6 +214,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::cout << "[相机] 使用 VPSS 硬件缩放输出 " << kImageWidth << "x" << kImageHeight << '\n';
+    VideoRecorder recorder;
     Communicate fc;
     if (!fc.init(config.communication, &g_running)) {
         camera.close();
@@ -227,30 +229,36 @@ int main(int argc, char** argv) {
         std::cerr << "[飞控] 请求本地位置或航向数据失败，停止任务。\n";
         fc.shutdown(); camera.close(); return 1;
     }
+    // 编码器和相机共用底层资源，关闭相机前必须等待录像线程退出。
+    const auto finish = [&](int code) {
+        fc.sendCommand(FcCommand{});
+        fc.shutdown();
+        recorder.close();
+        camera.close();
+        return code;
+    };
     if (!waitForPreflight(fc, config.preflight_stable_seconds,
                            config.communication.command_timeout_ms)) {
         std::cerr << "[飞控] 心跳、光流、本地位置和航向未能连续通过预检。\n";
-        fc.sendCommand(FcCommand{}); fc.shutdown(); camera.close(); return 1;
+        return finish(1);
     }
-    VideoRecorder recorder;
     if (config.record_video && !recorder.start("armor_flight.h264",
                                                kImageWidth, kImageHeight,
                                                config.communication.send_rate_hz)) {
         std::cerr << "[内录] 初始化失败，停止启动飞行任务。\n";
-        fc.sendCommand(FcCommand{}); fc.shutdown(); camera.close(); return 1;
+        return finish(1);
     }
     if (normal_mode) {
         if (!fc.setOffboard(config.communication.command_timeout_ms) ||
             !fc.arm(config.communication.command_timeout_ms)) {
             std::cerr << "[飞控] 切换 Offboard 或解锁失败；保持零速度并退出。\n";
-            fc.sendCommand(FcCommand{}); fc.shutdown(); camera.close(); return 1;
+            return finish(1);
         }
     }
 
     FlightStateMachine state_machine(config.flight);
-    LightTracker light_tracker;
-    ArmorTracker armor_tracker;
-    cv::Mat frame;
+    FlightVision vision(config, {kImageWidth, kImageHeight});
+    cv::Mat frame, recording_overlay;
     auto last_log = std::chrono::steady_clock::now();
     unsigned int fps_frame_count = 0;
     FlightState last_state = state_machine.state();
@@ -270,22 +278,9 @@ int main(int argc, char** argv) {
             fc.sendCommand(FcCommand{});
             break;
         }
-        LightResult light;
         const auto observation_at = std::chrono::steady_clock::now();
-        if (state_machine.needsGuideObservation()) {
-            light = light_tracker.detect(frame, config.light, config.light_diameter_m,
-                                         config.focal_x_px);
-        }
-        const VisionTarget target = makeVisionTarget(light, config);
-        ArmorResult armor_result;
-        ArmorTarget armor_target;
-        if (state_machine.needsArmorObservation()) {
-            armor_result = armor_tracker.detect(frame, config.armor, observation_at,
-                                                config.flight.armor.max_sample_gap_seconds);
-            armor_target = makeArmorTarget(armor_result, frame.size(), config.camera_matrix,
-                                          config.dist_coeffs, config.armor_target_y_offset_ratio,
-                                          state_machine.state() != FlightState::FlyForward);
-        }
+        const auto [light, target, armor_result, armor_target] =
+            vision.observe(frame, state_machine, observation_at);
         const FcState flight = fc.readState();
         if (!g_running.load() || !fc.isOpen()) break;
         if (normal_mode && (!flight.heartbeat_valid || !flight.offboard_mode || !flight.armed)) {
@@ -299,7 +294,8 @@ int main(int argc, char** argv) {
         fc.sendCommand(command);
         if (config.record_video) {
             // 识别和控制已经完成，录像队列在提交时单独复制这一帧。
-            drawRecordingFrame(frame, light, armor_result, target, flight, command, state_machine, config);
+            drawRecordingFrame(frame, recording_overlay, light, armor_result, target, flight,
+                               command, state_machine, config);
             recorder.submit(frame);
         }
         if (command.land_done && normal_mode) {
@@ -373,9 +369,5 @@ int main(int argc, char** argv) {
         }
         std::this_thread::sleep_until(loop_start + loop_period);
     }
-    fc.sendCommand(FcCommand{});
-    fc.shutdown();
-    recorder.close();
-    camera.close();
-    return exit_code;
+    return finish(exit_code);
 }

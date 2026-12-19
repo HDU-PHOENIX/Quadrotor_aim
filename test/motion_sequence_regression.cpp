@@ -816,17 +816,23 @@ int main() {
     RuntimeConfig runtime;
     check(loadRuntimeConfig("config/fly_config.yaml", "config/camera_config.yaml",
                             "config/armor_config.yaml", runtime), "加载正式运动配置");
-    checkStateBoundaries(runtime.flight);
-    checkConfiguration(runtime.flight);
     checkRuntimeConfiguration();
+    // 固定平面每 50 毫秒接近 1 厘米，面积确认后还要覆盖延迟和扰动恢复。
+    auto motion = runtime.flight;
+    motion.target_distance_m = 0.40f;
+    motion.advance_speed_mps = 1.20f;
+    motion.advance_duration_seconds = 1.0f;
+    motion.advance_timeout_seconds = 2.0f;
+    checkStateBoundaries(motion);
+    checkConfiguration(motion);
     for (float heading : {0.0f, 1.5707963f, 3.10f, 6.25f})
-        checkMotionModel(runtime.flight, heading, true);
+        checkMotionModel(motion, heading, true);
     for (float distance : {0.50f, 0.90f}) {
-        auto longer_retreat = runtime.flight;
+        auto longer_retreat = motion;
         longer_retreat.retreat_distance_m = distance;
         checkMotionModel(longer_retreat, 1.5707963f, true);
     }
-    auto small = runtime.flight;
+    auto small = motion;
     small.retreat_distance_m = 0.01f;
     small.advance_duration_seconds = 0.01f;
     checkMotionModel(small, 0.0f, false);

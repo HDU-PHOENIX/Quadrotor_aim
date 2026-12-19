@@ -1,4 +1,5 @@
 #include "aim_armor.hpp"
+#include "camera_intrinsics.hpp"
 
 #include <opencv2/imgproc.hpp>
 
@@ -12,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -34,15 +36,34 @@ bool normalizeDirection(cv::Vec3d& direction) {
     return true;
 }
 
-bool frameNormal(const std::array<cv::Vec3d, 4>& corners, cv::Vec3d& normal) {
+// 每条边的两个端点各有四种扰动，按需计算本帧的 16 种边线。
+using FrameLineCache = std::array<std::array<std::optional<cv::Vec3d>, 16>, 4>;
+
+unsigned int cornerOffset(unsigned int pattern, std::size_t corner) {
+    return (pattern >> (2 * corner)) & 3u;
+}
+
+bool frameNormal(const std::array<cv::Vec3d, 4>& corners, cv::Vec3d& normal,
+                 FrameLineCache* cache = nullptr, unsigned int pattern = 0) {
     for (std::size_t i = 0; i < corners.size(); ++i) {
         const cv::Vec3d first = corners[(i + 1) % 4] - corners[i];
         const cv::Vec3d second = corners[(i + 2) % 4] - corners[(i + 1) % 4];
         if (first[0] * second[1] - first[1] * second[0] <= 0.0) return false;
     }
-    std::array<cv::Vec3d, 4> lines{corners[0].cross(corners[1]), corners[3].cross(corners[2]),
-                                  corners[0].cross(corners[3]), corners[1].cross(corners[2])};
-    for (auto& line : lines) if (!normalizeDirection(line)) return false;
+    constexpr std::size_t endpoints[4][2]{{0, 1}, {3, 2}, {0, 3}, {1, 2}};
+    std::array<cv::Vec3d, 4> lines;
+    for (std::size_t edge = 0; edge < lines.size(); ++edge) {
+        const auto& [from, to] = endpoints[edge];
+        const auto index = 4 * cornerOffset(pattern, from) + cornerOffset(pattern, to);
+        auto* cached = cache ? &(*cache)[edge][index] : nullptr;
+        if (cached && cached->has_value()) {
+            lines[edge] = cached->value();
+            continue;
+        }
+        lines[edge] = corners[from].cross(corners[to]);
+        if (!normalizeDirection(lines[edge])) return false;
+        if (cached) *cached = lines[edge];
+    }
     cv::Vec3d horizontal = lines[0].cross(lines[1]);
     cv::Vec3d vertical = lines[2].cross(lines[3]);
     if (!normalizeDirection(horizontal) || !normalizeDirection(vertical) ||
@@ -77,15 +98,16 @@ bool frameFrontRatio(const ArmorResult& result, const std::vector<cv::Point2f>& 
     cv::undistortPoints(perturbed_pixels, perturbed_rays, camera_matrix, dist_coeffs);
     double minimum_ratio = std::abs(nominal_normal.dot(nominal_center));
     double maximum_ratio = minimum_ratio;
+    FrameLineCache cache;
     // 用端点坐标一个像素的不确定度计算评分区间，由状态机判断是否达到门槛。
     for (unsigned int pattern = 0; pattern < 256; ++pattern) {
         std::array<cv::Vec3d, 4> sample;
         for (std::size_t i = 0; i < sample.size(); ++i) {
-            const auto& ray = perturbed_rays[i * 4 + ((pattern >> (2 * i)) & 3u)];
+            const auto& ray = perturbed_rays[i * 4 + cornerOffset(pattern, i)];
             sample[i] = cv::Vec3d(ray.x, ray.y, 1.0);
         }
         cv::Vec3d normal;
-        if (!frameNormal(sample, normal)) return false;
+        if (!frameNormal(sample, normal, &cache, pattern)) return false;
         cv::Vec3d center = sample[0].cross(sample[2]).cross(sample[1].cross(sample[3]));
         if (!normalizeDirection(center)) return false;
         const double ratio = std::abs(normal.dot(center));
@@ -144,18 +166,38 @@ bool loadArmorAimConfig(const cv::FileStorage& file, ArmorAimConfig& config) {
     return validConfig(config);
 }
 
-ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
-                           const cv::Mat& camera_matrix, const cv::Mat& dist_coeffs,
-                           float armor_target_y_offset_ratio, bool evaluate_front) {
-    ArmorTarget target;
-    if (!result.found && (!evaluate_front || !result.single_bar_found)) return target;
+namespace {
+bool hasObservation(const ArmorResult& result, bool evaluate_front) {
+    return result.found || (evaluate_front && result.single_bar_found);
+}
+
+bool validCalibration(cv::Size image_size, const cv::Mat& camera_matrix, const cv::Mat& dist_coeffs) {
     if (image_size.width <= 0 || image_size.height <= 0 ||
         camera_matrix.rows != 3 || camera_matrix.cols != 3 || camera_matrix.type() != CV_64F ||
         !cv::checkRange(camera_matrix) ||
-        (!dist_coeffs.empty() && !cv::checkRange(dist_coeffs))) return target;
-    const double fx = camera_matrix.at<double>(0, 0);
-    const double fy = camera_matrix.at<double>(1, 1);
-    if (fx <= 0.0 || fy <= 0.0) return target;
+        (!dist_coeffs.empty() && !validDistortionCoefficients(dist_coeffs))) return false;
+    return camera_matrix.at<double>(0, 0) > 0.0 && camera_matrix.at<double>(1, 1) > 0.0;
+}
+
+cv::Point2f targetPixel(cv::Size size, float offset_ratio) {
+    return {size.width * 0.5f, size.height * (0.5f + offset_ratio)};
+}
+
+cv::Point2f pixelRay(cv::Point2f pixel, const cv::Mat& camera_matrix, const cv::Mat& dist_coeffs) {
+    std::array<cv::Point2f, 1> ray;
+    cv::undistortPoints(std::array<cv::Point2f, 1>{pixel}, ray, camera_matrix, dist_coeffs);
+    return ray.front();
+}
+
+cv::Point2f rayAngles(cv::Point2f ray) {
+    return {std::atan(ray.x), std::atan(ray.y)};
+}
+
+ArmorTarget projectArmor(const ArmorResult& result, cv::Size image_size,
+                         const cv::Mat& camera_matrix, const cv::Mat& dist_coeffs,
+                         cv::Point2f target_pixel, const cv::Point2f* target_angles,
+                         bool evaluate_front) {
+    ArmorTarget target;
     if (!result.found) {
         const LightBar& bar = result.single_bar;
         const auto inside = [&](const cv::Point2f& point) {
@@ -163,8 +205,7 @@ ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
                 point.x >= 0.0f && point.y >= 0.0f &&
                 point.x < image_size.width && point.y < image_size.height;
         };
-        if (!std::isfinite(bar.length) || bar.length < 12.0f ||
-            !positive(bar.width) || bar.length / bar.width < 2.0f ||
+        if (!std::isfinite(bar.length) || !std::isfinite(bar.width) || !bar.hasReliableAxis() ||
             !inside(bar.center) || !inside(bar.top) || !inside(bar.bottom) ||
             !inside(bar.rect.center) || !std::isfinite(bar.rect.angle) ||
             !positive(bar.rect.size.width) || !positive(bar.rect.size.height)) return target;
@@ -189,11 +230,6 @@ ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
         result.pixel_center.x < 0.0f || result.pixel_center.x >= image_size.width ||
         result.pixel_center.y < 0.0f || result.pixel_center.y >= image_size.height) return target;
     if (result.partial && result.corners.size() != 4) return target;
-    std::vector<cv::Point2f> reference;
-    const float target_x_px = image_size.width * 0.5f;
-    const float target_y_px = image_size.height * (0.5f + armor_target_y_offset_ratio);
-    cv::undistortPoints(std::vector<cv::Point2f>{result.pixel_center, {target_x_px, target_y_px}},
-                       reference, camera_matrix, dist_coeffs);
     cv::Point2f pixel_center = result.pixel_center;
     if (!result.corners.empty()) {
         if (result.corners.size() != 4) return target;
@@ -218,9 +254,11 @@ ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
         } else {
             std::vector<cv::Point2f> rays;
             cv::undistortPoints(result.corners, rays, camera_matrix, dist_coeffs);
-            if (!armorQuadrilateralCenter(rays, reference[0])) return target;
+            cv::Point2f center;
+            if (!armorQuadrilateralCenter(rays, center)) return target;
+            target.center_ray = center;
             std::vector<cv::Point2f> projected;
-            cv::projectPoints(std::vector<cv::Point3f>{{reference[0].x, reference[0].y, 1.0f}},
+            cv::projectPoints(std::vector<cv::Point3f>{{center.x, center.y, 1.0f}},
                               cv::Vec3d::all(0.0), cv::Vec3d::all(0.0), camera_matrix,
                               dist_coeffs, projected);
             pixel_center = projected[0];
@@ -231,24 +269,53 @@ ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
                     image_size, target.front_axis_ratio, target.front_axis_ratio_upper);
                 const double left = cv::norm(rays[3] - rays[0]);
                 const double right = cv::norm(rays[2] - rays[1]);
+                const double fy = camera_matrix.at<double>(1, 1);
                 // 等高灯条中较长的一侧更近。长度差需超过四个端点的定位误差。
                 if (std::abs(left - right) * fy > 4.0 * kFrontEndpointErrorPx)
                     target.orbit_hint = left > right ? -1 : 1;
             }
         }
     }
-    // 画面中心与框中心同时去畸变，角度偏差用于 yaw 和高度控制。
-    // 目标点为画面中心向下偏移 armor_target_y_offset_ratio 比例处。
-    target.error_x_px = pixel_center.x - target_x_px;
-    target.error_y_px = pixel_center.y - target_y_px;
-    target.center_ray = reference[0];
-    target.bearing_error_rad = std::atan(reference[0].x) - std::atan(reference[1].x);
-    target.elevation_error_rad = std::atan(reference[0].y) - std::atan(reference[1].y);
+    // 完整框口的中心射线来自去畸变后的四角，其他观测使用原图中心。
+    if (result.partial || result.corners.empty())
+        target.center_ray = pixelRay(pixel_center, camera_matrix, dist_coeffs);
+    const auto desired = target_angles ? *target_angles
+                                       : rayAngles(pixelRay(target_pixel, camera_matrix, dist_coeffs));
+    const auto angles = rayAngles(target.center_ray);
+    target.error_x_px = pixel_center.x - target_pixel.x;
+    target.error_y_px = pixel_center.y - target_pixel.y;
+    target.bearing_error_rad = angles.x - desired.x;
+    target.elevation_error_rad = angles.y - desired.y;
     target.valid = std::isfinite(target.center_ray.x) && std::isfinite(target.center_ray.y) &&
         std::isfinite(target.error_x_px) && std::isfinite(target.error_y_px) &&
         std::isfinite(target.bearing_error_rad) && std::isfinite(target.elevation_error_rad) &&
         nonnegative(target.area_ratio);
     return target;
+}
+}  // namespace
+
+ArmorTarget makeArmorTarget(const ArmorResult& result, cv::Size image_size,
+                           const cv::Mat& camera_matrix, const cv::Mat& dist_coeffs,
+                           float armor_target_y_offset_ratio, bool evaluate_front) {
+    if (!hasObservation(result, evaluate_front) ||
+        !validCalibration(image_size, camera_matrix, dist_coeffs)) return {};
+    return projectArmor(result, image_size, camera_matrix, dist_coeffs,
+                        targetPixel(image_size, armor_target_y_offset_ratio), nullptr, evaluate_front);
+}
+
+ArmorProjection::ArmorProjection(cv::Size image_size, const cv::Mat& camera_matrix,
+                                 const cv::Mat& dist_coeffs, float armor_target_y_offset_ratio)
+    : image_size_(image_size), target_pixel_(targetPixel(image_size, armor_target_y_offset_ratio)) {
+    if (!validCalibration(image_size, camera_matrix, dist_coeffs)) return;
+    camera_matrix_ = camera_matrix.clone();
+    dist_coeffs_ = dist_coeffs.clone();
+    target_angles_ = rayAngles(pixelRay(target_pixel_, camera_matrix_, dist_coeffs_));
+}
+
+ArmorTarget ArmorProjection::makeTarget(const ArmorResult& result, bool evaluate_front) const {
+    if (!hasObservation(result, evaluate_front) || camera_matrix_.empty()) return {};
+    return projectArmor(result, image_size_, camera_matrix_, dist_coeffs_,
+                        target_pixel_, &target_angles_, evaluate_front);
 }
 
 ArmorAiming::ArmorAiming(ArmorAimConfig config) : config_(config) {

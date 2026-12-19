@@ -27,7 +27,7 @@ target_loss_hold_seconds: 0.50
 # 搜索阶段的偏航旋转速度                                                             
 search_yaw_speed_deg_s: 60.0                                                         
 # 引导灯测距的目标深度。回正期间过远时接近，过近时后退。
-target_distance_m: 0.40                                                              
+target_distance_m: 0.50                                                              
 # 进入穿框前飞时，引导灯当前深度必须在目标距离加减此容差以内，单位为米。
 distance_tolerance_m: 0.1
 # 引导灯目标位置相对画面中心向下偏移的高度比例；0.35 在 320x180 画面对应 (160,153)
@@ -36,7 +36,7 @@ light_target_y_offset_ratio: 0.35
 # Armor 中心的目标位置相对画面中心向下偏移的比例；正值向下，负值向上。
 # 0 表示以画面正中心为目标，ArmorAlign 和前飞阶段均以此为高度对齐基准。
 # 引导灯可见时仍使用 light_target_y_offset_ratio 控制高度，看到 Armor 后切换到此参数。
-armor_target_y_offset_ratio: 0.15
+armor_target_y_offset_ratio: 0.10
 # 引导灯跟踪及居中接近的前后速度上限，独立于 advance_speed_mps，无数值上限；0 停止接近。
 forward_speed_mps: 0.60                                                              
 # 跟踪阶段的最大左右平移速度                                                         
@@ -78,14 +78,14 @@ armor_response_seconds: 0.20
 # 进入前飞当帧即使用此速度，框中心偏差只修正横移、升降和 yaw。
 # 横移前馈按前飞速度和框中心射线计算，横移指令独立受 lateral_speed_mps 限制。
 # 0 停止穿框前后运动，前飞期限到达后进入降落；中心修正及其他方向的速度限制继续使用。
-advance_speed_mps: 1.2
+advance_speed_mps: 10.0
 # 两根灯条围成的框口面积占整幅图像的比例；达到此值且连续增长、中心稳定时启动计时。
 # 0 表示取消面积大小门槛，仍要求连续增长及实际前进；面积为 1 表示占满整幅画面。
 armor_pass_area_ratio: 0.1
 # 面积确认后继续前飞的时间，单位：秒。到时立即后退，设为 0 时在确认当帧后退。
-advance_duration_seconds: 1.0
+advance_duration_seconds: 0.1
 # 未触发面积确认时前飞的总时长兜底，单位：秒。超时直接后退，应大于 advance_duration_seconds。
-advance_timeout_seconds: 2.0
+advance_timeout_seconds: 0.3
 # 从进入后退时的位置开始，沿原航向反方向后退的距离，单位：米；0 表示跳过后退。
 # 使用 LOCAL_POSITION_NED 实测位移，接近目标时减速，完成后进入 LAND。
 # advance_speed_mps 为 0 时停止穿框前后运动，进入后退阶段后直接降落。

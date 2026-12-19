@@ -49,22 +49,29 @@ public:
     void reset();
     void pause();
     int direction() const { return direction_; }
-    int update(float ratio, Clock::time_point now, bool active, int suggested_direction = 0);
+    int singleBarHint(Clock::time_point now) const;
+    bool hasSingleBarDirection(Clock::time_point now) const;
+    int update(float ratio, Clock::time_point now, bool active, int suggested_direction = 0,
+               bool single_bar = true);
 
 private:
+    void clearTrend();
+    void observeHint(int hint, bool single_bar, Clock::time_point now);
     float interval_seconds_;
     float min_ratio_drop_;
     float max_sample_gap_seconds_;
     Clock::time_point window_started_{};
     Clock::time_point last_sample_{};
-    Clock::time_point last_hint_seen_{};
+    Clock::time_point last_single_observation_{};
+    Clock::time_point last_confirmed_single_{};
     double ratio_sum_ = 0.0;
     std::size_t sample_count_ = 0;
     float best_average_ = 0.0f;
     bool baseline_valid_ = false;
+    bool declining_ = false;
     int direction_ = 1;
     int pending_hint_direction_ = 0;
-    int applied_hint_direction_ = 0;
+    bool pending_single_bar_ = false;
     unsigned int hint_confirmations_ = 0;
 };
 
@@ -123,6 +130,7 @@ struct StateMachineConfig {
     ArmorAimConfig armor;
     ArmorAimConfig armorAimConfig() const;
     float guideYawRate(const VisionTarget& target) const;
+    int singleBarDirection(const VisionTarget& guide, const ArmorTarget& armor) const;
     bool inApproachRange(const VisionTarget& guide) const {
         return guide.valid && guide.z_m >= target_distance_m - distance_tolerance_m &&
                guide.z_m <= target_distance_m + distance_tolerance_m;
@@ -213,6 +221,7 @@ private:
                              std::chrono::steady_clock::time_point now, bool correct_oblique = false);
     FcCommand updateAlignment(const FcState& fc, const VisionTarget& guide, const ArmorTarget& armor,
                               std::chrono::steady_clock::time_point now);
+    bool updateMotionPosition(const FcState& fc, std::chrono::steady_clock::time_point now);
     FcCommand updateMotion(const FcState& fc, std::chrono::steady_clock::time_point now,
                            const ArmorTarget& armor);
 
@@ -220,18 +229,28 @@ private:
     float clamp(float value, float limit) const;
     static float approachScale(const ArmorTarget& armor, float tolerance);
     void captureMotionReference(const FcState& fc);
+    struct GuideFrame;
+    struct GuideAlignment;
+    void filterGuideMotion(const GuideFrame& frame);
+    GuideAlignment evaluateGuideAlignment(const GuideFrame& frame);
+    void updateFrontStability(const GuideFrame& frame, const GuideAlignment& alignment);
+    FcCommand guideFeedback(const GuideFrame& frame, const GuideAlignment& alignment);
+    float applyShapeProbe(const GuideFrame& frame, float vertical_feedback, FcCommand& command);
     FcCommand trackGuide(const VisionTarget& target, const ArmorTarget& armor,
                          std::chrono::steady_clock::time_point now, float dt, bool correct_oblique);
     FcCommand alignArmor(const FcState& fc, const VisionTarget& guide, const ArmorTarget& armor,
                          bool front, FcCommand command);
-    FcCommand moveAlongHeading(const FcState& fc, const ArmorTarget& armor, cv::Point2f heading,
-                               float speed, const FcCommand* visual_command) const;
+    FcCommand flyWithVision(const FcState& fc, const ArmorTarget& armor, const FcCommand& correction) const;
+    FcCommand moveAlongHeading(const FcState& fc, cv::Point2f heading, float speed) const;
     bool passageAreaReady(const FcState& fc, const ArmorTarget& armor,
                           std::chrono::steady_clock::time_point now);
 
     StateMachineConfig config_;
     ArmorAiming armor_aiming_;
     AxisRatioProbe shape_probe_;
+    double configured_motion_speed_mps_;
+    float retreat_tolerance_m_;
+    double retreat_timeout_seconds_;
     FlightState state_ = FlightState::Takeoff;
     std::chrono::steady_clock::time_point state_started_{};
     std::chrono::steady_clock::time_point last_target_seen_{};
@@ -279,4 +298,27 @@ private:
     float motion_last_z_m_ = 0.0f;
     double motion_last_speed_mps_ = 0.0;
     StateMachineDiagnostics diagnostics_{};
+};
+
+struct FrameObservation {
+    LightResult light;
+    VisionTarget guide;
+    ArmorResult armor;
+    ArmorTarget armor_target;
+};
+
+// 每路相机独立保存跟踪历史，主程序与测试程序共用同一套观测流程。
+class FlightVision {
+public:
+    FlightVision(const RuntimeConfig& config, cv::Size image_size);
+    FrameObservation observe(const cv::Mat& frame, const FlightStateMachine& machine,
+                             std::chrono::steady_clock::time_point observed_at);
+
+private:
+    const RuntimeConfig config_;
+    cv::Size image_size_;
+    ArmorProjection projection_;
+    LightTracker light_;
+    ArmorTracker armor_;
+    cv::Mat hsv_;
 };

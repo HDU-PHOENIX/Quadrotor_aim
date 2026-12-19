@@ -2,16 +2,20 @@
 
 #include <opencv2/core.hpp>
 
+inline bool validDistortionCoefficients(const cv::Mat& values) {
+    const std::size_t count = values.total();
+    return !values.empty() && values.channels() == 1 &&
+           (values.rows == 1 || values.cols == 1) &&
+           (values.depth() == CV_32F || values.depth() == CV_64F) &&
+           (count == 4 || count == 5 || count == 8 || count == 12 || count == 14) &&
+           cv::checkRange(values);
+}
+
 inline bool readDistortionCoefficients(const cv::FileStorage& file, cv::Mat& coefficients) {
     coefficients.release();
     cv::Mat values;
     file["dist_coeffs"] >> values;
-    const std::size_t count = values.total();
-    if (values.empty() || values.channels() != 1 ||
-        (values.rows != 1 && values.cols != 1) ||
-        (values.depth() != CV_32F && values.depth() != CV_64F) ||
-        (count != 4 && count != 5 && count != 8 && count != 12 && count != 14) ||
-        !cv::checkRange(values)) return false;
+    if (!validDistortionCoefficients(values)) return false;
     values.convertTo(coefficients, CV_64F);
     return true;
 }
