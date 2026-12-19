@@ -247,6 +247,11 @@ float FlightStateMachine::approachScale(const ArmorTarget& armor, float toleranc
                             : (error == 0.0f ? 1.0f : 0.0f);
 }
 
+float FlightStateMachine::passageRightSpeed(const FcState& fc, const ArmorTarget& armor,
+                                            float speed, float speed_reduction) const {
+    return gateRightSpeed(config_, armor, bodyVelocity(fc), speed, speed_reduction);
+}
+
 void FlightStateMachine::captureMotionReference(const FcState& fc) {
     motion_heading_rad_ = fc.heading_rad;
     motion_origin_x_m_ = fc.local_x_m;

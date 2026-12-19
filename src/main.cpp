@@ -63,6 +63,8 @@ void drawRecordingFrame(cv::Mat& annotated,
                        cvRound(annotated.rows * (0.5f + config.light_target_y_offset_ratio))),
                        cv::Scalar(255, 255, 255), cv::MARKER_CROSS, 7, 1);
     }
+    const bool armor_stage = state_machine.state() == FlightState::ArmorAlign ||
+                             state_machine.state() == FlightState::ArmorAttack;
     if (armor.found && armor.corners.size() == 4) {
         for (std::size_t i = 0; i < armor.corners.size(); ++i) {
             cv::line(annotated, armor.corners[i], armor.corners[(i + 1) % 4],
@@ -70,7 +72,12 @@ void drawRecordingFrame(cv::Mat& annotated,
         }
         cv::drawMarker(annotated, armor.pixel_center, cv::Scalar(0, 0, 255),
                        cv::MARKER_CROSS, 9, 1);
-        cv::drawMarker(annotated, cv::Point(annotated.cols / 2, annotated.rows / 2),
+    }
+    if (armor_stage) {
+        cv::drawMarker(annotated,
+                       cv::Point(annotated.cols / 2,
+                                 cvRound(annotated.rows *
+                                         (0.5f + config.armor_target_y_offset_ratio))),
                        cv::Scalar(255, 255, 255), cv::MARKER_CROSS, 7, 1);
     }
     if (!config.record_overlay) return;
@@ -83,7 +90,6 @@ void drawRecordingFrame(cv::Mat& annotated,
     const StateMachineDiagnostics& diagnostics = state_machine.diagnostics();
     std::ostringstream text;
     text << std::fixed << std::setprecision(2);
-    const bool armor_stage = state_machine.state() == FlightState::ArmorAlign;
     const std::string state_line = std::string("State: ") + state_machine.stateName() +
         (armor_stage ? (armor.found ? " ARMOR: FOUND" : " ARMOR: LOST")
                      : (target.valid ? " LIGHT: FOUND" : " LIGHT: LOST"));
@@ -97,8 +103,10 @@ void drawRecordingFrame(cv::Mat& annotated,
     text.str("");
     text.clear();
     if (armor_stage) {
+        const float target_y = annotated.rows *
+            (0.5f + config.armor_target_y_offset_ratio);
         text << "Offset: " << (armor.found ? armor.pixel_center.x - annotated.cols * 0.5f : 0.0f)
-             << "/" << (armor.found ? armor.pixel_center.y - annotated.rows * 0.5f : 0.0f)
+             << "/" << (armor.found ? armor.pixel_center.y - target_y : 0.0f)
              << "px Height: " << height << "m";
     } else {
         text << "Offset X/Y: " << (target.valid ? target.x_m : 0.0f) << "/"
@@ -284,7 +292,8 @@ int main(int argc, char** argv) {
                                                 config.flight.armor.max_sample_gap_seconds);
             armor_target = makeArmorTarget(armor_result, frame.size(), config.camera_matrix,
                                           config.dist_coeffs, config.armor_target_y_offset_ratio,
-                                          state_machine.state() != FlightState::FlyForward);
+                                          state_machine.state() != FlightState::FlyForward &&
+                                          state_machine.state() != FlightState::ArmorAttack);
         }
         const FcState flight = fc.readState();
         if (!g_running.load() || !fc.isOpen()) break;

@@ -48,7 +48,7 @@ vertical_speed_mps: 0.25
 yaw_max_radps: 0.50
 # 近处引导灯轴比和框口正面评分的共同门槛，0 表示关闭方向检查。
 # 双灯条出现后继续回正，初次确认采用一半的水平斜视角，连续满足正面条件后停止圆周。
-track_min_ellipse_ratio: 0.87
+track_min_ellipse_ratio: 0.84
 # 远距离正面观察时椭圆轴比目标下限，接近过程中会逐步提高到 track_min_ellipse_ratio   
 front_observe_far_ellipse_ratio: 0.50                                                
 # 正面观察期间的前进速度上限，单位：米/秒                                            
@@ -102,7 +102,7 @@ armor_ascent_speed_mps: 0.30
 # 上升阶段超时保护，超时后进入后退，单位：秒。
 armor_ascent_timeout_seconds: 4.0
 # 俯冲撞击阶段的前飞速度，单位：米/秒。
-armor_attack_speed_mps: 10.0
+armor_attack_speed_mps: 4.0
 # 俯冲撞击持续时间，单位：秒；到时进入后退。
 armor_attack_duration_seconds: 0.60
 # 俯冲撞击超时保护，单位：秒。

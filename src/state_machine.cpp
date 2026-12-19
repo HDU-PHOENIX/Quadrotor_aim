@@ -305,7 +305,7 @@ bool FlightStateMachine::needsGuideObservation() const {
 
 bool FlightStateMachine::needsArmorObservation() const {
     return state_ == FlightState::Search || state_ == FlightState::Track ||
-           state_ == FlightState::ArmorAlign ||
+           state_ == FlightState::ArmorAlign || state_ == FlightState::ArmorAttack ||
            (state_ == FlightState::FlyForward && !passage_visual_finished_);
 }
 
@@ -319,7 +319,8 @@ void FlightStateMachine::changeState(FlightState next,
     diagnostics_.shape_probe_angular_speed_radps = 0.0f;
     diagnostics_.shape_probe_speed_mps = 0.0f;
     diagnostics_.shape_probe_yaw_radps = 0.0f;
-    if (next == FlightState::ArmorAlign) armor_aiming_.reset(now);
+    if (next == FlightState::ArmorAlign || next == FlightState::ArmorAttack)
+        armor_aiming_.reset(now);
     if (next == FlightState::ArmorAscent) {
         armor_ascent_start_height_m_ = 0.0f;
         armor_ascent_start_height_valid_ = false;
@@ -712,9 +713,29 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             command.vx = -config_.armor_attack_speed_mps;
             const float descent_distance =
                 config_.armor_ascent_height_m - config_.armor_upward_offset_m;
-            command.vz = attack_distance > 0.0f
-                             ? config_.armor_attack_speed_mps * descent_distance / attack_distance
-                             : 0.0f;
+            const float base_vz = attack_distance > 0.0f
+                                      ? config_.armor_attack_speed_mps * descent_distance / attack_distance
+                                      : 0.0f;
+            command.vz = std::max(0.0f, base_vz);
+            // 俯冲过程中持续检测装甲板，用中心角误差修正横移、yaw 和升降；
+            // 丢失目标时保持基础开环斜线，不改变前飞速度。
+            FcCommand visual = armor_aiming_.update(armor, now, false, true);
+            diagnostics_.armor = armor_aiming_.diagnostics();
+            if (armor.valid) {
+                // 俯冲阶段在保持基础速度和倾角不变的前提下放大视觉修正量。
+                constexpr float kAttackVisualScale = 2.0f;
+                command.vy = clamp(
+                    -passageRightSpeed(fc, armor,
+                                       config_.armor_attack_speed_mps, 0.0f) *
+                        kAttackVisualScale,
+                    config_.max_lateral_speed_mps);
+                command.vyaw = clamp(visual.vyaw * kAttackVisualScale,
+                                     config_.max_track_yaw_radps);
+                const float vz_correction = clamp(
+                    visual.vz * kAttackVisualScale,
+                    config_.max_vertical_speed_mps);
+                command.vz = std::max(0.0f, base_vz + vz_correction);
+            }
             break;
         }
 

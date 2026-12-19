@@ -246,6 +246,8 @@ private:
                          bool front, FcCommand command);
     FcCommand moveAlongHeading(const FcState& fc, const ArmorTarget& armor, cv::Point2f heading,
                                float speed, const FcCommand* visual_command) const;
+    float passageRightSpeed(const FcState& fc, const ArmorTarget& armor,
+                            float speed, float speed_reduction) const;
     bool passageAreaReady(const FcState& fc, const ArmorTarget& armor,
                           std::chrono::steady_clock::time_point now);
 
