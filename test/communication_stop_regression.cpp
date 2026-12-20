@@ -60,6 +60,20 @@ int main() {
     config.command_timeout_ms = 1;
     if (!fc.init(config) || !receiveOutput(master)) return fail("通信重新启动后未收到串口输出");
     fc.shutdown();
+
+    // 在没有飞控心跳的串口上，航向预览从启动到退出都不应写出数据。
+    if (::tcflush(master, TCIFLUSH) != 0) return fail("清除伪终端残留数据失败");
+    config.heading_preview_only = true;
+    config.send_rate_hz = 20;
+    keep_running.store(true);
+    if (!fc.init(config, &keep_running)) return fail("航向预览启动失败");
+    pollfd descriptor{master, POLLIN, 0};
+    if (::poll(&descriptor, 1, 150) != 0 || !fc.isOpen() || fc.readState().heading_valid)
+        return fail("没有遥测时预览应保持串口静默且航向无效");
+    keep_running.store(false);
+    fc.shutdown();
+    if (::poll(&descriptor, 1, 100) < 0 || (descriptor.revents & POLLIN))
+        return fail("航向预览退出时不应补发速度指令");
     ::close(master);
     return 0;
 }

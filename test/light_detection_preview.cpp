@@ -1,4 +1,5 @@
 #include "camera.hpp"
+#include "communicate.hpp"
 #include "light_detector.hpp"
 #include "armor_detector.hpp"
 #include "state_machine.hpp"
@@ -161,12 +162,26 @@ bool readFloat(const cv::FileStorage& file, const char* key, float& value) {
     return std::isfinite(value);
 }
 
-bool loadShapeProbeConfig(RuntimeConfig& config) {
+bool loadPreviewConfig(RuntimeConfig& config) {
     cv::FileStorage file("config/fly_config.yaml", cv::FileStorage::READ);
     if (!file.isOpened()) {
         std::cerr << "[配置] 无法打开 config/fly_config.yaml。\n";
         return false;
     }
+    int overlay = -1;
+    if (!readInt(file, "record_overlay", overlay) || (overlay != 0 && overlay != 1)) {
+        std::cerr << "[配置] fly_config.yaml 中的 record_overlay 缺失或无效，只能填写 0 或 1。\n";
+        return false;
+    }
+    config.record_overlay = overlay == 1;
+    auto& serial = config.communication;
+    serial.heading_preview_only = true;
+    if (!file["serial_device"].isString() || !readInt(file, "baud_rate", serial.baud) ||
+        !readInt(file, "send_rate_hz", serial.send_rate_hz)) {
+        std::cerr << "[配置] fly_config.yaml 中的串口参数缺失或无效。\n";
+        return false;
+    }
+    file["serial_device"] >> serial.device;
     auto& flight = config.flight;
     const bool ok = readFloat(file, "target_distance_m", flight.target_distance_m) &&
         readFloat(file, "track_min_ellipse_ratio", flight.preferred_ellipse_axis_ratio) &&
@@ -230,7 +245,7 @@ public:
             return "RATIO OK: no orbit correction";
         if (!target_.valid) return "WAIT: no valid orbit observation";
         char text[160];
-        std::snprintf(text, sizeof(text), "ORBIT %s w=%.3f vy=%+.3f yaw=%+.3f",
+        std::snprintf(text, sizeof(text), "ORBIT %s w=%.3f vy=%+.3f yawRate=%+.3f",
                       trend_.direction() > 0 ? "L" : "R", motion_.angular_speed_radps,
                       motion_.command.vy, motion_.command.vyaw);
         return text;
@@ -294,18 +309,6 @@ bool loadArmorParams(ArmorParams& params) {
     return valid;
 }
 
-bool loadRecordOverlay(bool& enabled) {
-    cv::FileStorage file("config/fly_config.yaml", cv::FileStorage::READ);
-    int value = -1;
-    if (!file.isOpened() || !readInt(file, "record_overlay", value) ||
-        (value != 0 && value != 1)) {
-        std::cerr << "[配置] fly_config.yaml 中的 record_overlay 缺失或无效，只能填写 0 或 1。\n";
-        return false;
-    }
-    enabled = value == 1;
-    return true;
-}
-
 bool loadScaledCameraModel(int width, int height, cv::Mat& camera_matrix, cv::Mat& dist_coeffs) {
     cv::FileStorage file("config/camera_config.yaml", cv::FileStorage::READ);
     if (!file.isOpened()) return false;
@@ -329,9 +332,9 @@ bool loadScaledCameraModel(int width, int height, cv::Mat& camera_matrix, cv::Ma
 
 void drawPreview(const cv::Mat& frame, cv::Mat& preview, const LightResult& light,
                  const ArmorResult& armor, double area, const ArmorParams& params,
-                 const ShapeProbePreview& shape_probe, double fps, bool show_details) {
+                 const ShapeProbePreview& shape_probe, const FcState& fc, double fps, bool show_details) {
     // 识别使用原始画面，文字只绘制在下方独立区域。
-    cv::copyMakeBorder(frame, preview, 0, show_details ? 92 : 28, 0, 0,
+    cv::copyMakeBorder(frame, preview, 0, show_details ? 116 : 52, 0, 0,
                        cv::BORDER_CONSTANT, cv::Scalar(30, 23, 18));
     cv::Mat image = preview.rowRange(0, frame.rows);
     cv::Mat panel = preview.rowRange(frame.rows, preview.rows);
@@ -364,19 +367,26 @@ void drawPreview(const cv::Mat& frame, cv::Mat& preview, const LightResult& ligh
     } else {
         row("ARMOR AREA   --", 19, 0.43, muted);
     }
+    if (fc.heading_valid) {
+        // 航向取到 0.1 度，北向边界的 360.0 度显示为 0.0 度。
+        const long tenths = std::lround(fc.heading_rad * (1800.0 / CV_PI)) % 3600;
+        row(cv::format("FC YAW   %.1f deg", tenths / 10.0), 43, 0.55, cv::Scalar(255, 225, 130));
+    } else {
+        row("FC YAW   --", 43, 0.55, muted);
+    }
     if (!show_details) return;
-    cv::line(panel, {8, 27}, {panel.cols - 9, 27}, cv::Scalar(72, 61, 51));
+    cv::line(panel, {8, 51}, {panel.cols - 9, 51}, cv::Scalar(72, 61, 51));
     const std::string armor_center = found
         ? cv::format("(%.1f,%.1f)", armor.pixel_center.x, armor.pixel_center.y) : "--";
     row(cv::format("ARMOR %s  %s    FPS %.1f", params.color.c_str(), armor_center.c_str(), fps),
-        44, 0.40, white);
+        68, 0.40, white);
     if (light.found) {
         row(cv::format("GREEN  (%.0f,%.0f)   ratio %.3f / %.3f", light.center.x, light.center.y,
-                       light.ellipse_axis_ratio, shape_probe.preferredRatio()), 63, 0.40, cv::Scalar(160, 235, 137));
+                       light.ellipse_axis_ratio, shape_probe.preferredRatio()), 87, 0.40, cv::Scalar(160, 235, 137));
     } else {
-        row("GREEN  --", 63, 0.40, muted);
+        row("GREEN  --", 87, 0.40, muted);
     }
-    row(shape_probe.direction(), 82, 0.38, white);
+    row(shape_probe.direction(), 106, 0.38, white);
 }
 }  // namespace
 
@@ -395,12 +405,10 @@ int main() {
         std::cerr << "[配置] 无法加载 Armor 检测参数或相机标定数据。\n";
         return 2;
     }
-    RuntimeConfig shape_config;
-    if (!loadShapeProbeConfig(shape_config)) return 2;
-    ShapeProbePreview shape_probe(shape_config, armor_camera_matrix, armor_dist_coeffs,
+    RuntimeConfig config;
+    if (!loadPreviewConfig(config)) return 2;
+    ShapeProbePreview shape_probe(config, armor_camera_matrix, armor_dist_coeffs,
                                   cv::Size(width, height));
-    bool draw_text_overlay = false;
-    if (!loadRecordOverlay(draw_text_overlay)) return 2;
 
     Camera camera;
     if (!camera.open(0, kSensorWidth, kSensorHeight, kSensorFps, width, height)) {
@@ -424,10 +432,12 @@ int main() {
         camera.close();
         return 1;
     }
+    Communicate fc;
+    if (!fc.init(config.communication, &g_running))
+        std::cerr << "[测试] 飞控串口不可用，航向显示为 --，继续图像预览。\n";
     std::cout << "[测试] 分辨率=" << width << 'x' << height
-              << "，引导灯参数来自 camera_config.yaml，Armor 参数来自 armor_config.yaml；"
-              << "附加参数显示=" << (draw_text_overlay ? "开启" : "关闭")
-              << "，识别框和面积栏始终显示，仅发送预览，不连接飞控。\n";
+              << "，附加参数显示=" << (config.record_overlay ? "开启" : "关闭")
+              << "，识别框、面积和飞控航向始终显示。\n";
 
     ArmorTracker armor_tracker;
     cv::Mat frame, preview;
@@ -460,7 +470,9 @@ int main() {
         shape_probe.update(result, observed_at);
         const double elapsed = std::chrono::duration<double>(start - last_report).count();
         const double fps = elapsed > 0.0 ? 1.0 / elapsed : 0.0;
-        drawPreview(frame, preview, result, armor_result, area, armor_params, shape_probe, fps, draw_text_overlay);
+        const auto state = fc.isOpen() ? fc.readState() : FcState{};
+        drawPreview(frame, preview, result, armor_result, area, armor_params, shape_probe,
+                    state, fps, config.record_overlay);
         last_report = start;
 
         if (!encodeJpeg(preview, jpeg)) {
@@ -481,6 +493,7 @@ int main() {
     }
 
     server.stop();
+    fc.shutdown();
     camera.close();
     std::cout << "[测试] 已停止并释放相机及 VPSS 资源。\n";
     return 0;

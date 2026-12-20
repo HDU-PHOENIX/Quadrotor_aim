@@ -102,6 +102,14 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
     };
     for (const auto& field : numbers)
         if (!readNumber(fly, field.first, *field.second)) return false;
+    config.flight.target_heading_rad.reset();
+    if (!fly["target_heading_deg"].empty()) {
+        float degrees = 0.0f;
+        if (!readNumber(fly, "target_heading_deg", degrees)) return false;
+        degrees = std::fmod(degrees, 360.0f);
+        if (degrees < 0.0f) degrees += 360.0f;
+        config.flight.target_heading_rad = static_cast<float>(degrees * (CV_PI / 180.0));
+    }
     if (!fly["armor_pass_area_ratio"].empty() &&
         !readNumber(fly, "armor_pass_area_ratio", config.flight.armor_pass_area_ratio)) return false;
     if (!fly["armor_target_y_offset_ratio"].empty() &&
@@ -230,6 +238,8 @@ FlightStateMachine::FlightStateMachine(StateMachineConfig config)
     : config_(config), armor_aiming_(config.armorAimConfig()),
       shape_probe_(config.shape_probe_interval_seconds, config.shape_probe_min_improvement,
                     config.armor.max_sample_gap_seconds) {
+    if (config.target_heading_rad && !std::isfinite(*config.target_heading_rad))
+        throw std::invalid_argument("目标航向必须为有限角度");
     if (!nonnegative(config.max_forward_speed_mps) || !nonnegative(config.advance_speed_mps) ||
         !nonnegative(config.advance_duration_seconds) ||
         !nonnegative(config.retreat_distance_m) || !nonnegative(config.armor_pass_area_ratio))
@@ -254,6 +264,7 @@ void FlightStateMachine::reset() {
     single_bar_samples_ = 0;
     last_single_bar_ = last_pair_at_ = pair_front_since_ = {};
     close_tracking_ = false;
+    heading_error_rad_.reset();
     forward_handoff_complete_ = false;
     passage_visual_finished_ = false;
     passage_last_visible_ = {};
@@ -328,7 +339,10 @@ void FlightStateMachine::changeState(FlightState next,
     diagnostics_.shape_probe_speed_mps = 0.0f;
     diagnostics_.shape_probe_yaw_radps = 0.0f;
     if (next == FlightState::ArmorAlign) armor_aiming_.reset(now);
-    if (next == FlightState::Search) resetTrackingHistory(false);
+    if (next == FlightState::Search) {
+        heading_error_rad_.reset();
+        resetTrackingHistory(false);
+    }
 }
 
 bool FlightStateMachine::freshAndUsable(const FcState& fc) const {
@@ -362,28 +376,30 @@ FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTar
         return zeroCommand();
     }
     if (!armor.valid) {
-        if (!guide.valid || (had_pair && !orbiting && !armor.single_bar_valid)) {
+        if (!guide.valid || (!config_.target_heading_rad && had_pair && !orbiting && !armor.single_bar_valid)) {
             resetTrackingHistory(false);
             return zeroCommand();
         }
         return updateTracking(guide, armor, now, had_pair && orbiting);
     }
 
-    // 初次确认将容许的水平斜视角减半。已经进入正面区间后使用原门槛，避免边界抖动。
     const float threshold = config_.preferred_ellipse_axis_ratio;
-    const float required = was_frontal ? threshold : std::sqrt((1.0f + threshold) * 0.5f);
-    // 竖直框面下方的引导灯存在俯视分量，估算水平方向的正面程度。
-    const float horizontal = guide.valid ? guide.ellipse_axis_ratio *
-        std::hypot(1.0f, guide.y_m / std::hypot(guide.x_m, guide.z_m)) : 0.0f;
-    const bool front = threshold == 0.0f ||
-        (armor.front_geometry_valid && armor.front_axis_ratio >= required) ||
-        (guide.valid && guide.ellipse_axis_ratio >= threshold && horizontal >= required &&
-         (!armor.front_geometry_valid || armor.front_axis_ratio_upper >= threshold));
+    const bool visual_direction = !config_.target_heading_rad && threshold > 0.0f;
+    bool front = !config_.target_heading_rad || headingReady();
+    if (visual_direction) {
+        const float required = was_frontal ? threshold : std::sqrt((1.0f + threshold) * 0.5f);
+        // 竖直框面下方的引导灯存在俯视分量，估算水平方向的正面程度。
+        const float horizontal = guide.valid ? guide.ellipse_axis_ratio *
+            std::hypot(1.0f, guide.y_m / std::hypot(guide.x_m, guide.z_m)) : 0.0f;
+        front = (armor.front_geometry_valid && armor.front_axis_ratio >= required) ||
+            (guide.valid && guide.ellipse_axis_ratio >= threshold && horizontal >= required &&
+             (!armor.front_geometry_valid || armor.front_axis_ratio_upper >= threshold));
+    }
     if (!front) pair_front_since_ = {};
     if (front && guide.valid && !armor.partial && pair_front_since_ == Time{}) pair_front_since_ = now;
     const bool confirmed = stableAt(now);
     // 完整框口短暂出现时保留绕行方向或尚未完成的单灯条确认，框中心接管高度。
-    if (guide.valid && !armor.partial && !confirmed && threshold > 0.0f &&
+    if (visual_direction && guide.valid && !armor.partial && !confirmed &&
         (orbiting || shape_probe_.singleBarHint(now) != 0 || (!front && diagnostics_.armor.complete))) {
         diagnostics_.armor.complete = false;
         FcCommand tracking = updateTracking(guide, armor, now, true);
@@ -502,7 +518,10 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
     if (use_visual) return flyWithVision(fc, armor, visual_command);
 
     float speed = config_.advance_speed_mps;
-    const cv::Point2f heading{std::cos(motion_heading_rad_), std::sin(motion_heading_rad_)};
+    // 丢框后前飞仍沿配置航向修正路径，后退继续使用原有的实测参考。
+    const float path_heading = state_ == FlightState::FlyForward
+        ? config_.target_heading_rad.value_or(motion_heading_rad_) : motion_heading_rad_;
+    const cv::Point2f heading{std::cos(path_heading), std::sin(path_heading)};
     if (state_ == FlightState::FlyBackward) {
         const float travelled = -((fc.local_x_m - retreat_origin_x_m_) * heading.x +
                                   (fc.local_y_m - retreat_origin_y_m_) * heading.y);
@@ -539,7 +558,7 @@ FcCommand FlightStateMachine::updateTracking(const VisionTarget& target, const A
             changeState(FlightState::Search, now);
             return zeroCommand();
         }
-        if (!last_target_.valid) return zeroCommand();
+        if (heading_error_rad_ || !last_target_.valid) return zeroCommand();
     } else if (last_target_seen_ == std::chrono::steady_clock::time_point{} ||
                dt > config_.armor.max_sample_gap_seconds || dt < 0.0f) {
         resetTrackingHistory(false);
@@ -589,7 +608,27 @@ FcCommand FlightStateMachine::update(const FcState& fc,
         changeState(FlightState::Failsafe, now);
         return command;
     }
-    if ((state_ == FlightState::Search || state_ == FlightState::Track) && !close_tracking_) {
+    const bool reached_distance = target.valid &&
+        target.z_m <= config_.target_distance_m + config_.distance_tolerance_m;
+    const bool approaching = state_ == FlightState::Search || state_ == FlightState::Track;
+    const bool turning = (approaching || state_ == FlightState::ArmorAlign) &&
+                         (heading_error_rad_ || reached_distance);
+    if (config_.target_heading_rad && (turning || state_ == FlightState::FlyForward)) {
+        if (!fc.heading_valid || !std::isfinite(fc.heading_rad)) {
+            changeState(FlightState::Failsafe, now);
+            return zeroCommand();
+        }
+        // 提前识别灯条不能代替测距。接管后允许距离波动，避免两套方向控制反复切换。
+        if (!heading_error_rad_) {
+            resetTrackingHistory();
+            last_pair_at_ = pair_front_since_ = {};
+            if (state_ == FlightState::ArmorAlign) armor_aiming_.reset(now);
+        }
+        // 飞控航向顺时针增加，应用层正偏航角速度让机头向左转。
+        heading_error_rad_ = std::remainder(fc.heading_rad - *config_.target_heading_rad,
+                                            static_cast<float>(2.0 * CV_PI));
+    }
+    if (approaching && !close_tracking_) {
         // 单灯条连续确认、完整框口出现或进入目标距离带后，持续按近处要求调整。
         if (!armor.single_bar_valid || now < last_single_bar_ ||
             now - last_single_bar_ > std::chrono::duration<double>(config_.armor.max_sample_gap_seconds))
@@ -598,8 +637,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             ++single_bar_samples_;
             last_single_bar_ = now;
         }
-        if (armor.valid || single_bar_samples_ >= kSingleBarConfirmations ||
-            (target.valid && target.z_m <= config_.target_distance_m + config_.distance_tolerance_m))
+        if (armor.valid || single_bar_samples_ >= kSingleBarConfirmations || reached_distance)
             close_tracking_ = true;
     }
     switch (state_) {

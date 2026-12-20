@@ -136,6 +136,7 @@ void checkPassageLateralControl() {
     for (float distance : {0.20f, 0.40f, 0.80f}) {
         for (float heading : {0.0f, 1.2f}) {
             auto config = runtime.flight;
+            config.target_heading_rad = heading;
             config.target_distance_m = distance;
             config.advance_speed_mps = 0.60f;
             // 速度反馈测试在第 0.30 到 0.90 秒连续采集七帧，期间需要保持前飞。

@@ -140,7 +140,7 @@ bool Communicate::init(const CommunicateConfig& config, const std::atomic<bool>*
         config.source_system < 1 || config.source_system > 255 ||
         config.source_component < 1 || config.source_component > 255 ||
         config.send_rate_hz <= 0 || 1000000 / config.send_rate_hz == 0 ||
-        config.command_timeout_ms <= 0) {
+        config.command_timeout_ms <= 0 || (config.heading_preview_only && config.enable_motion)) {
         std::cerr << "[FC] 无效的串口或 MAVLink 配置。\n";
         return false;
     }
@@ -174,7 +174,7 @@ bool Communicate::init(const CommunicateConfig& config, const std::atomic<bool>*
         shutdown();
         return false;
     }
-    tcflush(fd_, TCIOFLUSH);
+    tcflush(fd_, config.heading_preview_only ? TCIFLUSH : TCIOFLUSH);
 
     config_ = config;
     keep_running_ = keep_running;
@@ -206,6 +206,11 @@ bool Communicate::init(const CommunicateConfig& config, const std::atomic<bool>*
         return false;
     }
     initialized_ = true;
+    if (config.heading_preview_only) {
+        std::cout << "[FC] 航向预览 " << config.device << " @ " << config.baud
+                  << "，仅订阅 ATTITUDE。\n";
+        return true;
+    }
     std::cout << "[FC] MAVLink 2 UART " << config.device << " @ " << config.baud
               << "，设定值 " << config.send_rate_hz << " Hz，运动控制 "
               << (config.enable_motion ? "开启" : "关闭（只发零速度）") << '\n';
@@ -219,7 +224,7 @@ void Communicate::shutdown() {
     if (fd_ >= 0) {
         // 先让通信线程退出，再补发有限次数零速度；即使串口已经
         // 断开也不阻塞清理流程。
-        if (initialized_) {
+        if (initialized_ && !config_.heading_preview_only) {
             for (int i = 0; i < 3; ++i) {
                 if (!writeSetpoint(FcCommand{})) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -356,13 +361,19 @@ bool Communicate::sendCommandLong(uint16_t command,
                                   float p1, float p2, float p3,
                                   float p4, float p5, float p6, float p7,
                                   int timeout_ms) {
-    if (fd_ < 0 || !running_.load()) return false;
+    if (config_.heading_preview_only || fd_ < 0 || !running_.load()) return false;
     uint64_t previous_generation;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         previous_generation = ack_generation_;
     }
 
+    if (!writeCommandLong(command, p1, p2, p3, p4, p5, p6, p7)) return false;
+    return waitForAck(command, previous_generation, timeout_ms);
+}
+
+bool Communicate::writeCommandLong(uint16_t command, float p1, float p2, float p3,
+                                   float p4, float p5, float p6, float p7) {
     uint8_t packet[10 + 33 + 2]{};
     packet[0] = kMavlinkV2Magic;
     packet[1] = 33;
@@ -388,8 +399,7 @@ bool Communicate::sendCommandLong(uint16_t command,
     const uint16_t crc = mavlinkCrc(packet + 1, 9 + 33, kCommandLongCrcExtra);
     packet[43] = static_cast<uint8_t>(crc & 0xff);
     packet[44] = static_cast<uint8_t>(crc >> 8);
-    if (!writePacket(packet, sizeof(packet))) return false;
-    return waitForAck(command, previous_generation, timeout_ms);
+    return writePacket(packet, sizeof(packet));
 }
 
 bool Communicate::waitForAck(uint16_t command, uint64_t previous_generation, int timeout_ms) {
@@ -602,6 +612,7 @@ void Communicate::workerLoop() {
     const auto setpoint_timeout = std::min<Clock::duration>(
         4 * period, std::chrono::milliseconds(config_.command_timeout_ms));
     auto next_tx = std::chrono::steady_clock::now();
+    bool heading_requested = false;
     while (running_.load() && !stopRequested()) {
         pollfd descriptor{fd_, POLLIN, 0};
         const int ready = ::poll(&descriptor, 1, 10);
@@ -632,6 +643,19 @@ void Communicate::workerLoop() {
         if (!running_.load() || stopRequested()) break;
         const auto now = std::chrono::steady_clock::now();
         if (now >= next_tx) {
+            if (config_.heading_preview_only) {
+                // 接收线程不能等待自身解析 ACK。用航向是否更新判断是否需要重新订阅。
+                const auto state = readState();
+                if (state.heartbeat_valid && (!heading_requested || !state.heading_valid)) {
+                    if (!writeCommandLong(kMavCmdSetMessageInterval, kAttitudeId,
+                                          1000000.0f / config_.send_rate_hz, 0, 0, 0, 0, 0)) break;
+                    heading_requested = true;
+                    next_tx = now + std::chrono::seconds(2);
+                } else {
+                    next_tx = now + std::chrono::milliseconds(200);
+                }
+                continue;
+            }
             FcCommand command{};
             {
                 std::lock_guard<std::mutex> lock(command_mutex_);
@@ -643,7 +667,7 @@ void Communicate::workerLoop() {
             next_tx = now + period;
         }
     }
-    if (stopRequested() && running_.load()) writeSetpoint(FcCommand{});
+    if (!config_.heading_preview_only && stopRequested() && running_.load()) writeSetpoint(FcCommand{});
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         running_.store(false);

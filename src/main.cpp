@@ -143,6 +143,14 @@ void drawRecordingFrame(cv::Mat& annotated, cv::Mat& overlay,
                 cv::FONT_HERSHEY_SIMPLEX, font_scale, white, 1, cv::LINE_AA);
     cv::putText(overlay, shape_line, cv::Point(3, text_y + line_height * 3),
                 cv::FONT_HERSHEY_SIMPLEX, font_scale, white, 1, cv::LINE_AA);
+    // 与 aim_light_test 共用飞控航向基准，取到 0.1 度后将 360.0 度归零。
+    std::string heading_line = "FC YAW --";
+    if (flight.heading_valid && std::isfinite(flight.heading_rad)) {
+        const long tenths = std::lround(flight.heading_rad * (1800.0 / CV_PI)) % 3600;
+        heading_line = cv::format("FC YAW %.1f deg", tenths / 10.0);
+    }
+    cv::putText(overlay, heading_line, cv::Point(overlay.cols - 105, text_y + line_height * 3),
+                cv::FONT_HERSHEY_SIMPLEX, 0.32, cv::Scalar(255, 225, 130), 1, cv::LINE_AA);
     cv::addWeighted(overlay, 0.62, panel, 0.38, 0.0, panel);
 }
 }  // namespace
@@ -177,13 +185,18 @@ int main(int argc, char** argv) {
     std::cout << "[主程序] " << (normal_mode ? "正常模式" : "测试模式（不切模式、不解锁、不停桨）") << '\n'
               << "[主程序] 目标距离=" << config.flight.target_distance_m << " 米，灯外径="
               << config.light_diameter_m << " 米，停桨高度=" << config.flight.landing_height_m << " 米。\n";
+    if (config.flight.target_heading_rad)
+        std::cout << "[主程序] 目标航向=" << *config.flight.target_heading_rad * (180.0 / CV_PI)
+                  << " 度，引导灯深度不超过 "
+                  << config.flight.target_distance_m + config.flight.distance_tolerance_m
+                  << " 米时开始转向。\n";
     std::cout << "[主程序] 引导灯大致正对且 Armor 可见后调整二维中心，中心容差="
               << config.flight.armor.center_tolerance_px
               << " 像素；当前中心、短时预测中心和机体余速同时满足，并经连续多帧确认后进入 FLY_FORWARD。\n"
               << "[主程序] 引导灯目标像素=(160,"
               << kImageHeight * (0.5f + config.light_target_y_offset_ratio)
               << ")，距离容差=" << config.flight.distance_tolerance_m
-              << " 米，Armor 阶段通过 yaw 和升降调整画面中心。\n"
+              << " 米，Armor 阶段根据框中心调整横移和升降。\n"
               << "[主程序] 圆周设定角速度=" << config.flight.shape_probe_angular_speed_radps
               << " 弧度/秒。\n"
               << "[配置] 灯条配置=" << armor_config_path << "\n";

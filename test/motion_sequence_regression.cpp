@@ -44,8 +44,13 @@ struct Scenario {
     float approach_heading_rad = 0.0f;
     double yaw_speed = 0.0;
 
+    static StateMachineConfig gateAt(StateMachineConfig parameters, float heading) {
+        parameters.target_heading_rad = heading;
+        return parameters;
+    }
+
     explicit Scenario(StateMachineConfig parameters, float heading = 0.0f, bool commit = true)
-        : config(parameters), machine(config) {
+        : config(gateAt(parameters, heading)), machine(config) {
         fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
         fc.local_position_valid = fc.heading_valid = true;
         fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
@@ -161,6 +166,47 @@ struct Scenario {
     }
 };
 
+void checkFixedHeadingPassage(const StateMachineConfig& config) {
+    constexpr float turn = static_cast<float>(2.0 * CV_PI);
+    for (bool committed : {false, true}) {
+        for (float side : {-1.0f, 1.0f}) {
+            // 跨过零度时，框口所在方向与转回目标航向的方向相反。
+            const float goal = side > 0 ? turn - 0.01f : 0.01f;
+            Scenario flight(config, goal, committed);
+            const auto observe = [&](float error, bool visible) {
+                flight.fc.heading_rad = goal + error;
+                if (flight.fc.heading_rad < 0) flight.fc.heading_rad += turn;
+                if (flight.fc.heading_rad >= turn) flight.fc.heading_rad -= turn;
+                ArmorTarget gate;
+                if (visible) {
+                    gate = flight.projectedGate();
+                    gate.bearing_error_rad = side * 0.12f - error;
+                    gate.center_ray.x = std::tan(gate.bearing_error_rad);
+                    gate.error_x_px = 185.0f * gate.center_ray.x;
+                }
+                flight.update(flight.seconds + 0.05, gate);
+                check(flight.machine.state() == FlightState::FlyForward &&
+                          flight.machine.passageCommitted() == committed &&
+                          flight.command.vx == -config.advance_speed_mps &&
+                          !flight.machine.diagnostics().shape_probe_active,
+                      "面积确认前后航向调整和框口失配均不改变穿越速度与计时状态");
+                check(std::abs(flight.command.vyaw) <= config.max_track_yaw_radps &&
+                          (error == 0.0f ? flight.command.vyaw == 0.0f : flight.command.vyaw * error > 0.0f),
+                      "前飞时按最新航向误差跨零度回正，框口失配和重获均保持目标航向");
+                if (visible)
+                    check(flight.command.vy * gate.error_x_px < 0.0f,
+                          "固定航向前飞时使用横移修正框口水平偏差");
+            };
+            observe(side * 0.04f, true);
+            observe(side * 0.04f, false);
+            observe(-side * 0.008f, false);
+            observe(side * 0.008f, true);
+            observe(-side * 0.008f, true);
+            observe(0.0f, true);
+        }
+    }
+}
+
 void checkStateBoundaries(const StateMachineConfig& config) {
     Scenario centered(config, 0.0f, false);
     const float speed_limit = config.advance_speed_mps;
@@ -181,8 +227,8 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     visual.update(visual.approach_started + 0.05, drifting);
     check(visual.machine.state() == FlightState::FlyForward &&
               visual.machine.needsArmorObservation() && visual.command.vz < 0.0f &&
-              (visual.command.vyaw < 0.0f || visual.command.vy < 0.0f),
-          "面积条件满足前持续使用当前视觉中心修正方向与高度");
+              visual.command.vyaw == 0.0f && visual.command.vy < 0.0f,
+          "面积条件满足前保持航向并使用当前视觉中心修正横移与高度");
     visual.update(visual.approach_started + 0.10);
     check(visual.machine.state() == FlightState::FlyForward && visual.command.vx < 0.0f &&
               visual.command.vyaw == 0.0f && visual.command.vz == 0.0f &&
@@ -219,7 +265,8 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     recovered_center.elevation_error_rad = std::atan(recovered_center.error_y_px / 185.0f);
     single_recovery.update(single_recovery.seconds + 0.05, recovered_center, recovery_guide);
     check(single_recovery.machine.state() == FlightState::FlyForward &&
-              single_recovery.command.vyaw > 0.0f && single_recovery.command.vz > 0.0f &&
+              single_recovery.command.vyaw == 0.0f && single_recovery.command.vy > 0.0f &&
+              single_recovery.command.vz > 0.0f &&
               !single_recovery.machine.diagnostics().shape_probe_active &&
               !single_recovery.machine.passageCommitted(),
           "完整框口恢复当帧重新进行中心反馈，面积计时条件独立检查");
@@ -261,9 +308,9 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     continued.update(committed_at + 0.05, visible_drift);
     check(continued.machine.state() == FlightState::FlyForward && continued.machine.passageCommitted() &&
               continued.command.vx == -speed_limit &&
-              continued.command.vy < 0.0f && continued.command.vyaw < 0.0f && continued.command.vz < 0.0f &&
+              continued.command.vy < 0.0f && continued.command.vyaw == 0.0f && continued.command.vz < 0.0f &&
               continued.machine.needsArmorObservation(),
-          "面积确认后偏差达到三倍容差时保持前飞速度，并修正横移、朝向和高度");
+          "面积确认后偏差达到三倍容差时保持前飞速度和航向，并修正横移与高度");
     continued.update(committed_at + 0.10, visible_drift);
     continued.update(committed_at + 0.15);
     check(continued.machine.state() == FlightState::FlyForward && continued.command.vx == -speed_limit &&
@@ -275,7 +322,8 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     recovered_drift.bearing_error_rad = -visible_drift.bearing_error_rad;
     recovered_drift.elevation_error_rad = -visible_drift.elevation_error_rad;
     continued.update(committed_at + 0.20, recovered_drift);
-    check(continued.command.vx == -speed_limit && continued.command.vyaw > 0.0f && continued.command.vz > 0.0f &&
+    check(continued.command.vx == -speed_limit && continued.command.vyaw == 0.0f &&
+              continued.command.vy > 0.0f && continued.command.vz > 0.0f &&
               continued.machine.needsArmorObservation(),
           "有效间隔内重获框口后恢复当前方向的视觉修正");
     continued.update(committed_at + 0.25);
@@ -297,7 +345,7 @@ void checkStateBoundaries(const StateMachineConfig& config) {
               cropped.command.vz == 0.0f && cropped.command.vy == 0.0f,
           "穿越中面积骤减的残缺灯条不会改变航向和高度");
     cropped.update(cropped.seconds + 0.05, visible_drift);
-    check(cropped.command.vyaw < 0.0f && cropped.command.vz < 0.0f,
+    check(cropped.command.vyaw == 0.0f && cropped.command.vy < 0.0f && cropped.command.vz < 0.0f,
           "在观测有效期内重新识别完整框口时立即恢复修正");
 
     Scenario committed_single(continued_parameters);
@@ -322,8 +370,8 @@ void checkStateBoundaries(const StateMachineConfig& config) {
                    visible_drift);
     check(delayed.machine.state() == FlightState::FlyForward &&
               !delayed.machine.needsArmorObservation() &&
-              std::abs(delayed.command.vyaw) < 1e-6f && std::abs(delayed.command.vz) < 1e-6f,
-          "整个控制循环停顿超过观测间隔后，新候选不能重新开启视觉修正");
+              delayed.command.vyaw > 0.0f && std::abs(delayed.command.vz) < 1e-6f,
+          "控制循环停顿超过观测间隔后忽略新候选，仍按飞控航向修正偏航");
 
     Scenario fixed_navigation(continued_parameters);
     fixed_navigation.update(fixed_navigation.forward_started + 0.05);
@@ -395,7 +443,7 @@ void checkStateBoundaries(const StateMachineConfig& config) {
     const double expires = visible.forward_started + short_config.advance_duration_seconds;
     visible.update(expires - 0.001, visible_drift);
     check(visible.machine.state() == FlightState::FlyForward && visible.command.vx < 0.0f &&
-              visible.command.vyaw < 0.0f && visible.command.vz < 0.0f,
+              visible.command.vyaw == 0.0f && visible.command.vy < 0.0f && visible.command.vz < 0.0f,
           "到期前一毫秒仍按偏离中心的框口修正前飞");
     visible.update(expires, visible_drift);
     check(visible.machine.state() == FlightState::FlyBackward && visible.command.vx > 0.0f &&
@@ -525,7 +573,7 @@ void checkMotionModel(StateMachineConfig config, float heading, bool disturb) {
 }
 
 void checkConfiguration(const StateMachineConfig& parameters) {
-    for (int invalid = 0; invalid < 7; ++invalid) {
+    for (int invalid = 0; invalid < 8; ++invalid) {
         auto config = parameters;
         if (invalid == 0) config.advance_speed_mps = -0.1f;
         if (invalid == 1) config.advance_speed_mps = std::numeric_limits<float>::quiet_NaN();
@@ -534,6 +582,7 @@ void checkConfiguration(const StateMachineConfig& parameters) {
         if (invalid == 4) config.retreat_distance_m = -0.1f;
         if (invalid == 5) config.retreat_distance_m = std::numeric_limits<float>::quiet_NaN();
         if (invalid == 6) config.advance_speed_mps = std::numeric_limits<float>::infinity();
+        if (invalid == 7) config.target_heading_rad = std::numeric_limits<float>::quiet_NaN();
         bool rejected = false;
         try {
             FlightStateMachine machine(config);
@@ -707,7 +756,7 @@ void checkRuntimeConfiguration() {
                 [&](const auto& field) { return field.first == name; });
             output << name;
             if (replacement != overrides.end()) {
-                if (node.isInt()) output << static_cast<int>(replacement->second);
+                if (node.isInt() && name != "target_heading_deg") output << static_cast<int>(replacement->second);
                 else output << replacement->second;
             } else if (node.isString()) output << static_cast<std::string>(node);
             else if (node.isInt()) output << static_cast<int>(node);
@@ -729,6 +778,13 @@ void checkRuntimeConfiguration() {
         check(accepted, "完整配置允许零参数、独立超时和取消的人为上下限");
         return runtime;
     };
+    for (double angle : {0.0, -57.0, 303.0, 663.0, 359.5}) {
+        const auto runtime = load({{"target_heading_deg", angle}});
+        const double expected = std::fmod(angle + 360.0, 360.0) * CV_PI / 180.0;
+        check(runtime.flight.target_heading_rad &&
+                  std::abs(*runtime.flight.target_heading_rad - expected) < 1e-6,
+              "目标航向按度读取，保留小数和零度并归一化跨周角度");
+    }
     const auto zero = load({
         {"send_rate_hz", 200}, {"takeoff_speed_mps", 0}, {"search_timeout_seconds", 0},
         {"forward_speed_mps", 0}, {"advance_speed_mps", 0},
@@ -823,6 +879,7 @@ int main() {
     motion.advance_speed_mps = 1.20f;
     motion.advance_duration_seconds = 1.0f;
     motion.advance_timeout_seconds = 2.0f;
+    checkFixedHeadingPassage(motion);
     checkStateBoundaries(motion);
     checkConfiguration(motion);
     for (float heading : {0.0f, 1.5707963f, 3.10f, 6.25f})

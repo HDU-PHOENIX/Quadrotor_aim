@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <deque>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -85,6 +86,7 @@ struct StateMachineConfig {
     float height_tolerance_m = 0.03f;
     float target_distance_m = 0.50f;
     float distance_tolerance_m = 0.03f;
+    std::optional<float> target_heading_rad;
     // 目标像素经相机模型换算后的射线，由配置读取函数计算。
     float guide_ray_x = 0.0f;
     float guide_ray_y = 0.0f;
@@ -228,6 +230,10 @@ private:
     // 视觉反馈和运动计算由 flight_control.cpp 实现。
     float clamp(float value, float limit) const;
     static float approachScale(const ArmorTarget& armor, float tolerance);
+    bool headingReady() const;
+    float headingRate() const;
+    float applyHeadingTurn(FcCommand& command, const VisionTarget& guide, float ray_x,
+                           float bearing_error, float right_speed = 0.0f) const;
     void captureMotionReference(const FcState& fc);
     struct GuideFrame;
     struct GuideAlignment;
@@ -268,6 +274,8 @@ private:
     std::chrono::steady_clock::time_point last_pair_at_{};
     std::chrono::steady_clock::time_point pair_front_since_{};
     bool close_tracking_ = false;
+    // 进入测距范围后记录当前航向相对目标的最短角差，重新搜索时清除。
+    std::optional<float> heading_error_rad_;
     bool correcting_oblique_ = false;
     bool forward_handoff_complete_ = false;
     bool passage_visual_finished_ = false;

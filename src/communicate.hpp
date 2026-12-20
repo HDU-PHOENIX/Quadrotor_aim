@@ -59,6 +59,7 @@ struct CommunicateConfig {
     int send_rate_hz = 20;
     int command_timeout_ms = 5000;
     bool enable_motion = false;  // false 时即使调用 sendCommand 也只发零速度。
+    bool heading_preview_only = false;  // 预览只订阅 ATTITUDE，禁止发送飞行控制指令。
 };
 
 // MAVLink 2 串口桥接。负责遥测解析、速度设定值以及受控的模式/解锁命令。
@@ -90,6 +91,8 @@ private:
     void consumeBytes(const uint8_t* data, size_t size);
     bool writeSetpoint(const FcCommand& command);
     bool writePacket(const uint8_t* packet, size_t size, bool zero_setpoint = false);
+    bool writeCommandLong(uint16_t command, float p1, float p2, float p3,
+                          float p4, float p5, float p6, float p7);
     bool stopRequested() const { return keep_running_ && !keep_running_->load(); }
     bool sendCommandLong(uint16_t command,
                          float p1, float p2, float p3,
