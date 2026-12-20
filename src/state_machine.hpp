@@ -228,6 +228,9 @@ private:
     // 视觉反馈和运动计算由 flight_control.cpp 实现。
     float clamp(float value, float limit) const;
     static float approachScale(const ArmorTarget& armor, float tolerance);
+    FcCommand applyHoverPositionHold(const FcState& fc, FcCommand command,
+                                     bool active, bool hold_vertical);
+    void resetHoverPositionHold();
     void captureMotionReference(const FcState& fc);
     struct GuideFrame;
     struct GuideAlignment;
@@ -297,6 +300,10 @@ private:
     float motion_last_y_m_ = 0.0f;
     float motion_last_z_m_ = 0.0f;
     double motion_last_speed_mps_ = 0.0;
+    bool hover_position_reference_valid_ = false;
+    float hover_origin_x_m_ = 0.0f;
+    float hover_origin_y_m_ = 0.0f;
+    float hover_origin_z_m_ = 0.0f;
     StateMachineDiagnostics diagnostics_{};
 };
 

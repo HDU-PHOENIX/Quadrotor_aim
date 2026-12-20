@@ -30,6 +30,11 @@ constexpr float kTrackHoldIntegralLimitMps = 0.04f;
 constexpr float kTrackHoldIntegralLimit = kTrackHoldIntegralLimitMps / kTrackHoldIntegralGain;
 constexpr float kTrackHoldDistanceWindowM = 0.10f;
 
+// 近处视觉中心稳定后用于消除慢性漂移的本地位置反馈，保持小于视觉修正速度上限。
+constexpr float kHoverPositionGain = 0.30f;
+constexpr float kHoverVelocityDamping = 0.35f;
+constexpr float kHoverPositionSpeedLimit = 0.06f;
+
 // 框口居中与穿越共用的横移反馈增益，单位米/秒/弧度。
 constexpr float kPassageLateralGain = 0.44f;
 
@@ -45,6 +50,14 @@ float withFeedforward(float correction, float feedforward, float limit) {
     correction = std::clamp(correction, -limit, limit);
     const float headroom = std::max(0.0f, limit - std::abs(correction));
     return correction + std::clamp(feedforward, -headroom, headroom);
+}
+
+bool validHoverTelemetry(const FcState& fc) {
+    return fc.local_position_valid && fc.heading_valid &&
+           std::isfinite(fc.local_x_m) && std::isfinite(fc.local_y_m) &&
+           std::isfinite(fc.local_z_m) && std::isfinite(fc.local_vx_mps) &&
+           std::isfinite(fc.local_vy_mps) && std::isfinite(fc.local_vz_mps) &&
+           std::isfinite(fc.heading_rad);
 }
 
 struct BodyVelocity {
@@ -286,6 +299,52 @@ float FlightStateMachine::approachScale(const ArmorTarget& armor, float toleranc
                             : (error == 0.0f ? 1.0f : 0.0f);
 }
 
+void FlightStateMachine::resetHoverPositionHold() {
+    hover_position_reference_valid_ = false;
+    hover_origin_x_m_ = hover_origin_y_m_ = hover_origin_z_m_ = 0.0f;
+}
+
+FcCommand FlightStateMachine::applyHoverPositionHold(const FcState& fc, FcCommand command,
+                                                     bool active, bool hold_vertical) {
+    if (!active || !validHoverTelemetry(fc)) return command;
+    if (!hover_position_reference_valid_) {
+        hover_origin_x_m_ = fc.local_x_m;
+        hover_origin_y_m_ = fc.local_y_m;
+        hover_origin_z_m_ = fc.local_z_m;
+        hover_position_reference_valid_ = true;
+        return command;
+    }
+
+    const float c = std::cos(fc.heading_rad), s = std::sin(fc.heading_rad);
+    const float error_north = hover_origin_x_m_ - fc.local_x_m;
+    const float error_east = hover_origin_y_m_ - fc.local_y_m;
+    const float error_forward = error_north * c + error_east * s;
+    const float error_right = -error_north * s + error_east * c;
+    const BodyVelocity measured = bodyVelocity(fc);
+    const float forward_hold = -kHoverPositionGain * error_forward +
+        kHoverVelocityDamping * measured.forward;
+    const float right_hold = -kHoverPositionGain * error_right +
+        kHoverVelocityDamping * measured.right;
+    const float forward_limit = std::min({kHoverPositionSpeedLimit,
+                                          config_.max_forward_speed_mps,
+                                          config_.front_observe_forward_speed_mps});
+    const float lateral_limit = std::min(kHoverPositionSpeedLimit,
+                                         config_.max_lateral_speed_mps);
+    const float vertical_limit = std::min(kHoverPositionSpeedLimit,
+                                          config_.max_vertical_speed_mps);
+    command.vx = clamp(command.vx + std::clamp(forward_hold, -forward_limit, forward_limit),
+                       config_.max_forward_speed_mps);
+    command.vy = clamp(command.vy + std::clamp(right_hold, -lateral_limit, lateral_limit),
+                       config_.max_lateral_speed_mps);
+    if (hold_vertical) {
+        const float down_hold = kHoverPositionGain * (hover_origin_z_m_ - fc.local_z_m) -
+            kHoverVelocityDamping * fc.local_vz_mps;
+        command.vz = clamp(command.vz + std::clamp(down_hold, -vertical_limit, vertical_limit),
+                           config_.max_vertical_speed_mps);
+    }
+    return command;
+}
+
 void FlightStateMachine::captureMotionReference(const FcState& fc) {
     motion_heading_rad_ = fc.heading_rad;
     motion_origin_x_m_ = fc.local_x_m;
@@ -325,6 +384,28 @@ FcCommand FlightStateMachine::alignArmor(const FcState& fc, const VisionTarget& 
     // 暂停接近或机体仍有余速时也保持横移反馈。圆周修正由状态机单独处理。
     if (velocity_valid && !diagnostics_.armor.complete)
         command.vy = -gateRightSpeed(config_, armor, measured, -command.vx);
+    if (velocity_valid && guide.valid && config_.inApproachRange(guide) &&
+        !diagnostics_.shape_probe_active) {
+        // 接近框口后只消除机体余速，圆周修正和视觉位置反馈仍保持主导。
+        const float damping_limit = std::min(kHoverPositionSpeedLimit, config_.max_forward_speed_mps);
+        const float forward_damping = std::abs(measured.forward) > 1e-4f
+            ? std::clamp(kHoverVelocityDamping * measured.forward, -damping_limit, damping_limit)
+            : 0.0f;
+        const float vertical_damping = std::abs(fc.local_vz_mps) > 1e-4f
+            ? std::clamp(kHoverVelocityDamping * fc.local_vz_mps,
+                         -kHoverPositionSpeedLimit, kHoverPositionSpeedLimit)
+            : 0.0f;
+        command.vx = clamp(command.vx + forward_damping, config_.max_forward_speed_mps);
+        command.vz = clamp(command.vz - vertical_damping, config_.max_vertical_speed_mps);
+    }
+    const float center_tolerance = config_.armor.center_tolerance_px;
+    const bool quiet_center = guide.valid && config_.inApproachRange(guide) && !armor.partial &&
+        !diagnostics_.shape_probe_active && diagnostics_.armor.centered &&
+        std::abs(armor.error_x_px) <= 2.0f * center_tolerance &&
+        std::abs(armor.error_y_px) <= 2.0f * center_tolerance &&
+        std::abs(command.vx) <= 0.04f && std::abs(command.vy) <= 0.04f &&
+        std::abs(command.vz) <= 0.04f;
+    command = applyHoverPositionHold(fc, command, quiet_center, true);
     return command;
 }
 

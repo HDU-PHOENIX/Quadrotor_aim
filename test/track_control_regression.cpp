@@ -1074,6 +1074,86 @@ void checkAlignApproach() {
 }
 }
 
+void checkHoverPositionHold() {
+    StateMachineConfig config;
+    config.flight_height_m = 0.1f;
+    config.target_distance_m = 0.5f;
+    config.distance_tolerance_m = 0.1f;
+    config.front_stable_seconds = 1.0f;
+    config.preferred_ellipse_axis_ratio = 0.85f;
+    const auto start = std::chrono::steady_clock::now();
+    const auto time = [&](double seconds) {
+        return start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(seconds));
+    };
+    FcState fc;
+    fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+    fc.local_position_valid = fc.heading_valid = true;
+    fc.height_m = fc.optical_flow_distance_m = 1.0f;
+    fc.heading_rad = 0.0f;
+    const VisionTarget guide{true, 0.0f, 0.0f, config.target_distance_m, 0.99f};
+    ArmorTarget centered{true, 0.0f, 0.0f, 0.0f, 0.0f, 0.20f};
+    centered.front_geometry_valid = true;
+    centered.front_axis_ratio = 0.99f;
+    centered.front_axis_ratio_upper = 1.0f;
+
+    FlightStateMachine machine(config);
+    machine.update(fc, guide, time(0.0));
+    machine.update(fc, guide, time(0.05), centered);
+    fc.local_x_m = 0.10f;
+    fc.local_y_m = 0.10f;
+    fc.local_z_m = 0.10f;
+    const auto hold = machine.update(fc, guide, time(0.10), centered);
+    check(machine.state() == FlightState::ArmorAlign && hold.vx > 0.0f && hold.vy > 0.0f &&
+              hold.vz < 0.0f, "近处视觉中心稳定后使用本地坐标同时消除前后、左右和高度漂移");
+
+    fc.local_position_valid = false;
+    const auto visual_only = machine.update(fc, guide, time(0.15), centered);
+    check(std::abs(visual_only.vx) < 1e-6f && std::abs(visual_only.vy) < 1e-6f &&
+              std::abs(visual_only.vz) < 1e-6f, "本地坐标无效时不叠加位置保持速度");
+
+    StateMachineConfig takeoff_config = config;
+    takeoff_config.flight_height_m = 1.0f;
+    FcState takeoff_fc = fc;
+    takeoff_fc.local_position_valid = true;
+    takeoff_fc.height_valid = true;
+    takeoff_fc.height_m = 0.0f;
+    takeoff_fc.optical_flow_distance_m = 1.0f;
+    takeoff_fc.local_x_m = takeoff_fc.local_y_m = takeoff_fc.local_z_m = 0.0f;
+    takeoff_fc.local_vx_mps = takeoff_fc.local_vy_mps = takeoff_fc.local_vz_mps = 0.0f;
+    FlightStateMachine taking_off(takeoff_config);
+    const auto takeoff_start = taking_off.update(takeoff_fc, {}, time(0.0));
+    takeoff_fc.local_x_m = takeoff_fc.local_y_m = 0.10f;
+    const auto takeoff_hold = taking_off.update(takeoff_fc, {}, time(0.05));
+    check(taking_off.state() == FlightState::Takeoff &&
+              takeoff_start.vz == -takeoff_config.takeoff_speed_mps &&
+              takeoff_hold.vz == -takeoff_config.takeoff_speed_mps &&
+              takeoff_hold.vx > 0.0f && takeoff_hold.vy > 0.0f,
+          "起飞阶段保持原有升高速度并使用本地坐标消除水平漂移");
+
+    StateMachineConfig landing_config = config;
+    landing_config.flight_height_m = 1.0f;
+    landing_config.search_timeout_seconds = 0.0f;
+    landing_config.landing_guard_seconds = 0.10f;
+    FcState landing_fc = takeoff_fc;
+    landing_fc.height_m = landing_fc.optical_flow_distance_m = 1.0f;
+    landing_fc.local_x_m = landing_fc.local_y_m = 0.0f;
+    FlightStateMachine landing(landing_config);
+    landing.update(landing_fc, {}, time(0.0));
+    landing.update(landing_fc, {}, time(0.01));
+    const auto landing_guard = landing.update(landing_fc, {}, time(0.02));
+    landing_fc.local_x_m = landing_fc.local_y_m = 0.10f;
+    const auto landing_hold = landing.update(landing_fc, {}, time(0.05));
+    check(landing.state() == FlightState::Land && landing_guard.vz == 0.0f &&
+              landing_hold.vz == 0.0f && landing_hold.vx > 0.0f && landing_hold.vy > 0.0f,
+          "降落保护阶段保持原有高度控制并使用本地坐标消除水平漂移");
+    const auto landing_descent = landing.update(landing_fc, {}, time(0.20));
+    check(landing.state() == FlightState::Land &&
+              landing_descent.vz == landing_config.landing_speed_mps &&
+              landing_descent.vx > 0.0f && landing_descent.vy > 0.0f,
+          "进入下降阶段后保持原有下降速度并继续消除水平漂移");
+}
+
 int main() {
     checkOrbitKinematics();
     checkAxisRatioTrend();
@@ -1085,6 +1165,7 @@ int main() {
     checkApproachPhasesAndObservationSwitches();
     checkGuideHistoryAfterArmorOnly();
     checkAlignApproach();
+    checkHoverPositionHold();
     StateMachineConfig config;
     config.flight_height_m = 0.1f;
     config.target_distance_m = 0.5f;

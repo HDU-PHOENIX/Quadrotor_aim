@@ -267,6 +267,7 @@ void FlightStateMachine::reset() {
     motion_last_update_ = motion_last_position_at_ = {};
     motion_last_x_m_ = motion_last_y_m_ = motion_last_z_m_ = 0.0f;
     motion_last_speed_mps_ = 0.0;
+    resetHoverPositionHold();
     diagnostics_ = {};
 }
 
@@ -320,6 +321,8 @@ bool FlightStateMachine::needsArmorObservation() const {
 void FlightStateMachine::changeState(FlightState next,
                                      std::chrono::steady_clock::time_point now) {
     if (state_ == next) return;
+    if (state_ == FlightState::Takeoff && next != FlightState::Takeoff)
+        resetHoverPositionHold();
     state_ = next;
     state_started_ = now;
     diagnostics_.shape_probe_active = false;
@@ -327,8 +330,16 @@ void FlightStateMachine::changeState(FlightState next,
     diagnostics_.shape_probe_angular_speed_radps = 0.0f;
     diagnostics_.shape_probe_speed_mps = 0.0f;
     diagnostics_.shape_probe_yaw_radps = 0.0f;
-    if (next == FlightState::ArmorAlign) armor_aiming_.reset(now);
-    if (next == FlightState::Search) resetTrackingHistory(false);
+    if (next == FlightState::ArmorAlign) {
+        armor_aiming_.reset(now);
+        resetHoverPositionHold();
+    }
+    if (next == FlightState::Search) {
+        resetTrackingHistory(false);
+        resetHoverPositionHold();
+    }
+    if (next == FlightState::Land)
+        resetHoverPositionHold();
 }
 
 bool FlightStateMachine::freshAndUsable(const FcState& fc) const {
@@ -614,6 +625,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             if (height + config_.height_tolerance_m < config_.flight_height_m) {
                 // 应用层约定 vz > 0 为下降，所以起飞必须是负值。
                 command.vz = -config_.takeoff_speed_mps;
+                command = applyHoverPositionHold(fc, command, true, false);
             } else {
                 changeState(target.valid ? FlightState::Track : FlightState::Search, now);
             }
@@ -683,6 +695,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                 std::chrono::duration<float>(now - state_started_).count();
             if (land_elapsed < config_.landing_guard_seconds) {
                 command.vz = 0.0f;
+                command = applyHoverPositionHold(fc, command, true, false);
                 break;
             }
             // 停桨阈值必须使用光流/测距模块的离地距离。GLOBAL_POSITION_INT
@@ -701,6 +714,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             }
             // 降落阶段不再依赖目标识别，但仍持续检查心跳、光流和高度。
             command.vz = config_.landing_speed_mps;
+            command = applyHoverPositionHold(fc, command, true, false);
             break;
         }
 
