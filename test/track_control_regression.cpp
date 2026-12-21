@@ -1152,6 +1152,22 @@ void checkHoverPositionHold() {
               landing_descent.vz == landing_config.landing_speed_mps &&
               landing_descent.vx > 0.0f && landing_descent.vy > 0.0f,
           "进入下降阶段后保持原有下降速度并继续消除水平漂移");
+
+    StateMachineConfig search_config = config;
+    search_config.flight_height_m = 1.0f;
+    search_config.max_search_yaw_radps = 0.20f;
+    FcState search_fc = takeoff_fc;
+    search_fc.height_m = search_fc.optical_flow_distance_m = 1.0f;
+    search_fc.local_x_m = search_fc.local_y_m = 0.0f;
+    FlightStateMachine searching(search_config);
+    searching.update(search_fc, {}, time(0.30));
+    searching.update(search_fc, {}, time(0.31));
+    search_fc.local_x_m = search_fc.local_y_m = 0.10f;
+    const auto search_hold = searching.update(search_fc, {}, time(0.36));
+    check(searching.state() == FlightState::Search && search_hold.vx > 0.0f &&
+              search_hold.vy > 0.0f && search_hold.vz == 0.0f &&
+              search_hold.vyaw == search_config.max_search_yaw_radps,
+          "搜索旋转阶段保持原有高度和偏航控制并消除水平漂移");
 }
 
 int main() {

@@ -666,6 +666,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                                  : config_.max_vertical_speed_mps;
             }
             command.vyaw = config_.max_search_yaw_radps;
+            command = applyHoverPositionHold(fc, command, true, false);
             break;
         }
 
