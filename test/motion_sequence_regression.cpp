@@ -28,6 +28,254 @@ Clock::time_point timeAt(double seconds) {
     return start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
 }
 
+// 使用 NED 刚体平移与航向运动方程，并加入 0.15 秒速度响应延迟。
+void integrateMotion(FcState& fc, const FcCommand& command, double& yaw_speed, double dt) {
+    const double cosine = std::cos(fc.heading_rad);
+    const double sine = std::sin(fc.heading_rad);
+    const double north = -command.vx * cosine + command.vy * sine;
+    const double east = -command.vx * sine - command.vy * cosine;
+    const double alpha = 1.0 - std::exp(-dt / 0.15);
+    fc.local_vx_mps += static_cast<float>(alpha * (north - fc.local_vx_mps));
+    fc.local_vy_mps += static_cast<float>(alpha * (east - fc.local_vy_mps));
+    fc.local_vz_mps += static_cast<float>(alpha * (command.vz - fc.local_vz_mps));
+    yaw_speed += alpha * (-command.vyaw - yaw_speed);
+    fc.local_x_m += static_cast<float>(fc.local_vx_mps * dt);
+    fc.local_y_m += static_cast<float>(fc.local_vy_mps * dt);
+    fc.local_z_m += static_cast<float>(fc.local_vz_mps * dt);
+    fc.heading_rad += static_cast<float>(yaw_speed * dt);
+    fc.heading_rad = std::fmod(fc.heading_rad + 6.283185307f, 6.283185307f);
+}
+
+void checkRotatingSearch() {
+    StateMachineConfig config;
+    config.target_heading_rad = static_cast<float>(CV_PI);
+    config.max_search_yaw_radps = static_cast<float>(CV_PI / 3);
+    for (int hz : {10, 20}) {
+        FlightStateMachine machine(config);
+        FcState fc;
+        fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+        fc.local_position_valid = fc.heading_valid = true;
+        fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+        const double dt = 1.0 / hz;
+        double yaw_speed = 0;
+        machine.update(fc, {}, timeAt(0));
+        machine.update(fc, {}, timeAt(dt));
+        fc.local_x_m = 0.12f;
+        fc.local_y_m = -0.09f;
+        for (int step = 0; step < 6 * hz; ++step) {
+            const auto command = machine.update(fc, {}, timeAt((step + 2) * dt));
+            check(machine.state() == FlightState::Search && command.vyaw == config.max_search_yaw_radps &&
+                      command.vz == 0, "完整旋转期间保持搜索航向角速度和高度控制");
+            integrateMotion(fc, command, yaw_speed, dt);
+        }
+        const float remaining = std::hypot(fc.local_x_m, fc.local_y_m);
+        check(remaining < 0.05f, "持续旋转六秒后将十五厘米位置扰动减小至五厘米以内");
+        std::cout << hz << " Hz 旋转搜索运动学测试，六秒后水平偏差 " << remaining << " 米\n";
+    }
+}
+
+void checkHorizontalHold() {
+    StateMachineConfig config;
+    config.target_heading_rad = 0.0f;
+    config.search_timeout_seconds = 1.0f;
+    config.takeoff_speed_mps = 0.8f;
+    config.landing_speed_mps = 0.1f;
+    FcState fc;
+    fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+    fc.local_position_valid = fc.heading_valid = true;
+    fc.local_x_m = 4.0f;
+    fc.local_y_m = -2.0f;
+    fc.optical_flow_distance_m = 0.02f;
+    FlightStateMachine machine(config);
+    const auto update = [&](double seconds) { return machine.update(fc, {}, timeAt(seconds)); };
+    const auto near = [](float a, float b) { return std::abs(a - b) < 1e-6f; };
+    auto command = update(0);
+    check(command.vx == 0 && command.vy == 0 && command.vz == -config.takeoff_speed_mps,
+          "起飞参考点采用当前本地坐标");
+    fc.local_x_m += 0.10f;
+    fc.local_vy_mps = -0.10f;
+    fc.local_z_m = -0.4f;
+    command = update(0.5);
+    check(near(command.vx, 0.03f) && near(command.vy, -0.035f) &&
+              command.vz == -config.takeoff_speed_mps && command.vyaw == 0,
+          "起飞时按位置误差和实测速度反向纠偏，保持升高速度");
+
+    fc.local_vy_mps = 0;
+    fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+    update(1.0);
+    command = update(1.05);
+    check(machine.state() == FlightState::Search && command.vx == 0 && command.vy == 0,
+          "旋转搜索使用当前水平位置");
+    fc.local_x_m += 0.10f;
+    fc.heading_rad = static_cast<float>(CV_PI / 2);
+    fc.height_m -= 0.1f;
+    command = update(1.15);
+    check(near(command.vx, 0) && near(command.vy, -0.03f) &&
+              command.vyaw == config.max_search_yaw_radps && command.vz == -config.max_vertical_speed_mps,
+          "机头朝东时向北漂移需要向机体右侧修正，搜索转速和升降保持原值");
+    fc.local_y_m -= 0.3f;
+    command = update(1.4);
+    check(near(std::hypot(command.vx, command.vy), 0.06f), "斜向定点修正按水平合速度限幅");
+    fc.local_position_valid = false;
+    command = update(1.45);
+    check(command.vx == 0 && command.vy == 0 && command.vyaw == config.max_search_yaw_radps,
+          "本地定位失效时保留原搜索控制");
+    fc.local_position_valid = true;
+    fc.local_x_m += 2.0f;
+    command = update(1.50);
+    check(command.vx == 0 && command.vy == 0, "定位恢复后按当前位置重新建立参考");
+    fc.local_y_m += 1.0f;
+    command = update(1.55);
+    check(command.vx == 0 && command.vy == 0 && command.vyaw == config.max_search_yaw_radps,
+          "本地坐标突然重置时放弃旧参考，保留搜索旋转");
+    fc.local_y_m += 0.1f;
+    command = update(1.60);
+    check(near(command.vx, 0.03f) && near(command.vy, 0), "坐标重置后以新参考点继续定点");
+    fc.heading_rad = std::numeric_limits<float>::quiet_NaN();
+    command = update(1.65);
+    check(command.vx == 0 && command.vy == 0 && command.vyaw == config.max_search_yaw_radps,
+          "搜索航向读数无效时暂停水平修正");
+    fc.heading_rad = 0;
+    fc.local_x_m += 0.1f;
+    check(stopped(update(2.0)) && machine.state() == FlightState::Land,
+          "搜索超时时清除定点修正并按时进入降落");
+    check(stopped(update(2.05)), "降落独立记录当前位置");
+    fc.local_y_m += 0.1f;
+    command = update(2.1);
+    check(near(command.vy, 0.03f) && command.vz == 0 && !command.land_done,
+          "降落保护等待期间保持水平位置");
+    command = update(4.0);
+    check(near(command.vy, 0.03f) && command.vz == config.landing_speed_mps && !command.land_done,
+          "下降时沿用保护期间的参考点和配置的下降速度");
+    fc.optical_flow_distance_m = config.landing_height_m;
+    command = update(4.05);
+    check(stopped(command) && command.land_done && machine.state() == FlightState::Finished,
+          "光流到达停桨高度的当帧清除全部运动指令");
+}
+
+void checkVisualHover() {
+    StateMachineConfig config;
+    config.target_heading_rad = 0.0f;
+    FlightStateMachine machine(config);
+    FcState fc;
+    fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+    fc.local_position_valid = fc.heading_valid = true;
+    fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+    const VisionTarget guide{true, 0, 0, config.target_distance_m};
+    const ArmorTarget centered{true};
+    machine.update(fc, guide, timeAt(0));
+    machine.update(fc, guide, timeAt(0.05));
+    fc.local_x_m = 0.05f;
+    auto command = machine.update(fc, guide, timeAt(0.10));
+    check(machine.state() == FlightState::Track && command.vx > 0 && command.vy == 0,
+          "引导灯居中等待框口时修正水平漂移");
+    fc.heading_rad = 0.3f;
+    command = machine.update(fc, guide, timeAt(0.15));
+    check(command.vx == 0 && command.vyaw > 0 &&
+              std::abs(command.vy + command.vyaw * guide.z_m) < 1e-6f,
+          "恢复固定航向转向时释放定点参考，保持转向横移补偿");
+    fc.heading_rad = 0;
+    fc.local_y_m = 0.08f;
+    check(stopped(machine.update(fc, guide, timeAt(0.20), centered)),
+          "框口首次居中时使用新位置");
+    const FcState origin = fc;
+    fc.local_y_m += 0.03f;
+    command = machine.update(fc, guide, timeAt(0.25), centered);
+    check(machine.state() == FlightState::ArmorAlign && command.vy > 0 && command.vyaw == 0,
+          "框口居中等待确认时启用水平保持");
+    // 相同视觉、航向和实测速度下，只改变本地位置，检查原控制的四个速度分量。
+    const auto checkPriority = [&](FcState observation, const ArmorTarget& frame, const char* message) {
+        auto control = machine;
+        observation.local_y_m = origin.local_y_m;
+        const auto expected = control.update(observation, guide, timeAt(0.30), frame);
+        check(!stopped(expected), "优先级验证需要正在执行的修正指令");
+        for (float side : {-1.0f, 1.0f}) {
+            auto displaced = machine;
+            observation.local_x_m = origin.local_x_m + side * 0.04f;
+            observation.local_y_m = origin.local_y_m + side * 0.03f;
+            const auto actual = displaced.update(observation, guide, timeAt(0.30), frame);
+            check(actual.vx == expected.vx && actual.vy == expected.vy &&
+                  actual.vz == expected.vz && actual.vyaw == expected.vyaw, message);
+        }
+    };
+    ArmorTarget offset = centered;
+    offset.error_x_px = 4.0f;
+    offset.center_ray.x = 0.02f;
+    offset.bearing_error_rad = std::atan(offset.center_ray.x);
+    checkPriority(fc, offset, "框口居中修正不受同向或反向位置偏差影响");
+    auto braking = fc;
+    braking.local_vy_mps = 0.1f;
+    checkPriority(braking, centered, "框口居中后保留原有横向制动");
+    auto turning = fc;
+    turning.heading_rad = static_cast<float>(CV_PI / 360.0);
+    checkPriority(turning, centered, "半度航向微调时保持转向与横移的比例");
+    offset.error_x_px = -4.0f;
+    offset.center_ray.x = -0.02f;
+    offset.bearing_error_rad = std::atan(offset.center_ray.x);
+    checkPriority(turning, offset, "转向横移与视觉反馈接近相消时仍优先保持航向控制");
+    ArmorTarget lower = centered;
+    lower.error_y_px = 4.0f;
+    lower.center_ray.y = 0.02f;
+    lower.elevation_error_rad = std::atan(lower.center_ray.y);
+    checkPriority(fc, lower, "框口升降调整期间保持原有指令");
+    auto small_error = machine;
+    offset.error_x_px = -0.25f;
+    offset.center_ray.x = -0.00125f;
+    offset.bearing_error_rad = std::atan(offset.center_ray.x);
+    const auto residual = small_error.update(fc, guide, timeAt(0.30), offset);
+    check(std::abs(residual.vy - command.vy) < 1e-6f, "同向微小残余不重复增加定点速度");
+    auto resumed = machine;
+    resumed.update(turning, guide, timeAt(0.30), centered);
+    check(stopped(resumed.update(fc, guide, timeAt(0.31), centered)),
+          "航向微调结束后重新记录悬停位置");
+    auto drifted = fc;
+    drifted.local_y_m += 0.01f;
+    check(resumed.update(drifted, guide, timeAt(0.32), centered).vy > 0,
+          "恢复悬停后继续抑制新参考点附近的漂移");
+    check(stopped(machine.update(fc, {}, timeAt(0.30))), "两种观测均丢失时保留原有停止保护");
+    fc.local_x_m += 0.1f;
+    check(stopped(machine.update(fc, guide, timeAt(0.35), centered)),
+          "重新获得视觉参考时清除旧悬停坐标");
+    fc.local_x_m += 0.02f;
+    for (int i = 1; i <= 4; ++i)
+        command = machine.update(fc, guide, timeAt(0.35 + i * 0.05), centered);
+    check(machine.state() == FlightState::FlyForward && command.vx == -config.advance_speed_mps,
+          "完成稳定确认后当帧解除位置保持并按配置前飞");
+}
+
+void checkHoverProjection(const RuntimeConfig& runtime) {
+    auto config = runtime.flight;
+    FcState fc;
+    fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+    fc.local_position_valid = fc.heading_valid = true;
+    fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+    fc.heading_rad = static_cast<float>(CV_PI);
+    config.target_heading_rad = fc.heading_rad;
+    const float depth = config.target_distance_m;
+    const cv::Point2f guide_ray(config.guide_ray_x, config.guide_ray_y);
+    const VisionTarget guide{true, guide_ray.x * depth, guide_ray.y * depth, depth};
+    ArmorResult frame;
+    frame.found = true;
+    frame.pixel_center = {160.0f, 180.0f * (0.5f + runtime.armor_target_y_offset_ratio)};
+    const auto centered = makeArmorTarget(frame, {320, 180}, runtime.camera_matrix, runtime.dist_coeffs,
+                                          runtime.armor_target_y_offset_ratio);
+    check(centered.valid, "使用标定参数计算框口目标射线");
+    for (const auto& target : {ArmorTarget{}, centered}) {
+        FlightStateMachine machine(config);
+        machine.update(fc, guide, timeAt(0));
+        machine.update(fc, guide, timeAt(0.05), target);
+        auto displaced = fc;
+        displaced.local_x_m += 0.05f * std::cos(fc.heading_rad);
+        displaced.local_y_m += 0.05f * std::sin(fc.heading_rad);
+        const auto command = machine.update(displaced, guide, timeAt(0.10), target);
+        const auto ray = target.valid ? target.center_ray : guide_ray;
+        check(command.vx > 0 && command.vyaw == 0 &&
+              std::abs(command.vy - command.vx * ray.x) < 1e-6f &&
+              std::abs(command.vz + command.vx * ray.y) < 1e-6f,
+              "前后定点修正按当前引导灯或框口射线同步补偿横移和高度");
+    }
+}
+
 struct Scenario {
     StateMachineConfig config;
     FlightStateMachine machine;
@@ -136,22 +384,8 @@ struct Scenario {
                   "面积确认当帧开始计时，持续时间大于零时继续前飞");
     }
 
-    // 使用 NED 刚体平移与航向运动方程，并加入 0.15 秒速度响应延迟。
     void stepMotion(double dt) {
-        const double cosine = std::cos(fc.heading_rad);
-        const double sine = std::sin(fc.heading_rad);
-        const double north = -command.vx * cosine + command.vy * sine;
-        const double east = -command.vx * sine - command.vy * cosine;
-        const double alpha = 1.0 - std::exp(-dt / 0.15);
-        fc.local_vx_mps += static_cast<float>(alpha * (north - fc.local_vx_mps));
-        fc.local_vy_mps += static_cast<float>(alpha * (east - fc.local_vy_mps));
-        fc.local_vz_mps += static_cast<float>(alpha * (command.vz - fc.local_vz_mps));
-        yaw_speed += alpha * (-command.vyaw - yaw_speed);
-        fc.local_x_m += static_cast<float>(fc.local_vx_mps * dt);
-        fc.local_y_m += static_cast<float>(fc.local_vy_mps * dt);
-        fc.local_z_m += static_cast<float>(fc.local_vz_mps * dt);
-        fc.heading_rad += static_cast<float>(yaw_speed * dt);
-        fc.heading_rad = std::fmod(fc.heading_rad + 6.283185307f, 6.283185307f);
+        integrateMotion(fc, command, yaw_speed, dt);
         update(seconds + dt);
     }
 
@@ -869,9 +1103,13 @@ void checkRuntimeConfiguration() {
 }  // namespace
 
 int main() {
+    checkRotatingSearch();
+    checkHorizontalHold();
+    checkVisualHover();
     RuntimeConfig runtime;
     check(loadRuntimeConfig("config/fly_config.yaml", "config/camera_config.yaml",
                             "config/armor_config.yaml", runtime), "加载正式运动配置");
+    checkHoverProjection(runtime);
     checkRuntimeConfiguration();
     // 固定平面每 50 毫秒接近 1 厘米，面积确认后还要覆盖延迟和扰动恢复。
     auto motion = runtime.flight;

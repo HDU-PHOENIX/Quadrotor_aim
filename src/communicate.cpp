@@ -190,7 +190,6 @@ bool Communicate::init(const CommunicateConfig& config, const std::atomic<bool>*
         optical_flow_distance_received_at_ = {};
         heartbeat_received_at_ = {};
         local_position_received_at_ = {};
-        heading_received_at_ = {};
         ack_generation_ = 0;
         last_ack_command_ = 0;
         last_ack_result_ = 255;
@@ -252,7 +251,7 @@ FcState Communicate::readStateLocked(std::chrono::steady_clock::time_point now) 
     result.local_position_valid = result.local_position_valid &&
         isFresh(local_position_received_at_, now, std::chrono::milliseconds(500));
     result.heading_valid = result.heading_valid &&
-        isFresh(heading_received_at_, now, std::chrono::seconds(1));
+        isFresh(result.heading_received_at, now, std::chrono::seconds(1));
     return result;
 }
 
@@ -549,7 +548,7 @@ void Communicate::consumeBytes(const uint8_t* data, size_t size) {
                         float heading = yaw < 0.0f ? yaw + kTwoPi : yaw;
                         if (heading >= kTwoPi) heading = 0.0f;
                         latest_state_.heading_rad = heading;
-                        heading_received_at_ = now;
+                        latest_state_.heading_received_at = now;
                     }
                     state_cv_.notify_all();
                 } else if (msgid == kLocalPositionNedId &&

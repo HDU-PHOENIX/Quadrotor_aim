@@ -570,7 +570,7 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
                           double offset_sign = 0.0, double initial_angle = 0.0,
                           PassageTrigger expected = PassageTrigger::Area, BarOcclusion occlusion = BarOcclusion::None,
                           int periods_per_frame = 1, double initial_guide_x_m = 0.0,
-                          bool delayed_vision = false) {
+                          bool delayed_vision = false, double drift_side = 0.0) {
     const bool side_obstacles = occlusion != BarOcclusion::None;
     const bool intermittent = occlusion == BarOcclusion::Intermittent;
     RuntimeConfig runtime = supplied;
@@ -588,7 +588,10 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
     FlightVision vision(runtime, {320, 180});
     ArmorTracker tracker;
     cv::Vec3d camera(offset_sign * 0.05, offset_sign * 0.04, 0.0), speed(0.0, 0.0, 0.0);
-    if (initial_guide_x_m != 0.0) {
+    if (drift_side != 0.0) {
+        // 从测距上界内侧开始，让固定航向先接管，再施加一次向后和侧向的速度扰动。
+        camera = {drift_side * 0.035 - 0.024, -0.025, plane_z - 0.59};
+    } else if (initial_guide_x_m != 0.0) {
         // 将边缘观测的相机坐标转换到固定框所在的世界坐标，航向偏差由场景给定。
         const double depth = 0.54;
         camera[0] = -initial_guide_x_m * std::cos(initial_angle) - depth * std::sin(initial_angle);
@@ -607,6 +610,8 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
     bool committed = false, backward = false, landed = false, crossed = false;
     bool tail_cleared_before_backward = false, observation_lost_after_commit = false;
     bool disturbed = false, corrected = false;
+    double drift_at = -1.0, farthest = 0.0;
+    int outside_frames = 0, approaching_frames = 0;
     bool single_orbit = false, pair_orbit = false, reached_distance = false, single_approach = false;
     double alignment_at = -1.0, orbit_at = -1.0;
     double turn_started = -1.0, heading_in_range = -1.0, center_in_range = -1.0;
@@ -618,6 +623,10 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
     ArmorTarget previous_armor;
     for (int step = 0; step < 1200 && machine.state() != FlightState::Finished; ++step) {
         const double seconds = step * dt;
+        if (drift_side != 0.0 && drift_at < 0.0 && machine.state() == FlightState::ArmorAlign) {
+            speed += cv::Vec3d(drift_side * 0.10, drift_side * 0.06, -0.72);
+            drift_at = seconds;
+        }
         // 进入前飞后的首个周期施加一次侧向和垂直速度扰动，后续图像随实际运动变化。
         if (offset_sign != 0.0 && !disturbed && machine.state() == FlightState::FlyForward) {
             speed[0] += offset_sign * 0.10;
@@ -686,6 +695,12 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
             if (observing) std::swap(previous_armor, observation);
         }
         command = machine.update(fc, guide, timeAt(160.0 + seconds), observation);
+        if (drift_at >= 0.0 && machine.state() == FlightState::ArmorAlign && guide.valid &&
+            guide.z_m > runtime.flight.target_distance_m + runtime.flight.distance_tolerance_m) {
+            farthest = std::max(farthest, static_cast<double>(guide.z_m));
+            ++outside_frames;
+            if (command.vx < 0.0f) ++approaching_frames;
+        }
         if (fixed_heading && guide.valid && previous != FlightState::Takeoff &&
             guide.z_m <= runtime.flight.target_distance_m + runtime.flight.distance_tolerance_m)
             reached_distance = true;
@@ -742,6 +757,26 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
         }
         if (previous != FlightState::FlyForward && machine.state() == FlightState::FlyForward) {
             check(flight_started < 0.0, "真实投影前飞行程只记录一次起始时间");
+            if (drift_side != 0.0) {
+                const auto& limits = runtime.flight;
+                const auto& aim = machine.diagnostics().armor;
+                check(drift_at >= 0.0 && outside_frames > 0 && approaching_frames == outside_frames,
+                      "侧向及后向扰动导致测距超出上界，在可控偏差下持续恢复距离");
+                check(seconds - drift_at <= 1.4 + 1e-6, "漂移后在限定时间内完成居中并进入前飞");
+                check(aim.centered && aim.motion_settled && aim.confirmation_count >= 3 &&
+                      std::abs(aim.predicted_x_px) <= limits.armor.center_tolerance_px &&
+                      std::abs(aim.predicted_y_px) <= limits.armor.center_tolerance_px,
+                      "恢复距离后仍需当前和预测中心均达标，且通过运动和多帧确认");
+                const double right = speed[0] * std::cos(heading) - speed[2] * std::sin(heading);
+                const double depth = std::min(guide.z_m, limits.target_distance_m);
+                check(std::abs(right) * limits.armor.response_seconds <= 0.5 * depth * limits.guide_tolerance_x &&
+                      std::abs(speed[1]) * limits.armor.response_seconds <= 0.5 * depth * limits.guide_tolerance_y,
+                      "进入前飞时横向和升降的剩余位移不超过各自容差的一半");
+                std::cout << "漂移恢复 方向=" << drift_side << " 频率=" << 1.0 / dt
+                          << " 延迟帧数=" << delayed_vision << " 最大深度=" << farthest
+                          << " 接近帧数=" << approaching_frames << "/" << outside_frames
+                          << " 进入前飞用时=" << seconds - drift_at << '\n';
+            }
             check(guide.valid && guide.z_m >= runtime.flight.target_distance_m - runtime.flight.distance_tolerance_m &&
                       guide.z_m <= runtime.flight.target_distance_m + runtime.flight.distance_tolerance_m,
                   "穿框起点的当前引导灯测距位于目标距离带内");
@@ -890,7 +925,7 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
     check(observations >= 8, "穿框行程使用多次正式图像检测观测");
     if (expected == PassageTrigger::EarlyRetreat)
         check(!tail_cleared_before_backward, "半速下提前计时的反例应能检出机尾未通过框面");
-    else if (side_obstacles || passage_seconds >= 1.0)
+    else if (drift_side != 0.0 || side_obstacles || passage_seconds >= 1.0)
         check(crossed && tail_cleared_before_backward, "完整穿越场景中机尾通过框面后才后退");
     const double expected_backward = committed ? committed_at + passage_seconds
         : flight_started + runtime.flight.advance_timeout_seconds;
@@ -1123,6 +1158,11 @@ int main() {
                                  PassageTrigger::Either, BarOcclusion::None, periods);
     auto directed = passage;
     directed.flight.target_heading_rad = site.flight.target_heading_rad;
+    for (double side : {-1.0, 1.0})
+        for (int periods : {1, 2})
+            for (bool delay : {false, true})
+                checkRenderedPassage(site, site.flight.advance_duration_seconds, false, 0.0, 0.0,
+                                     PassageTrigger::Either, BarOcclusion::None, periods, 0.0, delay, side);
     for (int periods : {1, 2})
         for (double sign : {-1.0, 1.0})
             checkRenderedPassage(directed, directed.flight.advance_duration_seconds, false, sign, 0.0,

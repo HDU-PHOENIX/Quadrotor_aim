@@ -34,6 +34,8 @@ struct FcState {
     // ATTITUDE.yaw：本地 NED 坐标中的航向，顺时针为正，范围 [0, 2π)。
     float heading_rad = 0.0f;
     bool heading_valid = false;
+    // 同一条 ATTITUDE 消息被多个控制周期读取时，采样时刻保持不变。
+    std::chrono::steady_clock::time_point heading_received_at{};
 
     bool hasPreflightTelemetry() const {
         return heartbeat_valid && optical_flow_distance_valid && local_position_valid && heading_valid;
@@ -117,7 +119,6 @@ private:
     std::chrono::steady_clock::time_point optical_flow_distance_received_at_{};
     std::chrono::steady_clock::time_point heartbeat_received_at_{};
     std::chrono::steady_clock::time_point local_position_received_at_{};
-    std::chrono::steady_clock::time_point heading_received_at_{};
     uint64_t ack_generation_ = 0;
     uint16_t last_ack_command_ = 0;
     uint8_t last_ack_result_ = 255;

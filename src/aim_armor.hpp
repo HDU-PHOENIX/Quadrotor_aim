@@ -84,6 +84,8 @@ private:
 // 通过中心位置与移动速度控制 yaw 和高度，短窗口确认后完成。
 class ArmorAiming {
 public:
+    // 垂直角度误差换算为升降速度，单位米/秒/弧度。
+    static constexpr float kVerticalGain = 0.60f;
     explicit ArmorAiming(ArmorAimConfig config = {});
     void reset(std::chrono::steady_clock::time_point now);
     FcCommand update(const ArmorTarget& target,

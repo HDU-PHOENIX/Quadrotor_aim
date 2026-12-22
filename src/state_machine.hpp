@@ -229,11 +229,22 @@ private:
 
     // 视觉反馈和运动计算由 flight_control.cpp 实现。
     float clamp(float value, float limit) const;
-    static float approachScale(const ArmorTarget& armor, float tolerance);
+    std::optional<cv::Point2f> visualHoldRay(const VisionTarget& guide, const ArmorTarget& armor,
+                                            const FcCommand& command) const;
+    void applyHorizontalHold(const FcState& fc, FcCommand& command,
+                             std::optional<cv::Point2f> ray = std::nullopt);
+    float approachSpeed(const VisionTarget& guide, const ArmorTarget& armor, float forward,
+                        float right, float down, bool visual_ready) const;
     bool headingReady() const;
     float headingRate() const;
+    float turnWeight() const;
     float applyHeadingTurn(FcCommand& command, const VisionTarget& guide, float ray_x,
-                           float bearing_error, float right_speed = 0.0f) const;
+                           float bearing_error, float right_speed = 0.0f,
+                           std::optional<float> gate_slip = std::nullopt) const;
+    FcCommand steerGate(FcCommand command, const VisionTarget& guide, cv::Point2f ray,
+                        float bearing, float forward, float right, bool full_gate) const;
+    FcCommand bridgeArmorLoss(const FcState& fc, const VisionTarget& guide,
+                              std::chrono::steady_clock::time_point now, FcCommand tracking);
     void captureMotionReference(const FcState& fc);
     struct GuideFrame;
     struct GuideAlignment;
@@ -259,6 +270,12 @@ private:
     double retreat_timeout_seconds_;
     FlightState state_ = FlightState::Takeoff;
     std::chrono::steady_clock::time_point state_started_{};
+    // 本段定点期间的北向、东向坐标，独立于穿框和后退的轨迹参考。
+    struct HorizontalHold {
+        cv::Point2f origin_m;
+        cv::Point2f previous_m;
+    };
+    std::optional<HorizontalHold> horizontal_hold_;
     std::chrono::steady_clock::time_point last_target_seen_{};
     std::chrono::steady_clock::time_point front_stable_started_{};
     std::deque<std::pair<std::chrono::steady_clock::time_point, float>> ellipse_ratio_samples_;
@@ -273,9 +290,19 @@ private:
     std::chrono::steady_clock::time_point last_single_bar_{};
     std::chrono::steady_clock::time_point last_pair_at_{};
     std::chrono::steady_clock::time_point pair_front_since_{};
+    // 仅用于定向时短暂漏检的速度修正，独立于真实框口的稳定确认。
+    struct GateReference {
+        cv::Point2f offset_m;
+        cv::Point2f target_angles;
+        float depth_m;
+        std::chrono::steady_clock::time_point observed_at;
+    };
+    std::optional<GateReference> gate_reference_;
     bool close_tracking_ = false;
     // 进入测距范围后记录当前航向相对目标的最短角差，重新搜索时清除。
     std::optional<float> heading_error_rad_;
+    std::chrono::steady_clock::time_point heading_at_{};
+    std::optional<float> measured_yaw_radps_;
     bool correcting_oblique_ = false;
     bool forward_handoff_complete_ = false;
     bool passage_visual_finished_ = false;

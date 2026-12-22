@@ -30,10 +30,19 @@ constexpr float kTrackHoldIntegralLimitMps = 0.04f;
 constexpr float kTrackHoldIntegralLimit = kTrackHoldIntegralLimitMps / kTrackHoldIntegralGain;
 constexpr float kTrackHoldDistanceWindowM = 0.10f;
 
+// 本地水平定点使用位置反馈和实测速度阻尼，限制合成修正速度。
+constexpr float kHoldPositionGain = 0.30f;
+constexpr float kHorizontalVelocityDamping = 0.35f;
+constexpr float kHoldSpeedLimitMps = 0.06f;
+constexpr float kHoldMaxPositionStepM = 0.50f;
+// 用跟踪死区对应的定点速度区分实际修正和微小残余指令。
+constexpr float kHoldIdleSpeedMps = kHoldPositionGain * kTrackLateralDeadbandM;
+
 // 框口居中与穿越共用的横移反馈增益，单位米/秒/弧度。
 constexpr float kPassageLateralGain = 0.44f;
 // 一度以内开始确认正面稳定性，容差内仍按当前航向误差修正。
 constexpr float kHeadingToleranceRad = static_cast<float>(CV_PI / 180.0);
+constexpr float kFullTurnRad = static_cast<float>(5.0 * CV_PI / 180.0);
 constexpr float kHeadingGain = 2.0f;
 // 回正时让航向和水平视线在相近的时间内收敛，前飞沿用原有航向增益。
 constexpr float kTurnGain = 2.8f;
@@ -51,6 +60,11 @@ float smooth(float previous, float sample, float weight) {
     return weight * sample + (1.0f - weight) * previous;
 }
 
+float smoothStep(float fraction) {
+    const float t = std::clamp(fraction, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 double componentScale(double speed, double limit) {
     return std::abs(speed) > limit ? limit / std::abs(speed) : 1.0;
 }
@@ -66,18 +80,31 @@ struct BodyVelocity {
     float right;
 };
 
+BodyVelocity toBodyVelocity(float north, float east, float heading_rad) {
+    const float c = std::cos(heading_rad), s = std::sin(heading_rad);
+    return {north * c + east * s, -north * s + east * c};
+}
+
 BodyVelocity bodyVelocity(const FcState& fc) {
-    const float c = std::cos(fc.heading_rad), s = std::sin(fc.heading_rad);
-    return {fc.local_vx_mps * c + fc.local_vy_mps * s,
-            -fc.local_vx_mps * s + fc.local_vy_mps * c};
+    return toBodyVelocity(fc.local_vx_mps, fc.local_vy_mps, fc.heading_rad);
+}
+
+bool validVelocity(const FcState& fc, BodyVelocity measured) {
+    return fc.local_position_valid && fc.heading_valid && std::isfinite(measured.forward) &&
+           std::isfinite(measured.right) && std::isfinite(fc.local_vz_mps);
+}
+
+float lateralDamping(float gain, float response, float depth) {
+    const float travel = gain * response;
+    return travel > 0.0f ? travel / std::max(depth, travel) : 0.0f;
 }
 
 float gateRightSpeed(const StateMachineConfig& config, const ArmorTarget& armor,
                      BodyVelocity measured, float forward_speed) {
     // 沿框中心射线运动时横向余速为零，机头旋转引起的图像移动不参与制动。
     const float drift = measured.right - measured.forward * armor.center_ray.x;
-    const float travel = kPassageLateralGain * config.armor.response_seconds;
-    const float damping = travel > 0.0f ? travel / std::max(config.target_distance_m, travel) : 0.0f;
+    const float damping = lateralDamping(kPassageLateralGain, config.armor.response_seconds,
+                                         config.target_distance_m);
     // 横移前馈随前进速度和框中心射线变化，优先保留纠偏与侧滑制动。
     const float correction = kPassageLateralGain * armor.bearing_error_rad - damping * drift;
     return withFeedforward(correction, forward_speed * armor.center_ray.x, config.max_lateral_speed_mps);
@@ -293,15 +320,116 @@ float FlightStateMachine::clamp(float value, float limit) const {
     return std::max(-limit, std::min(limit, value));
 }
 
-float FlightStateMachine::approachScale(const ArmorTarget& armor, float tolerance) {
-    const float error = std::max(std::abs(armor.error_x_px), std::abs(armor.error_y_px));
-    // 仅用于 ARMOR_ALIGN 阶段的低速接近。
-    return tolerance > 0.0f ? std::clamp(2.0f - error / (2.0f * tolerance), 0.0f, 1.0f)
-                            : (error == 0.0f ? 1.0f : 0.0f);
+std::optional<cv::Point2f> FlightStateMachine::visualHoldRay(const VisionTarget& guide,
+                                                          const ArmorTarget& armor,
+                                                          const FcCommand& command) const {
+    const bool facing = config_.target_heading_rad ? headingReady() : diagnostics_.front_alignment_complete;
+    if (!facing || !config_.inApproachRange(guide) || diagnostics_.shape_probe_active) return std::nullopt;
+    // 转向补偿与视觉横移可能相消，单独检查偏航对应的切向速度。
+    if (std::max({std::abs(command.vx), std::abs(command.vy), std::abs(command.vz),
+                  std::abs(command.vyaw) * guide.z_m}) > kHoldIdleSpeedMps) return std::nullopt;
+    if (armor.valid) {
+        if (armor.partial || !diagnostics_.armor.centered) return std::nullopt;
+        return armor.center_ray;
+    }
+    if (std::abs(guide.x_m - config_.guide_ray_x * guide.z_m) > config_.guide_tolerance_x * guide.z_m ||
+        std::abs(guide.y_m - config_.guide_ray_y * guide.z_m) > config_.guide_tolerance_y * guide.z_m)
+        return std::nullopt;
+    return cv::Point2f(config_.guide_ray_x, config_.guide_ray_y);
+}
+
+void FlightStateMachine::applyHorizontalHold(const FcState& fc, FcCommand& command,
+                                             std::optional<cv::Point2f> ray) {
+    if (!fc.local_position_valid || !fc.heading_valid || !std::isfinite(fc.heading_rad) ||
+        !std::isfinite(fc.local_x_m) || !std::isfinite(fc.local_y_m) ||
+        !std::isfinite(fc.local_vx_mps) || !std::isfinite(fc.local_vy_mps)) {
+        horizontal_hold_.reset();
+        return;
+    }
+    const cv::Point2f position(fc.local_x_m, fc.local_y_m);
+    // 定位估计器可能在有效标志不变时重置坐标。只检查相邻位移，允许缓慢漂移累积。
+    if (!horizontal_hold_ || cv::norm(position - horizontal_hold_->previous_m) > kHoldMaxPositionStepM) {
+        horizontal_hold_ = HorizontalHold{position, position};
+        return;
+    }
+    horizontal_hold_->previous_m = position;
+
+    // 旋转搜索期间参考点固定在本地坐标系，每帧按当前航向转换到机体系。
+    cv::Point2f correction = (horizontal_hold_->origin_m - position) * kHoldPositionGain;
+    // 视觉控制已有速度反馈，悬停时只补充位置误差。
+    if (!ray) correction -= cv::Point2f(fc.local_vx_mps, fc.local_vy_mps) * kHorizontalVelocityDamping;
+    const float speed = std::hypot(correction.x, correction.y);
+    correction *= static_cast<float>(componentScale(speed, kHoldSpeedLimitMps));
+    const auto body = toBodyVelocity(correction.x, correction.y, fc.heading_rad);
+
+    // 应用层前进和右移为负。起飞、搜索和降落独立保持水平位置。
+    if (!ray) {
+        command.vx = clamp(-body.forward, config_.max_forward_speed_mps);
+        command.vy = clamp(-body.right, config_.max_lateral_speed_mps);
+        return;
+    }
+
+    // 微小残余指令与定点同向时仅补足差值，反向时保留视觉指令。
+    const auto supplement = [](float original, float requested) {
+        if (original * requested < 0.0f || std::abs(requested) <= std::abs(original)) return 0.0f;
+        return requested - original;
+    };
+    const float limit = std::min(config_.max_forward_speed_mps, config_.front_observe_forward_speed_mps);
+    const float delta_vx = supplement(command.vx, clamp(-body.forward, limit));
+    // 只为新增的前后速度补偿水平和垂直视线，原有转向补偿保持不变。
+    const float lateral = clamp(-body.right + delta_vx * ray->x, config_.max_lateral_speed_mps);
+    const float delta_vy = supplement(command.vy, lateral);
+    const float scale = componentScale(std::hypot(delta_vx, delta_vy), kHoldSpeedLimitMps);
+    command.vx += scale * delta_vx;
+    command.vy += scale * delta_vy;
+    command.vz = withFeedforward(command.vz, -scale * delta_vx * ray->y, config_.max_vertical_speed_mps);
+}
+
+float FlightStateMachine::approachSpeed(const VisionTarget& guide, const ArmorTarget& armor,
+                                        float forward, float right, float down, bool visual_ready) const {
+    if (config_.inApproachRange(guide)) return 0.0f;
+    const float limit = std::min(config_.front_observe_forward_speed_mps, config_.max_forward_speed_mps);
+    const float distance_error = guide.z_m - config_.target_distance_m;
+    const float radial = clamp(StateMachineConfig::kTrackPositionGain * distance_error, limit);
+    if (distance_error < 0.0f) return -radial;
+
+    const auto& aim = diagnostics_.armor;
+    const float tolerance = config_.armor.center_tolerance_px;
+    const float observed = std::max(std::abs(armor.error_x_px), std::abs(armor.error_y_px));
+    const float predicted = std::max(std::abs(aim.predicted_x_px), std::abs(aim.predicted_y_px));
+    // 两倍容差以内保持接近速度，四倍容差以外优先居中。
+    const auto scale = [](float error, float band) {
+        return band > 0.0f ? std::clamp(2.0f - error / (2.0f * band), 0.0f, 1.0f)
+                           : (error == 0.0f ? 1.0f : 0.0f);
+    };
+    if (!config_.target_heading_rad) {
+        if (!visual_ready || !aim.motion_settled || predicted > 2.0f * tolerance) return 0.0f;
+        return -radial * scale(observed, tolerance);
+    }
+
+    // 固定航向模式同步调整距离和中心。剔除沿视线接近的分量，按预计侧滑和升降位移限速。
+    const float response = config_.armor.response_seconds;
+    const float horizontal = std::abs(right - forward * armor.center_ray.x) * response;
+    const float vertical = std::abs(down - forward * armor.center_ray.y) * response;
+    const float correction = std::min({scale(std::max(observed, predicted), tolerance),
+                                       scale(horizontal, guide.z_m * config_.guide_tolerance_x),
+                                       scale(vertical, guide.z_m * config_.guide_tolerance_y)});
+    // 预留当前前向速度的响应行程，剩余距离按两个响应周期收敛。
+    const float speed = response > 0.0f
+        ? std::clamp(0.5f * (distance_error / response - std::max(0.0f, forward)), 0.0f, limit)
+        : radial;
+    return -speed * correction * (1.0f - turnWeight());
 }
 
 bool FlightStateMachine::headingReady() const {
     return heading_error_rad_ && std::abs(*heading_error_rad_) <= kHeadingToleranceRad;
+}
+
+float FlightStateMachine::turnWeight() const {
+    // 中等角度仍需快速回正，接近容差时让增强量和变化率共同归零。
+    const float t = smoothStep((std::abs(heading_error_rad_.value_or(0.0f)) - kHeadingToleranceRad) /
+                               (kFullTurnRad - kHeadingToleranceRad));
+    return t * (2.0f - t);
 }
 
 float FlightStateMachine::headingRate() const {
@@ -312,27 +440,42 @@ float FlightStateMachine::headingRate() const {
 }
 
 float FlightStateMachine::applyHeadingTurn(FcCommand& command, const VisionTarget& guide, float ray_x,
-                                            float bearing_error, float right_speed) const {
+                                            float bearing_error, float right_speed,
+                                            std::optional<float> gate_slip) const {
     // 仅有框口时按距离上界估算转向所需的横移，前后速度保持为零。
     const float depth = guide.valid ? guide.z_m : config_.target_distance_m + config_.distance_tolerance_m;
-    // 直接按当前视线角和深度修正横移，避免切换观测时沿用另一种目标的运动历史。
-    const bool turning = !headingReady();
+    const float weight = turnWeight();
     const float requested = headingRate();
     const float lateral_limit = config_.max_lateral_speed_mps;
-    const float feedback = clamp(turning ? command.vx * ray_x - kTurnGain * depth * bearing_error
-                                         : command.vy, lateral_limit);
-    // 转向期间合成后共同限幅，进入航向容差后优先保留居中和制动所需的横移速度。
-    const float reserve = !turning && requested * feedback < 0.0f ? std::abs(feedback) : 0.0f;
+    const float response = config_.armor.response_seconds;
     const float edge_scale = outwardMotionScale(bearing_error);
-    float yaw = clamp(requested, (lateral_limit - reserve) / depth);
+    float yaw = clamp(requested, lateral_limit / depth);
     if (bearing_error * yaw > 0.0f) yaw *= edge_scale;
+    // 航向确认仍使用一度容差，转向和精细居中之间连续改变修正力度。
+    float turn_feedback = command.vx * ray_x - kTurnGain * depth * bearing_error;
+    // 引导灯采用已滤波的观测速度，框口采用机体实测速度，各自只制动一次。
+    if (!gate_slip) turn_feedback -= kTrackLateralDampingGain * filtered_lateral_rate_mps_;
+    float feedback = smooth(command.vy, turn_feedback, weight);
+    float slip = gate_slip.value_or(0.0f);
+    if (response > 0.0f && slip != 0.0f) {
+        // 扣除已实现的同向转向分量，静止或逆向移动时不产生额外驱动。
+        const float tangent = measured_yaw_radps_.value_or(yaw) * depth * (1.0f + ray_x * ray_x);
+        slip -= std::clamp(tangent, std::min(0.0f, slip), std::max(0.0f, slip));
+        const float damping = lateralDamping(kPassageLateralGain, response, depth);
+        // 余速在响应时间内足以越过中心时，额外抑制超出剩余距离的速度。
+        const float excess = std::max(0.0f, std::abs(slip) - depth * std::abs(bearing_error) / response);
+        feedback += damping * slip +
+                    std::max(0.0f, kHorizontalVelocityDamping - damping) * std::copysign(excess, slip);
+    }
+    feedback = clamp(feedback, lateral_limit);
+    const float reserve = requested * feedback < 0.0f ? (1.0f - weight) * std::abs(feedback) : 0.0f;
+    yaw = clamp(yaw, (lateral_limit - reserve) / depth);
     const float forward_limit = std::min(config_.max_forward_speed_mps, config_.front_observe_forward_speed_mps);
     // 横移速度的方向滞后于机头转动，形成向外的径向漂移。只在转向且距离偏远时补偿。
-    const float response = config_.armor.response_seconds;
     float drift = 0.0f;
-    if (turning && guide.valid && depth > config_.target_distance_m && response > 0.0f) {
-        drift = std::clamp(yaw * clamp(right_speed, lateral_limit) * response, 0.0f,
-                           (depth - config_.target_distance_m) / response);
+    if (weight > 0.0f && guide.valid && depth > config_.target_distance_m && response > 0.0f) {
+        drift = weight * std::clamp(yaw * clamp(right_speed, lateral_limit) * response, 0.0f,
+                                    (depth - config_.target_distance_m) / response);
     }
     const float desired_vx = command.vx + yaw * depth * ray_x;
     const float vx = guide.valid ? clamp(desired_vx - drift, forward_limit) : 0.0f;
@@ -357,47 +500,80 @@ FcCommand FlightStateMachine::alignArmor(const FcState& fc, const VisionTarget& 
                                         const ArmorTarget& armor, bool front, FcCommand command) {
     // yaw 可以抵消画面横移。用飞控速度检查响应时间内仍会产生的侧向和高度位移。
     const BodyVelocity measured = bodyVelocity(fc);
-    const bool velocity_valid = fc.local_position_valid && fc.heading_valid &&
-        std::isfinite(measured.forward) && std::isfinite(measured.right) && std::isfinite(fc.local_vz_mps);
+    const bool velocity_valid = validVelocity(fc, measured);
     const float depth = guide.valid ? std::min(guide.z_m, config_.target_distance_m)
                                     : config_.target_distance_m;
     const bool excess_motion =
         std::abs(measured.right) * config_.armor.response_seconds > 0.5f * depth * config_.guide_tolerance_x ||
         std::abs(fc.local_vz_mps) * config_.armor.response_seconds > 0.5f * depth * config_.guide_tolerance_y;
-    if (!diagnostics_.armor.complete) {
-        // 在容差带外按距目标值的误差修正，避免渐近停在边界之外。
-        const float tolerance = config_.armor.center_tolerance_px;
-        // 远处先看见完整框时允许居中接近，航向确认从到达转向距离开始。
-        const bool before_turn = config_.target_heading_rad && !heading_error_rad_;
-        const bool may_approach = (front || before_turn) && !excess_motion && diagnostics_.armor.motion_settled &&
-            std::abs(diagnostics_.armor.predicted_x_px) <= 2.0f * tolerance &&
-            std::abs(diagnostics_.armor.predicted_y_px) <= 2.0f * tolerance;
-        if (guide.valid && !config_.inApproachRange(guide) && !armor.partial && velocity_valid &&
-            (guide.z_m < config_.target_distance_m || may_approach)) {
-            const float limit = std::min(config_.front_observe_forward_speed_mps, config_.max_forward_speed_mps);
-            command.vx = clamp(StateMachineConfig::kTrackPositionGain * (config_.target_distance_m - guide.z_m),
-                               limit);
-            if (command.vx < 0.0f) command.vx *= approachScale(armor, tolerance);
-        }
-    } else if (!front || excess_motion) {
-        diagnostics_.armor.complete = false;
-    }
+    const bool ready = front && !excess_motion;
+    if (!ready) diagnostics_.armor.complete = false;
     if (diagnostics_.armor.complete) return command;
-    // 回正时横移由转向补偿统一计算，完整框口同时加强带制动的升降反馈。
-    if (heading_error_rad_ && !front) {
-        if (!armor.partial) command.vz = clamp(kTurnVerticalScale * command.vz, config_.max_vertical_speed_mps);
-    } else if (heading_error_rad_ && !velocity_valid) {
-        command.vy = command.vx * armor.center_ray.x - kPassageLateralGain * armor.bearing_error_rad;
-    } else if (velocity_valid) {
-        command.vy = -gateRightSpeed(config_, armor, measured, -command.vx);
-    }
-    if (config_.target_heading_rad && !heading_error_rad_) command.vyaw = 0.0f;
-    const float depth_rate = heading_error_rad_
-        ? applyHeadingTurn(command, guide, armor.center_ray.x, armor.bearing_error_rad,
-                           velocity_valid && !armor.partial ? measured.right : 0.0f) : command.vx;
-    command.vz = withFeedforward(command.vz, -depth_rate * armor.center_ray.y,
+    const bool measured_gate = velocity_valid && guide.valid && !armor.partial;
+    if (measured_gate)
+        command.vx = approachSpeed(guide, armor, measured.forward, measured.right,
+                                   fc.local_vz_mps, ready);
+    // 首次到达指定距离前，航向误差尚未启用，框口居中只使用平移。
+    if (heading_error_rad_ || (config_.target_heading_rad && measured_gate))
+        return steerGate(command, guide, armor.center_ray, armor.bearing_error_rad,
+                         velocity_valid ? measured.forward : 0.0f, velocity_valid ? measured.right : 0.0f,
+                         !armor.partial);
+    if (velocity_valid) command.vy = -gateRightSpeed(config_, armor, measured, -command.vx);
+    if (config_.target_heading_rad) command.vyaw = 0.0f;
+    command.vz = withFeedforward(command.vz, -command.vx * armor.center_ray.y,
                                  config_.max_vertical_speed_mps);
     return command;
+}
+
+FcCommand FlightStateMachine::steerGate(FcCommand command, const VisionTarget& guide, cv::Point2f ray,
+                                        float bearing, float forward, float right, bool full_gate) const {
+    if (full_gate)
+        command.vz = clamp(smooth(1.0f, kTurnVerticalScale, turnWeight()) * command.vz,
+                           config_.max_vertical_speed_mps);
+    float gain = kPassageLateralGain;
+    if (full_gate && guide.valid && config_.guide_tolerance_x > 0.0f && config_.armor.center_tolerance_px > 0.0f) {
+        // 仅在当前和预测中心仍偏向同一侧时加强横移，接近中心时提前恢复精细制动。
+        const float remaining = std::min(std::abs(bearing) / config_.guide_tolerance_x,
+            std::copysign(1.0f, bearing) * diagnostics_.armor.predicted_x_px / config_.armor.center_tolerance_px);
+        const float depth = std::min(guide.z_m, config_.target_distance_m + config_.distance_tolerance_m);
+        gain = smooth(gain, std::max(gain, kTurnGain * depth), smoothStep((remaining - 1.0f) * 0.5f));
+    }
+    command.vy = command.vx * ray.x - gain * bearing;
+    const float depth_rate = applyHeadingTurn(command, guide, ray.x, bearing,
+                                               full_gate ? right : 0.0f, right - forward * ray.x);
+    command.vz = withFeedforward(command.vz, -depth_rate * ray.y, config_.max_vertical_speed_mps);
+    return command;
+}
+
+FcCommand FlightStateMachine::bridgeArmorLoss(const FcState& fc, const VisionTarget& guide,
+                                              std::chrono::steady_clock::time_point now, FcCommand tracking) {
+    const auto& ref = *gate_reference_;
+    const float age = std::chrono::duration<float>(now - ref.observed_at).count();
+    const float window = std::min(config_.armor.max_sample_gap_seconds, config_.target_loss_hold_seconds);
+    const float change = std::abs(guide.z_m - ref.depth_m);
+    if (age < 0.0f || age >= window || change >= config_.distance_tolerance_m ||
+        !config_.inApproachRange(guide)) {
+        gate_reference_.reset();
+        return tracking;
+    }
+    // 仅以当前引导灯更新视线，不向框口滤波、稳定确认或测距逻辑写入估计值。
+    const auto ray = (cv::Point2f(guide.x_m, guide.y_m) + ref.offset_m) / guide.z_m;
+    const float bearing = std::atan(ray.x) - ref.target_angles.x;
+    const float elevation = std::atan(ray.y) - ref.target_angles.y;
+    FcCommand estimate;
+    if (std::abs(elevation) > 0.5f * config_.guide_tolerance_y)
+        estimate.vz = clamp(ArmorAiming::kVerticalGain * elevation, config_.max_vertical_speed_mps);
+    const auto measured = bodyVelocity(fc);
+    const bool valid = validVelocity(fc, measured);
+    estimate = steerGate(estimate, guide, ray, bearing, valid ? measured.forward : 0.0f,
+                         valid ? measured.right : 0.0f, false);
+    // 时间或测距变化接近上限时，逐步恢复引导灯反馈。
+    const float weight = 1.0f - smoothStep(std::max(age / window, change / config_.distance_tolerance_m));
+    tracking.vx = smooth(tracking.vx, estimate.vx, weight);
+    tracking.vy = smooth(tracking.vy, estimate.vy, weight);
+    tracking.vz = smooth(tracking.vz, estimate.vz, weight);
+    tracking.vyaw = smooth(tracking.vyaw, estimate.vyaw, weight);
+    return tracking;
 }
 
 float FlightStateMachine::PassageSample::progress(const FcState& fc) const {
@@ -650,8 +826,8 @@ FcCommand FlightStateMachine::guideFeedback(const GuideFrame& frame, const Guide
         hold_integral_forward_ = 0.0f;
     }
     // 转向时引导灯偏低容易被画面底部裁切，优先将它移回配置的高度。
-    const float vertical_gain = heading_error_rad_ && !headingReady() && vertical_error > 0.0f
-        ? kTurnGain : kTrackVerticalGain;
+    const float vertical_gain = vertical_error > 0.0f
+        ? smooth(kTrackVerticalGain, kTurnGain, turnWeight()) : kTrackVerticalGain;
     command.vz = std::abs(vertical_error) > vertical_tolerance
         ? clamp(vertical_gain * vertical_error, config_.max_vertical_speed_mps) : 0.0f;
     return command;

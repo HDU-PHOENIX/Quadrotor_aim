@@ -700,7 +700,7 @@ void checkTargetHeading() {
               "远处低轴比与单灯条换侧均不启动绕行");
     }
     const auto early = approach.update(fc, distant, start + 350ms, offset);
-    check(early.vy < 0 && early.vyaw == 0, "提前看到偏离中心的完整框时只横移纠偏");
+    check(early.vy < 0 && early.vyaw == 0, "提前看到偏离中心的完整框时横移纠偏并保持航向");
     for (int i = 8; i <= 18; ++i) {
         oblique.orbit_hint = i % 2 ? 1 : -1;
         const auto move = approach.update(fc, distant, start + i * 50ms, oblique);
@@ -789,6 +789,248 @@ void checkTargetHeading() {
             const auto aligned = turnAt(0.0f, 0.0f);
             check(aligned.vy == 0 && aligned.vyaw == 0, "航向和中心均到位时停止横移和偏航");
         }
+    }
+}
+
+void checkCenteringFeedback() {
+    using namespace std::chrono_literals;
+    const auto start = std::chrono::steady_clock::now();
+    StateMachineConfig config;
+    config.target_heading_rad = 0.0f;
+    config.max_lateral_speed_mps = 0.30f;
+    config.max_vertical_speed_mps = 0.25f;
+    config.armor.response_seconds = 0.20f;
+    const VisionTarget guide{true, 0.0f, 0.0f, config.target_distance_m};
+    FcState fc;
+    fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+    fc.local_position_valid = fc.heading_valid = true;
+    fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+    const auto measure = [&](float heading, float right, float forward = 0.0f) {
+        auto state = fc;
+        state.heading_rad = heading;
+        state.local_vx_mps = forward * std::cos(heading) - right * std::sin(heading);
+        state.local_vy_mps = forward * std::sin(heading) + right * std::cos(heading);
+        return state;
+    };
+    for (float side : {-1.0f, 1.0f}) {
+        auto light = guide;
+        light.x_m = side * 0.05f;
+        light.y_m = 0.03f;
+        ArmorTarget gate{true, side * 20, 12, std::atan(side * 0.10f), std::atan(0.06f)};
+        gate.center_ray = {side * 0.10f, 0.06f};
+        FlightStateMachine tracking(config);
+        tracking.update(fc, light, start);
+        for (const auto& frame : {gate, ArmorTarget{}}) {
+            auto at = [&](float degrees) {
+                auto flight = tracking;
+                return flight.update(measure(side * degrees * CV_PI / 180, side * 0.07f),
+                                     light, start + 50ms, frame);
+            };
+            for (float boundary : {1.0f, 5.0f}) {
+                const auto below = at(boundary - 0.01f);
+                const auto above = at(boundary + 0.01f);
+                check(std::abs(above.vy - below.vy) < 0.002f && std::abs(above.vz - below.vz) < 0.001f &&
+                      std::abs(above.vyaw - below.vyaw) < 0.002f && std::abs(above.vx - below.vx) < 0.001f,
+                      "固定航向跨过精细居中和完整回正边界时各轴速度连续变化");
+            }
+        }
+
+        ArmorTarget near{true, side * 4, 0, std::atan(side * 0.02f)};
+        near.center_ray.x = side * 0.02f;
+        const auto approaching = tracking.update(measure(0, side * 0.12f), guide, start + 50ms, near);
+        check(approaching.vy * side > 0 && tracking.state() == FlightState::ArmorAlign,
+              "进入容差时有足够横向余速越过中心，提前反向制动");
+        const auto still = tracking.update(fc, guide, start + 100ms, near);
+        const auto radial = tracking.update(measure(0, 0.2f * near.center_ray.x, 0.2f),
+                                             guide, start + 150ms, near);
+        check(still.vy * side < 0 && std::abs(radial.vy - still.vy) < 1e-6f,
+              "沿框口射线的前进分量不产生侧滑制动");
+
+        // 机头跨过零度时，实测转速和当前请求的转速方向相反。
+        const auto angle = [](float a) { return a < 0.0f ? a + static_cast<float>(2 * CV_PI) : a; };
+        const ArmorTarget centered{true};
+        auto previous = measure(angle(side * 0.005f), 0);
+        previous.heading_received_at = start + 190ms;
+        tracking.update(previous, guide, start + 200ms, centered);
+        auto current = measure(angle(-side * 0.005f), side * 0.10f);
+        current.heading_received_at = start + 240ms;
+        const auto turn = tracking.update(current, guide, start + 270ms, centered);
+        check(std::abs(turn.vy + turn.vyaw * guide.z_m) < 1e-5f,
+              "跨零度时扣除本周期实际转向所需的横移，不重复制动");
+        const auto repeated = tracking.update(current, guide, start + 320ms, centered);
+        check(repeated.vy == turn.vy && repeated.vyaw == turn.vyaw,
+              "重复读取同一条航向消息时保持转向补偿");
+        const auto expired = tracking.update(current, guide, start + 450ms, centered);
+        check((expired.vy - turn.vy) * side > 0, "过期转速不再抵消当前横移制动");
+    }
+}
+
+void checkDistanceRecovery() {
+    using namespace std::chrono_literals;
+    const auto start = std::chrono::steady_clock::now();
+    StateMachineConfig config;
+    config.target_heading_rad = 0.0f;
+    config.distance_tolerance_m = 0.10f;
+    config.max_forward_speed_mps = 0.60f;
+    config.front_observe_forward_speed_mps = 0.50f;
+    config.max_lateral_speed_mps = 0.30f;
+    config.armor.response_seconds = 0.20f;
+    const VisionTarget near{true, 0, 0, config.target_distance_m};
+    const VisionTarget far{true, 0, 0, 0.66f};
+    const ArmorTarget centered{true};
+    FcState fc;
+    fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+    fc.local_position_valid = fc.heading_valid = true;
+    fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+    FlightStateMachine tracking(config);
+    tracking.update(fc, far, start);
+    auto drifting = fc;
+    drifting.local_vy_mps = 0.06f;
+    drifting.local_vz_mps = 0.05f;
+    auto early = tracking;
+    drifting.heading_rad = 0.15f;
+    const auto approach = early.update(drifting, far, start + 50ms, centered);
+    check(early.state() == FlightState::ArmorAlign && approach.vx < 0 && approach.vyaw == 0,
+          "较远处首次看见完整框口时允许低速接近，仍等待测距到位再定向");
+    drifting.heading_rad = 0.0f;
+    tracking.update(fc, near, start + 50ms);
+    const auto sample = [&](const FcState& state, const VisionTarget& guide, const ArmorTarget& gate) {
+        auto flight = tracking;
+        const auto command = flight.update(state, guide, start + 100ms, gate);
+        check(flight.state() == FlightState::ArmorAlign, "低速接近不能代替穿框确认");
+        return command;
+    };
+    const auto offset = [](float pixels) {
+        ArmorTarget gate{true, pixels};
+        gate.center_ray.x = pixels / 200.0f;
+        gate.bearing_error_rad = std::atan(gate.center_ray.x);
+        return gate;
+    };
+    const auto straight = sample(fc, far, centered);
+    check(std::abs(straight.vx + 0.40f) < 1e-5f &&
+          sample(fc, {true, 0, 0, 0.75f}, centered).vx == -config.front_observe_forward_speed_mps,
+          "按剩余距离和响应时间恢复距离，接近速度受观察上限约束");
+    auto moving = fc;
+    moving.local_vx_mps = 0.4f;
+    check(std::abs(sample(moving, far, centered).vx + 0.2f) < 1e-5f,
+          "恢复距离时为现有前向速度预留制动行程");
+    moving.local_vx_mps = 0.9f;
+    check(sample(moving, far, centered).vx == 0, "当前前向余速足以到达目标时暂停接近");
+    for (float side : {-1.0f, 1.0f}) {
+        const auto mid = sample(fc, far, offset(side * 15));
+        const auto edge = sample(fc, far, offset(side * 20));
+        check(std::abs(mid.vx - 0.5f * straight.vx) < 1e-5f && edge.vx == 0 &&
+              mid.vy * side < 0 && edge.vy * side < 0,
+              "中心偏差从三倍增至四倍容差时接近速度从一半减至零，横移继续居中");
+        auto escaping = tracking;
+        escaping.update(fc, far, start + 100ms, centered);
+        const auto pause = escaping.update(fc, far, start + 150ms, offset(side * 5));
+        check(pause.vx == 0 && pause.vy * side < 0,
+              "中心虽在容差内但预测偏差过大时暂停接近并继续横移");
+        auto closing = tracking;
+        closing.update(fc, far, start + 100ms, offset(side * 19));
+        const auto braking = closing.update(fc, far, start + 150ms, offset(side * 15));
+        check(braking.vx == mid.vx && std::abs(braking.vy) < std::abs(mid.vy),
+              "当前偏差相同但预测即将越过中心时提前降低横移增益");
+        auto turning = fc;
+        turning.heading_rad = side * static_cast<float>(2 * CV_PI / 180);
+        const auto small = sample(turning, far, centered);
+        turning.heading_rad *= 3;
+        const auto large = sample(turning, far, centered);
+        check(small.vx > straight.vx && small.vx < 0 && large.vx == 0 && large.vyaw * side > 0,
+              "小角度回正时同步恢复距离，大角度回正时暂停径向接近");
+    }
+    auto partial = centered;
+    partial.partial = true;
+    auto invalid = fc;
+    invalid.local_position_valid = false;
+    auto sliding = fc;
+    sliding.local_vy_mps = 0.45f;
+    check(sample(fc, far, partial).vx == 0 && sample(fc, {}, centered).vx == 0 &&
+          sample(invalid, far, centered).vx == 0 && sample(sliding, far, centered).vx == 0,
+          "残缺框口、缺少测距、速度无效或侧滑过大时暂停接近");
+    for (int i = 0; i < 4; ++i) {
+        const auto move = tracking.update(drifting, far, start + 100ms + i * 50ms, offset(3 - i));
+        check(move.vx < 0 && !tracking.diagnostics().armor.motion_settled &&
+              tracking.state() == FlightState::ArmorAlign, "中心仍在移动时同步修正距离");
+    }
+    for (int i = 0; i < 8; ++i) {
+        const auto hold = tracking.update(drifting, near, start + 300ms + i * 50ms, centered);
+        check(hold.vx == 0 && tracking.state() == FlightState::ArmorAlign,
+              "距离达标后即使中心已稳定，机体余速过大仍禁止穿框");
+    }
+    check(tracking.diagnostics().armor.confirmation_count >= 3, "机体制动期间继续进行视觉确认");
+    tracking.update(fc, near, start + 700ms, centered);
+    check(tracking.state() == FlightState::FlyForward, "机体余速达标后当帧进入前飞");
+
+    config.armor.response_seconds = 0.0f;
+    for (float limit : {0.0f, 0.60f}) {
+        config.max_forward_speed_mps = limit;
+        FlightStateMachine flight(config);
+        flight.update(fc, far, start);
+        const auto move = flight.update(fc, far, start + 50ms, centered);
+        const float speed = StateMachineConfig::kTrackPositionGain * (far.z_m - config.target_distance_m);
+        check(std::abs(move.vx + std::min(limit, speed)) < 1e-6f,
+              "关闭预测时使用距离比例反馈，接近速度上限为零时禁止接近");
+    }
+}
+
+void checkShortGateLoss() {
+    using namespace std::chrono_literals;
+    const auto start = std::chrono::steady_clock::now();
+    StateMachineConfig config;
+    config.target_heading_rad = 0.0f;
+    config.guide_ray_y = 0.25f;
+    const VisionTarget guide{true, 0, config.target_distance_m * config.guide_ray_y, config.target_distance_m};
+    FcState fc;
+    fc.heartbeat_valid = fc.height_valid = fc.optical_flow_distance_valid = true;
+    fc.local_position_valid = fc.heading_valid = true;
+    fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+    ArmorTarget gate{true, 12, -12, std::atan(0.06f), std::atan(-0.06f)};
+    gate.center_ray = {0.06f, -0.06f};
+    FlightStateMachine machine(config);
+    machine.update(fc, guide, start);
+    machine.update(fc, guide, start + 50ms, gate);
+    auto lost = machine;
+    const auto first = lost.update(fc, guide, start + 100ms);
+    const auto fading = lost.update(fc, guide, start + 150ms);
+    check(first.vy < fading.vy && fading.vy < 0 && first.vz < fading.vz && fading.vz < 0 &&
+          first.vx == 0 && !lost.diagnostics().armor.target_valid &&
+          lost.diagnostics().armor.confirmation_count == 0 && lost.state() == FlightState::ArmorAlign,
+          "漏检期间依据框灯相对位置平滑调整，不累计真实观测");
+    const auto expired = lost.update(fc, guide, start + 250ms);
+    check(expired.vy == 0 && expired.vz == 0, "漏检不会刷新相对位置有效期");
+    auto disabled = config;
+    disabled.target_loss_hold_seconds = 0.0f;
+    FlightStateMachine no_hold(disabled);
+    no_hold.update(fc, guide, start);
+    no_hold.update(fc, guide, start + 50ms, gate);
+    const auto direct = no_hold.update(fc, guide, start + 100ms);
+    check(direct.vy == 0 && direct.vz == 0, "关闭短时保持时立即按当前引导灯控制");
+    auto moved = guide;
+    moved.x_m -= 0.05f;
+    moved.y_m += 0.05f;
+    auto moving = machine;
+    const auto updated = moving.update(fc, moved, start + 100ms);
+    check(updated.vy > 0 && updated.vz > 0, "引导灯位置改变时按当前观测重新估算框中心");
+    auto far = guide;
+    far.z_m += 2.0f * config.distance_tolerance_m;
+    for (auto missing : {VisionTarget{}, far}) {
+        auto flight = machine;
+        flight.update(fc, missing, start + 100ms);
+        const auto recovered = flight.update(fc, guide, start + 150ms);
+        check(recovered.vy == 0 && recovered.vz == 0, "引导灯丢失或距离突变后不再使用原框灯位置");
+    }
+    const ArmorTarget centered{true};
+    for (int i = 2; i <= 9; ++i) {
+        machine.update(fc, guide, start + i * 50ms, i % 2 == 0 ? ArmorTarget{} : centered);
+        check(machine.state() == FlightState::ArmorAlign && !machine.diagnostics().armor.complete &&
+              machine.diagnostics().armor.confirmation_count == 0, "交替漏检无法通过前飞确认");
+    }
+    for (int i = 10; i <= 13; ++i) {
+        machine.update(fc, guide, start + i * 50ms, centered);
+        check(machine.state() == (i < 13 ? FlightState::ArmorAlign : FlightState::FlyForward),
+              "恢复完整观测后按原有窗口重新确认并进入前飞");
     }
 }
 
@@ -1306,6 +1548,9 @@ int main() {
     checkSingleBarFlightControl();
     checkSingleBarImageControl();
     checkTargetHeading();
+    checkCenteringFeedback();
+    checkDistanceRecovery();
+    checkShortGateLoss();
     checkConfigurationBoundaries();
     checkArmorPriorityAndOrbit();
     checkApproachPhasesAndObservationSwitches();

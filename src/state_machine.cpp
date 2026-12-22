@@ -260,11 +260,15 @@ FlightStateMachine::FlightStateMachine(StateMachineConfig config)
 void FlightStateMachine::reset() {
     state_ = FlightState::Takeoff;
     state_started_ = std::chrono::steady_clock::now();
+    horizontal_hold_.reset();
     armor_aiming_.reset(state_started_);
     single_bar_samples_ = 0;
     last_single_bar_ = last_pair_at_ = pair_front_since_ = {};
+    gate_reference_.reset();
     close_tracking_ = false;
     heading_error_rad_.reset();
+    heading_at_ = {};
+    measured_yaw_radps_.reset();
     forward_handoff_complete_ = false;
     passage_visual_finished_ = false;
     passage_last_visible_ = {};
@@ -331,6 +335,8 @@ bool FlightStateMachine::needsArmorObservation() const {
 void FlightStateMachine::changeState(FlightState next,
                                      std::chrono::steady_clock::time_point now) {
     if (state_ == next) return;
+    horizontal_hold_.reset();
+    gate_reference_.reset();
     state_ = next;
     state_started_ = now;
     diagnostics_.shape_probe_active = false;
@@ -375,12 +381,23 @@ FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTar
         changeState(FlightState::Land, now);
         return zeroCommand();
     }
+    if (!heading_error_rad_ || !guide.valid || armor.partial) {
+        gate_reference_.reset();
+    } else if (armor.valid) {
+        // 用当前深度把框灯相对位置换算为米，保留相机标定后的目标角度。
+        gate_reference_ = GateReference{
+            armor.center_ray * guide.z_m - cv::Point2f(guide.x_m, guide.y_m),
+            {std::atan(armor.center_ray.x) - armor.bearing_error_rad,
+             std::atan(armor.center_ray.y) - armor.elevation_error_rad},
+            guide.z_m, now};
+    }
     if (!armor.valid) {
         if (!guide.valid || (!config_.target_heading_rad && had_pair && !orbiting && !armor.single_bar_valid)) {
             resetTrackingHistory(false);
             return zeroCommand();
         }
-        return updateTracking(guide, armor, now, had_pair && orbiting);
+        const auto tracking = updateTracking(guide, armor, now, had_pair && orbiting);
+        return gate_reference_ ? bridgeArmorLoss(fc, guide, now, tracking) : tracking;
     }
 
     const float threshold = config_.preferred_ellipse_axis_ratio;
@@ -625,8 +642,22 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             if (state_ == FlightState::ArmorAlign) armor_aiming_.reset(now);
         }
         // 飞控航向顺时针增加，应用层正偏航角速度让机头向左转。
-        heading_error_rad_ = std::remainder(fc.heading_rad - *config_.target_heading_rad,
-                                            static_cast<float>(2.0 * CV_PI));
+        constexpr float revolution = static_cast<float>(2.0 * CV_PI);
+        const float error = std::remainder(fc.heading_rad - *config_.target_heading_rad, revolution);
+        // 仅在收到新的航向样本时计算转速。无独立接收时间的观测使用本次采样时间。
+        const auto sample = fc.heading_received_at == std::chrono::steady_clock::time_point{}
+            ? now : fc.heading_received_at;
+        const float dt = std::chrono::duration<float>(sample - heading_at_).count();
+        const float age = std::chrono::duration<float>(now - sample).count();
+        if (!heading_error_rad_ || !turning || dt < 0.0f || dt > config_.armor.max_sample_gap_seconds ||
+            age < 0.0f || age > config_.armor.max_sample_gap_seconds) {
+            measured_yaw_radps_.reset();
+        } else if (dt > 0.0f) {
+            measured_yaw_radps_ = clamp(std::remainder(*heading_error_rad_ - error, revolution) / dt,
+                                        config_.max_track_yaw_radps);
+        }
+        heading_at_ = sample;
+        heading_error_rad_ = error;
     }
     if (approaching && !close_tracking_) {
         // 单灯条连续确认、完整框口出现或进入目标距离带后，持续按近处要求调整。
@@ -652,6 +683,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             if (height + config_.height_tolerance_m < config_.flight_height_m) {
                 // 应用层约定 vz > 0 为下降，所以起飞必须是负值。
                 command.vz = -config_.takeoff_speed_mps;
+                applyHorizontalHold(fc, command);
             } else {
                 changeState(target.valid ? FlightState::Track : FlightState::Search, now);
             }
@@ -692,6 +724,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                                  : config_.max_vertical_speed_mps;
             }
             command.vyaw = config_.max_search_yaw_radps;
+            applyHorizontalHold(fc, command);
             break;
         }
 
@@ -721,6 +754,7 @@ FcCommand FlightStateMachine::update(const FcState& fc,
                 std::chrono::duration<float>(now - state_started_).count();
             if (land_elapsed < config_.landing_guard_seconds) {
                 command.vz = 0.0f;
+                applyHorizontalHold(fc, command);
                 break;
             }
             // 停桨阈值必须使用光流/测距模块的离地距离。GLOBAL_POSITION_INT
@@ -739,12 +773,18 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             }
             // 降落阶段不再依赖目标识别，但仍持续检查心跳、光流和高度。
             command.vz = config_.landing_speed_mps;
+            applyHorizontalHold(fc, command);
             break;
         }
 
         case FlightState::Finished:
         case FlightState::Failsafe:
             break;
+    }
+    // 视觉控制有时在同一帧进入前飞或降落，只在最终仍为悬停时保持位置。
+    if (state_ == FlightState::Track || state_ == FlightState::ArmorAlign) {
+        if (const auto ray = visualHoldRay(target, armor, command)) applyHorizontalHold(fc, command, ray);
+        else horizontal_hold_.reset();
     }
     return command;
 }

@@ -19,8 +19,6 @@
 
 namespace {
 constexpr float kYawGain = 0.80f;
-// 垂直角度误差换算为升降速度，单位米/秒/弧度。
-constexpr float kVerticalGain = 0.60f;
 constexpr std::size_t kMotionWindowSize = 4;
 constexpr unsigned int kRequiredConfirmations = 3;
 constexpr double kFrontDirectionOrthogonality = 0.20;
