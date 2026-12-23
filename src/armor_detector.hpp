@@ -1,7 +1,9 @@
 #pragma once
 
 #include <opencv2/core.hpp>
+#include <array>
 #include <chrono>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -54,6 +56,8 @@ struct ArmorResult {
     LightBar single_bar;
     // 使用近期完整框口及三个当前端点恢复一个出画端点。
     bool partial = false;
+    // 角点平滑时单独保留取图当帧的几何形状，供航向估计使用。
+    std::optional<std::array<cv::Point2f, 4>> measured_corners;
 };
 
 bool loadArmorParams(const std::string& path, ArmorParams& params);

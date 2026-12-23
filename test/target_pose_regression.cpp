@@ -564,6 +564,143 @@ void checkFrameStageTransitions(const RuntimeConfig& runtime) {
           "完整框口重新稳定居中后进入视觉前飞，面积计时仍等待后续条件");
 }
 
+void checkHeadingSelection(const RuntimeConfig& runtime) {
+    constexpr float degree = static_cast<float>(CV_PI / 180.0);
+    const auto ray = centerRay(runtime);
+    for (float sign : {-1.0f, 1.0f}) {
+        auto config = runtime.flight;
+        config.target_heading_rad = (sign > 0 ? 358.0f : 2.0f) * degree;
+        const float nominal = *config.target_heading_rad;
+        const float desired = (sign > 0 ? 2.0f : 358.0f) * degree;
+        const VisionTarget guide{true, 0, 0, config.target_distance_m, 1.0f};
+        FcState fc;
+        fc.heartbeat_valid = fc.height_valid = fc.optical_flow_distance_valid = true;
+        fc.local_position_valid = fc.heading_valid = true;
+        fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+        fc.heading_rad = nominal;
+        const auto gate = [&](float angle) {
+            return projectedFrame(runtime, {0, angle * degree, 0}, 0.50f, true, ray);
+        };
+        const auto view = gate(sign * 4.0f);
+        const auto opposite = gate(-sign * 4.0f);
+        const auto frontal = gate(0);
+        check(view.front_geometry_valid && std::abs(std::atan2(view.front_normal[1], view.front_normal[0]) -
+              sign * 4.0 * degree) < 1e-5, "去畸变四角的法向保留左右方向");
+        FlightStateMachine initial(config);
+        initial.update(fc, guide, timeAt(0));
+        auto machine = initial;
+        // 单个异常角度、缺少引导灯、重复时间戳均不能单独选定航向。
+        machine.update(fc, guide, timeAt(0.05), opposite);
+        machine.update(fc, {}, timeAt(0.10), view);
+        machine.update(fc, guide, timeAt(0.15), view);
+        machine.update(fc, guide, timeAt(0.15), view);
+        machine.update(fc, guide, timeAt(0.20), view);
+        check(!machine.selectedHeadingRad(), "缺少连续有效观测时不确定方向");
+        const auto turn = machine.update(fc, guide, timeAt(0.25), view);
+        check(machine.selectedHeadingRad() && std::abs(*machine.selectedHeadingRad() - desired) < 1e-5f &&
+              turn.vyaw * sign < 0 && turn.vy * sign > 0, "跨越零度按最短方向回正并同步横移");
+
+        // 在相机坐标系中投影偏转的框面，图像处理期间机头继续转动。
+        auto tilted = initial;
+        auto pose = fc;
+        pose.attitude_valid = true;
+        pose.roll_rad = 0.12f * sign;
+        pose.pitch_rad = 0.10f;
+        cv::Matx33d roll, pitch, yaw;
+        cv::Rodrigues(cv::Vec3d(0, 0, -pose.roll_rad), roll);
+        cv::Rodrigues(cv::Vec3d(-pose.pitch_rad, 0, 0), pitch);
+        cv::Rodrigues(cv::Vec3d(0, sign * 4.0f * degree, 0), yaw);
+        cv::Vec3d rotation;
+        cv::Rodrigues(roll * pitch * yaw, rotation);
+        const auto tilted_view = projectedFrame(runtime, rotation, 0.50f, true, ray);
+        auto current = fc;
+        current.heading_rad += sign * degree;
+        for (int i = 1; i <= 3; ++i) {
+            pose.heading_received_at = timeAt(i * 0.05 - 0.02);
+            tilted.update(current, guide, timeAt(i * 0.05), tilted_view, &pose);
+        }
+        check(tilted.selectedHeadingRad() && std::abs(*tilted.selectedHeadingRad() - desired) < 1e-5f,
+              "按取图姿态消除横滚和俯仰，识别期间的航向变化不影响方向估计");
+
+        auto bounded = initial;
+        const auto outside = gate(sign * 7.0f);
+        for (int i = 1; i <= 3; ++i) bounded.update(fc, guide, timeAt(i * 0.05), outside);
+        check(bounded.selectedHeadingRad() && std::abs(std::remainder(*bounded.selectedHeadingRad() - nominal,
+              2.0 * CV_PI) - sign * 5.0 * degree) < 1e-5, "搜索区间以配置航向为中心，修正最多五度");
+
+        auto returning = initial;
+        auto far = guide;
+        far.z_m += 2.0f * config.distance_tolerance_m;
+        returning.update(fc, guide, timeAt(0.05));
+        for (int i = 2; i <= 6; ++i) returning.update(fc, far, timeAt(i * 0.05), view);
+        for (int i = 7; i <= 9; ++i) {
+            returning.update(fc, guide, timeAt(i * 0.05), view);
+            check(returning.state() == FlightState::ArmorAlign, "重新进入测距范围后等待框面方向确认和回正");
+        }
+        check(returning.selectedHeadingRad() && std::abs(*returning.selectedHeadingRad() - desired) < 1e-5f,
+              "重新进入测距范围后使用范围内的连续三帧观测");
+
+        auto single = initial;
+        ArmorTarget bar;
+        bar.single_bar_valid = true;
+        bar.single_bar_left_ray_x = -0.2f * sign - 0.01f;
+        bar.single_bar_right_ray_x = -0.2f * sign + 0.01f;
+        for (int i = 1; i <= 3; ++i) {
+            const auto motion = single.update(fc, guide, timeAt(i * 0.05), bar);
+            check(!single.selectedHeadingRad() && (i < 3 ? motion.vyaw == 0 : motion.vyaw * sign < 0),
+                  "连续同侧单灯条仅提供临时转向方向");
+        }
+        auto wobble = single;
+        auto rotating = fc;
+        for (int i = 4; i <= 6; ++i) {
+            rotating.heading_rad = desired + sign * (i == 5 ? -0.7f : 0.7f) * degree;
+            const auto motion = wobble.update(rotating, guide, timeAt(i * 0.05), frontal);
+            if (i == 6)
+                check(!wobble.selectedHeadingRad() && motion.vyaw * sign > 0,
+                      "转动期间的连续观测解除单灯条提示，航向尚未稳定时继续修正");
+        }
+        for (int i = 7; i <= 9; ++i) wobble.update(fc, guide, timeAt(i * 0.05), frontal);
+        check(wobble.selectedHeadingRad() && std::abs(*wobble.selectedHeadingRad() - nominal) < 1e-5f,
+              "机头稳定后重新估计框面方向");
+
+        for (int i = 4; i <= 6; ++i) single.update(fc, guide, timeAt(i * 0.05), opposite);
+        check(single.selectedHeadingRad() && std::abs(std::remainder(*single.selectedHeadingRad() - nominal,
+              2.0 * CV_PI) + sign * 4.0 * degree) < 1e-5, "双灯条法向可以纠正单灯条方向提示");
+
+        const auto selected = machine.selectedHeadingRad();
+        machine.update(fc, guide, timeAt(0.30), bar);
+        for (int i = 7; i <= 10; ++i) {
+            machine.update(fc, guide, timeAt(i * 0.05), opposite);
+            check(machine.selectedHeadingRad() == selected && machine.state() == FlightState::ArmorAlign,
+                  "居中阶段锁定本次目标，仍需满足相对该目标的一度误差");
+        }
+        fc.heading_rad = desired;
+        for (int i = 11; i <= 14; ++i) {
+            machine.update(fc, guide, timeAt(i * 0.05), frontal);
+            check(machine.state() == (i < 14 ? FlightState::ArmorAlign : FlightState::FlyForward),
+                  "选定航向后按原有正面稳定时间进入前飞");
+        }
+        auto absent = machine;
+        absent.update(fc, {}, timeAt(0.75));
+        auto moved = fc;
+        moved.local_x_m = 0.05f * std::cos(desired);
+        moved.local_y_m = 0.05f * std::sin(desired);
+        const auto along = absent.update(moved, {}, timeAt(0.80));
+        check(std::abs(along.vy) < 1e-5f && along.vx == -config.advance_speed_mps,
+              "失去框口后沿选定航向移动时不会产生额外横移");
+
+        fc.heading_rad = desired - sign * 0.4f * degree;
+        for (int i = 15; i <= 17; ++i) {
+            const auto cmd = machine.update(fc, {}, timeAt(i * 0.05), i == 16 ? ArmorTarget{} : opposite);
+            check(machine.selectedHeadingRad() == selected && cmd.vx == -config.advance_speed_mps &&
+                  std::abs(cmd.vyaw + sign * 0.8f * degree) < 1e-4f,
+                  "前飞看到框口、丢框和重获时均持续消除一度以内的航向误差");
+        }
+        machine.reset();
+        check(!machine.selectedHeadingRad(), "新任务清除上次选定的航向");
+    }
+}
+
 void checkPassageTilt(const RuntimeConfig& runtime) {
     auto config = runtime.flight;
     config.advance_timeout_seconds = 2.0f;
@@ -660,14 +797,14 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
                           double offset_sign = 0.0, double initial_angle = 0.0,
                           PassageTrigger expected = PassageTrigger::Area, BarOcclusion occlusion = BarOcclusion::None,
                           int periods_per_frame = 1, double edge_side = 0.0,
-                          bool delayed_vision = false, double drift_side = 0.0) {
+                          bool delayed_vision = false, double drift_side = 0.0, double gate_offset_deg = 0.0) {
     const bool side_obstacles = occlusion != BarOcclusion::None;
     const bool intermittent = occlusion == BarOcclusion::Intermittent;
     RuntimeConfig runtime = supplied;
     runtime.flight.advance_duration_seconds = static_cast<float>(passage_seconds);
     // 渲染坐标的正 Z 方向垂直穿过框口。将位置、速度和航向一起转到飞控 NED 坐标系。
     const bool fixed_heading = runtime.flight.target_heading_rad.has_value();
-    const double gate_heading = runtime.flight.target_heading_rad.value_or(0.0f);
+    const double gate_heading = runtime.flight.target_heading_rad.value_or(0.0f) + gate_offset_deg * CV_PI / 180.0;
     const double upper_depth = runtime.flight.target_distance_m + runtime.flight.distance_tolerance_m;
     // 将边缘起步的视线等比例缩放到接管范围内，保持水平和垂直视角。
     const double edge_scale = upper_depth / 0.60;
@@ -757,6 +894,7 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
                   observation.single_bar_left_ray_x == reference.single_bar_left_ray_x &&
                   observation.single_bar_right_ray_x == reference.single_bar_right_ray_x &&
                   observation.front_geometry_valid == reference.front_geometry_valid &&
+                  observation.front_normal == reference.front_normal &&
                   observation.front_axis_ratio == reference.front_axis_ratio &&
                   observation.front_axis_ratio_upper == reference.front_axis_ratio_upper &&
                   observation.orbit_hint == reference.orbit_hint, "单灯条方向和正面评分一致");
@@ -829,7 +967,11 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
             check(guide.valid || observation.valid, "转向期间引导灯投影保持在画面内或检测到有效框口");
             if (turn_started < 0.0) turn_started = seconds;
             const double error_deg = std::remainder(heading, 2.0 * CV_PI) * 180.0 / CV_PI;
-            if (std::abs(error_deg) > 1.0) heading_in_range = -1.0;
+            // 配置有偏差时按选定航向检查稳定时长，穿越瞬间另用真实框面检查角度。
+            const auto selected = machine.selectedHeadingRad();
+            const double control_error = gate_offset_deg != 0.0 && selected
+                ? std::remainder(fc.heading_rad - *selected, 2.0 * CV_PI) * 180.0 / CV_PI : error_deg;
+            if (std::abs(control_error) > 1.0) heading_in_range = -1.0;
             else if (heading_in_range < 0.0) heading_in_range = seconds;
             if (error_deg * initial_angle < 0.0)
                 overshoot_deg = std::max(overshoot_deg, std::abs(error_deg));
@@ -910,6 +1052,14 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
                       guide.z_m <= runtime.flight.target_distance_m + runtime.flight.distance_tolerance_m,
                   "穿框起点的当前引导灯测距位于目标距离带内");
             if (fixed_heading) {
+                check(machine.selectedHeadingRad().has_value(), "固定航向进入前飞时已确定本次目标航向");
+                const auto chosen = *machine.selectedHeadingRad();
+                check(std::abs(std::remainder(chosen - gate_heading, 2.0 * CV_PI)) <= CV_PI / 180.0,
+                      "选定方向与实际框面法向偏差不超过一度");
+                check(std::abs(std::remainder(chosen - *runtime.flight.target_heading_rad, 2.0 * CV_PI)) <=
+                      5.0 * CV_PI / 180.0 + 1e-6, "穿越方向限定在配置航向正负五度以内");
+                check(std::abs(std::remainder(chosen - fc.heading_rad, 2.0 * CV_PI)) <= CV_PI / 180.0 + 1e-6,
+                      "前飞以本次选定的航向检查一度容差");
                 check(reached_distance && std::abs(std::remainder(heading, 2.0 * CV_PI)) <= CV_PI / 180.0,
                       "进入前飞时真实机头航向与框面法向的偏差不超过一度");
                 check(heading_in_range >= turn_started && center_in_range >= turn_started,
@@ -935,7 +1085,8 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
                 }
                 if (occlusion == BarOcclusion::Fixed && initial_guide_x_m == 0.0)
                     check(single_approach, "远距离侧面遮挡时在单灯条可见的情况下继续接近");
-                std::cout << "目标航向=" << gate_heading * 180.0 / CV_PI << " 度，前飞航向偏差="
+                std::cout << "目标航向=" << chosen * 180.0 / CV_PI << " 度，框面偏角=" << gate_offset_deg
+                          << " 度，前飞航向偏差="
                           << heading * 180.0 / CV_PI << " 度\n";
             }
             flight_started = seconds;
@@ -1057,7 +1208,7 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
     check(observations >= 8, "穿框行程使用多次正式图像检测观测");
     if (expected == PassageTrigger::EarlyRetreat)
         check(!tail_cleared_before_backward, "半速下提前计时的反例应能检出机尾未通过框面");
-    else if (drift_side != 0.0 || side_obstacles || passage_seconds >= 1.0)
+    else if (gate_offset_deg != 0.0 || drift_side != 0.0 || side_obstacles || passage_seconds >= 1.0)
         check(crossed && tail_cleared_before_backward, "完整穿越场景中机尾通过框面后才后退");
     const double expected_backward = committed ? committed_at + passage_seconds
         : flight_started + runtime.flight.advance_timeout_seconds;
@@ -1165,6 +1316,7 @@ int main() {
     check(loadRuntimeConfig("config/fly_config.yaml", "config/camera_config.yaml",
                              "config/armor_config.yaml", site), "加载正式程序共用配置");
     check(site.flight.target_heading_rad.has_value(), "现场配置提供框口目标航向");
+    checkHeadingSelection(site);
     checkPassageTilt(site);
     // 单独验证未配置航向时的视觉判断，保留全部原有圆周与穿框场景。
     auto config = site;
@@ -1319,6 +1471,14 @@ int main() {
                 checkRenderedPassage(site, site.flight.advance_duration_seconds, false, 0.0, sign * CV_PI / 4.0,
                                      PassageTrigger::Either, occlusion, periods);
             }
+        }
+    }
+    for (double offset : {-5.0, -3.0, 3.0, 5.0}) {
+        for (int periods : {1, 2}) {
+            checkRenderedPassage(site, site.flight.advance_duration_seconds, false, 0.0, 0.0,
+                                 PassageTrigger::Either, BarOcclusion::None, periods, 0.0, false, 0.0, offset);
+            checkRenderedPassage(site, site.flight.advance_duration_seconds, false, 0.0, -offset * CV_PI / 180.0,
+                                 PassageTrigger::Either, BarOcclusion::None, periods, 0.0, true, 0.0, offset);
         }
     }
     std::cout << "通过：固定世界平面二维闭环、引导灯圆周、运动预测与短窗口中心确认\n";

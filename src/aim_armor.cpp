@@ -72,7 +72,7 @@ bool frameNormal(const std::array<cv::Vec3d, 4>& corners, cv::Vec3d& normal,
 
 bool frameFrontRatio(const ArmorResult& result, const std::vector<cv::Point2f>& rays,
                      const cv::Mat& camera_matrix, const cv::Mat& dist_coeffs,
-                     cv::Size image_size, float& front_ratio, float& front_ratio_upper) {
+                     cv::Size image_size, ArmorTarget& target) {
     if (!result.bar_axes_reliable || rays.size() != 4) return false;
     std::array<cv::Vec3d, 4> corners;
     std::vector<cv::Point2f> perturbed_pixels;
@@ -112,8 +112,19 @@ bool frameFrontRatio(const ArmorResult& result, const std::vector<cv::Point2f>& 
         minimum_ratio = std::min(minimum_ratio, ratio);
         maximum_ratio = std::max(maximum_ratio, ratio);
     }
-    front_ratio = static_cast<float>(std::clamp(minimum_ratio, 0.0, 1.0));
-    front_ratio_upper = static_cast<float>(std::clamp(maximum_ratio, 0.0, 1.0));
+    target.front_axis_ratio = static_cast<float>(std::clamp(minimum_ratio, 0.0, 1.0));
+    target.front_axis_ratio_upper = static_cast<float>(std::clamp(maximum_ratio, 0.0, 1.0));
+    // 评分沿用平滑角点，航向估计使用与取图时刻一致的测量值。
+    if (result.measured_corners) {
+        std::array<cv::Point2f, 4> measured_rays;
+        cv::undistortPoints(*result.measured_corners, measured_rays, camera_matrix, dist_coeffs);
+        for (std::size_t i = 0; i < corners.size(); ++i)
+            corners[i] = {measured_rays[i].x, measured_rays[i].y, 1.0};
+        if (!frameNormal(corners, nominal_normal)) return true;
+    }
+    // 两个法向量描述同一平面，选择相机前方的方向，保留左右偏角的符号。
+    if (nominal_normal[2] < 0.0) nominal_normal *= -1.0;
+    target.front_normal = {nominal_normal[2], nominal_normal[0], nominal_normal[1]};
     return true;
 }
 
@@ -264,7 +275,7 @@ ArmorTarget projectArmor(const ArmorResult& result, cv::Size image_size,
                 (static_cast<double>(image_size.width) * image_size.height));
             if (evaluate_front && result.bar_axes_reliable) {
                 target.front_geometry_valid = frameFrontRatio(result, rays, camera_matrix, dist_coeffs,
-                    image_size, target.front_axis_ratio, target.front_axis_ratio_upper);
+                                                              image_size, target);
                 const double left = cv::norm(rays[3] - rays[0]);
                 const double right = cv::norm(rays[2] - rays[1]);
                 const double fy = camera_matrix.at<double>(1, 1);

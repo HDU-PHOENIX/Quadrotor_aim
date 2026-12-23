@@ -38,6 +38,8 @@ struct ArmorTarget {
     int orbit_hint = 0;
     // 部分端点出画后的受限恢复，只参与中心跟踪。
     bool partial = false;
+    // 完整框口的单位法向量，按机体前、右、下排列，指向穿越方向。
+    cv::Vec3d front_normal{};
 };
 
 struct ArmorAimDiagnostics {

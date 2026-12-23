@@ -42,6 +42,7 @@ constexpr float kHoldIdleSpeedMps = kHoldPositionGain * kTrackLateralDeadbandM;
 constexpr float kPassageLateralGain = 0.44f;
 // 一度以内开始确认正面稳定性，容差内仍按当前航向误差修正。
 constexpr float kHeadingToleranceRad = static_cast<float>(CV_PI / 180.0);
+constexpr float kHeadingSearchRad = static_cast<float>(5.0 * CV_PI / 180.0);
 constexpr float kFullTurnRad = static_cast<float>(5.0 * CV_PI / 180.0);
 constexpr float kHeadingGain = 2.0f;
 // 回正时让航向和水平视线在相近的时间内收敛，前飞沿用原有航向增益。
@@ -87,6 +88,15 @@ BodyVelocity toBodyVelocity(float north, float east, float heading_rad) {
 
 BodyVelocity bodyVelocity(const FcState& fc) {
     return toBodyVelocity(fc.local_vx_mps, fc.local_vy_mps, fc.heading_rad);
+}
+
+cv::Matx33d tiltRotation(const cv::Vec2f& tilt) {
+    const double roll = tilt[0], pitch = tilt[1];
+    const double cr = std::cos(roll), sr = std::sin(roll);
+    const double cp = std::cos(pitch), sp = std::sin(pitch);
+    return cv::Matx33d(cp, sp * sr, sp * cr,
+                      0.0, cr, -sr,
+                      -sp, cp * sr, cp * cr);
 }
 
 bool validVelocity(const FcState& fc, BodyVelocity measured) {
@@ -427,6 +437,77 @@ float FlightStateMachine::approachSpeed(const VisionTarget& guide, const ArmorTa
     return -speed * correction * (1.0f - turnWeight());
 }
 
+std::optional<float> FlightStateMachine::selectedHeadingRad() const {
+    if (!config_.target_heading_rad || !heading_selection_.locked) return std::nullopt;
+    constexpr float turn = static_cast<float>(2.0 * CV_PI);
+    const float angle = std::fmod(*config_.target_heading_rad + heading_selection_.offset_rad, turn);
+    return angle < 0.0f ? angle + turn : angle;
+}
+
+void FlightStateMachine::selectHeading(const FcState& pose, const VisionTarget& guide,
+                                       const ArmorTarget& armor, std::chrono::steady_clock::time_point now) {
+    auto& selection = heading_selection_;
+    if (selection.locked || now == selection.last_frame) return;
+    constexpr float turn = static_cast<float>(2.0 * CV_PI);
+    const auto gap = std::chrono::duration<float>(config_.armor.max_sample_gap_seconds);
+    const bool fresh = pose.heading_received_at == std::chrono::steady_clock::time_point{} ||
+        (now >= pose.heading_received_at && now - pose.heading_received_at <= gap);
+    const float offset = std::remainder(pose.heading_rad - *config_.target_heading_rad, turn);
+    const bool in_window = pose.heading_valid && fresh && std::abs(offset) <= kHeadingSearchRad + 1e-6f &&
+                           config_.inApproachRange(guide);
+    if (!in_window || now < selection.last_frame || now - selection.last_frame > gap) {
+        selection.count = 0;
+        selection.single_count = 0;
+        selection.offset_rad = 0.0f;
+    }
+    selection.last_frame = now;
+    if (!in_window) return;
+
+    if (!armor.valid || armor.partial) {
+        selection.count = 0;
+        const int side = config_.singleBarDirection(guide, armor);
+        if (side * selection.single_count <= 0) selection.single_count = 0;
+        if (std::abs(selection.single_count) < static_cast<int>(kSingleBarConfirmations))
+            selection.single_count += side;
+        // 单灯条只引导小范围转向，预留一度制动余量。完整框口负责确定最终航向。
+        if (std::abs(selection.single_count) == static_cast<int>(kSingleBarConfirmations))
+            selection.offset_rad = side * (kHeadingSearchRad - kHeadingToleranceRad);
+        return;
+    }
+    selection.single_count = 0;
+
+    // 用引导灯排除明显斜视，角度由取图时的机头航向与框面法向量共同确定。
+    auto normal = armor.front_normal;
+    if (frame_tilt_) normal = tiltRotation(*frame_tilt_) * normal;
+    if (!armor.front_geometry_valid || !(normal[0] > 0.0) ||
+        guide.horizontalAxisRatio() < config_.preferred_ellipse_axis_ratio) {
+        selection.count = 0;
+        selection.offset_rad = 0.0f;
+        return;
+    }
+    const float candidate = std::remainder(offset + static_cast<float>(std::atan2(normal[1], normal[0])), turn);
+    if (!std::isfinite(candidate) || std::abs(candidate) > 2.0f * kHeadingSearchRad) {
+        selection.count = 0;
+        selection.offset_rad = 0.0f;
+        return;
+    }
+    const auto index = selection.count % selection.offsets.size();
+    selection.offsets[index] = candidate;
+    selection.headings[index] = offset;
+    if (++selection.count < selection.offsets.size()) return;
+
+    // 完整观测已足够时解除单灯条提示，限制转动期间图像与姿态的时间差带来的角度误差。
+    selection.offset_rad = 0.0f;
+    const auto span = std::minmax_element(selection.headings.begin(), selection.headings.end());
+    if (*span.second - *span.first > kHeadingToleranceRad) return;
+    auto angles = selection.offsets;
+    std::sort(angles.begin(), angles.end());
+    if (angles.back() - angles.front() > 2.0f * kHeadingToleranceRad) return;
+    const float median = angles[1];
+    selection.offset_rad = std::abs(median) <= kHeadingToleranceRad ? 0.0f : clamp(median, kHeadingSearchRad);
+    selection.locked = true;
+}
+
 bool FlightStateMachine::headingReady() const {
     return heading_error_rad_ && std::abs(*heading_error_rad_) <= kHeadingToleranceRad;
 }
@@ -646,17 +727,9 @@ bool FlightStateMachine::passageAreaReady(const FcState& fc, const ArmorTarget& 
 bool FlightStateMachine::compensateTilt(ArmorTarget& target) const {
     if (!entry_tilt_ || !frame_tilt_) return false;
     // 相机射线按机体前、右、下排列。只消除相对入口姿态的横滚和俯仰，保留航向变化。
-    const auto rotation = [](const cv::Vec2f& tilt) {
-        const double roll = tilt[0], pitch = tilt[1];
-        const double cr = std::cos(roll), sr = std::sin(roll);
-        const double cp = std::cos(pitch), sp = std::sin(pitch);
-        return cv::Matx33d(cp, sp * sr, sp * cr,
-                          0.0, cr, -sr,
-                          -sp, cp * sr, cp * cr);
-    };
     const auto ray = target.center_ray;
-    const cv::Vec3d corrected = rotation(*entry_tilt_).t() *
-        (rotation(*frame_tilt_) * cv::Vec3d(1.0, ray.x, ray.y));
+    const cv::Vec3d corrected = tiltRotation(*entry_tilt_).t() *
+        (tiltRotation(*frame_tilt_) * cv::Vec3d(1.0, ray.x, ray.y));
     if (!(corrected[0] > 1e-6)) return false;
     const cv::Point2f stabilized(static_cast<float>(corrected[1] / corrected[0]),
                                  static_cast<float>(corrected[2] / corrected[0]));
@@ -796,7 +869,7 @@ FlightStateMachine::GuideAlignment FlightStateMachine::evaluateGuideAlignment(co
         config_.front_observe_far_ellipse_ratio +
         alignment_progress * (config_.preferred_ellipse_axis_ratio -
                               config_.front_observe_far_ellipse_ratio);
-    // 固定航向模式保留轴比统计供遥测显示，方向判断和速度均独立于轴比。
+    // 选定航向后按角差确认回正，轴比平均值仅用于未配置航向的视觉绕行。
     const bool fixed = config_.target_heading_rad.has_value();
     const bool satisfactory = fixed ? headingReady() :
         shape_ratio >= required_shape_ratio && average_shape_ratio >= required_shape_ratio;

@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <deque>
@@ -40,6 +41,11 @@ struct VisionTarget {
     float y_m = 0.0f;
     float z_m = 0.0f;
     float ellipse_axis_ratio = 1.0f;
+
+    // 引导灯低于框中心，消除俯视分量后再判断水平方向的斜视程度。
+    float horizontalAxisRatio() const {
+        return valid ? ellipse_axis_ratio * std::hypot(1.0f, y_m / std::hypot(x_m, z_m)) : 0.0f;
+    }
 };
 
 class AxisRatioProbe {
@@ -204,6 +210,7 @@ public:
     bool needsGuideObservation() const;
     bool needsArmorObservation() const;
     bool passageCommitted() const { return forward_handoff_complete_; }
+    std::optional<float> selectedHeadingRad() const;
     const StateMachineDiagnostics& diagnostics() const { return diagnostics_; }
 
     // 当前高度优先使用估计器相对高度；搜索时必须额外使用有效的
@@ -239,6 +246,8 @@ private:
     float approachSpeed(const VisionTarget& guide, const ArmorTarget& armor, float forward,
                         float right, float down, bool visual_ready) const;
     bool headingReady() const;
+    void selectHeading(const FcState& pose, const VisionTarget& guide, const ArmorTarget& armor,
+                       std::chrono::steady_clock::time_point now);
     float headingRate() const;
     float turnWeight() const;
     struct GateFeedback {
@@ -312,6 +321,20 @@ private:
     };
     std::optional<GateReference> gate_reference_;
     bool close_tracking_ = false;
+    // 候选值统一表示相对于配置航向的最短角差，跨越零度时仍可直接比较。
+    struct HeadingSelection {
+        std::chrono::steady_clock::time_point last_frame{};
+        std::array<float, 3> offsets{};
+        std::array<float, 3> headings{};
+        std::size_t count = 0;
+        int single_count = 0;
+        float offset_rad = 0.0f;
+        bool locked = false;
+        bool pending() const {
+            return !locked && (offset_rad != 0.0f || (count > 0 && count < offsets.size()));
+        }
+    } heading_selection_;
+    float previous_heading_rad_ = 0.0f;
     // 进入测距范围后记录当前航向相对目标的最短角差，重新搜索时清除。
     std::optional<float> heading_error_rad_;
     std::chrono::steady_clock::time_point heading_at_{};

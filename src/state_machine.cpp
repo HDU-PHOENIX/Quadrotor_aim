@@ -270,6 +270,8 @@ void FlightStateMachine::reset() {
     last_single_bar_ = last_pair_at_ = pair_front_since_ = {};
     gate_reference_.reset();
     close_tracking_ = false;
+    heading_selection_ = {};
+    previous_heading_rad_ = 0.0f;
     heading_error_rad_.reset();
     heading_at_ = {};
     measured_yaw_radps_.reset();
@@ -350,6 +352,7 @@ void FlightStateMachine::changeState(FlightState next,
     diagnostics_.shape_probe_yaw_radps = 0.0f;
     if (next == FlightState::ArmorAlign) armor_aiming_.reset(now);
     if (next == FlightState::Search) {
+        heading_selection_ = {};
         heading_error_rad_.reset();
         resetTrackingHistory(false);
     }
@@ -409,11 +412,8 @@ FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTar
     bool front = !config_.target_heading_rad || headingReady();
     if (visual_direction) {
         const float required = was_frontal ? threshold : std::sqrt((1.0f + threshold) * 0.5f);
-        // 竖直框面下方的引导灯存在俯视分量，估算水平方向的正面程度。
-        const float horizontal = guide.valid ? guide.ellipse_axis_ratio *
-            std::hypot(1.0f, guide.y_m / std::hypot(guide.x_m, guide.z_m)) : 0.0f;
         front = (armor.front_geometry_valid && armor.front_axis_ratio >= required) ||
-            (guide.valid && guide.ellipse_axis_ratio >= threshold && horizontal >= required &&
+            (guide.valid && guide.ellipse_axis_ratio >= threshold && guide.horizontalAxisRatio() >= required &&
              (!armor.front_geometry_valid || armor.front_axis_ratio_upper >= threshold));
     }
     if (!front) pair_front_since_ = {};
@@ -438,11 +438,13 @@ FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTar
     diagnostics_.front_alignment_complete = confirmed;
     diagnostics_.armor_switch_distance_m = config_.target_distance_m;
     diagnostics_.armor_switch_distance_reached = config_.inApproachRange(guide);
-    diagnostics_.armor.complete = confirmed && diagnostics_.armor_switch_distance_reached &&
-                                  diagnostics_.armor.entry_ready;
+    diagnostics_.armor.complete = confirmed && !heading_selection_.pending() &&
+                                  diagnostics_.armor_switch_distance_reached && diagnostics_.armor.entry_ready;
     command = alignArmor(fc, guide, armor, front, command);
     if (!diagnostics_.armor.complete) return command;
 
+    // 框面方向证据不足时，保留已经通过原有航向与居中确认的配置角度。
+    if (config_.target_heading_rad) heading_selection_.locked = true;
     // 只在进入前飞时记录一次，后续位置参考的更新不会改变姿态基准。
     entry_tilt_ = frame_tilt_;
     tilt_compensated_ = entry_tilt_.has_value();
@@ -549,9 +551,9 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
     }
 
     float speed = config_.advance_speed_mps;
-    // 丢框后前飞仍沿配置航向修正路径，后退继续使用原有的实测参考。
+    // 丢框后前飞仍沿本次选定的航向修正路径，后退继续使用原有的实测参考。
     const float path_heading = state_ == FlightState::FlyForward
-        ? config_.target_heading_rad.value_or(motion_heading_rad_) : motion_heading_rad_;
+        ? selectedHeadingRad().value_or(motion_heading_rad_) : motion_heading_rad_;
     const cv::Point2f heading{std::cos(path_heading), std::sin(path_heading)};
     if (state_ == FlightState::FlyBackward) {
         const float travelled = -((fc.local_x_m - retreat_origin_x_m_) * heading.x +
@@ -666,7 +668,16 @@ FcCommand FlightStateMachine::update(const FcState& fc,
         }
         // 飞控航向顺时针增加，应用层正偏航角速度让机头向左转。
         constexpr float revolution = static_cast<float>(2.0 * CV_PI);
-        const float error = std::remainder(fc.heading_rad - *config_.target_heading_rad, revolution);
+        if (turning && !heading_selection_.locked) {
+            const float previous_offset = heading_selection_.offset_rad;
+            selectHeading(pose, target, armor, now);
+            if (heading_selection_.offset_rad != previous_offset) {
+                pair_front_since_ = front_stable_started_ = {};
+                front_alignment_complete_ = false;
+            }
+        }
+        const float target_heading = *config_.target_heading_rad + heading_selection_.offset_rad;
+        const float error = std::remainder(fc.heading_rad - target_heading, revolution);
         // 仅在收到新的航向样本时计算转速。无独立接收时间的观测使用本次采样时间。
         const auto sample = fc.heading_received_at == std::chrono::steady_clock::time_point{}
             ? now : fc.heading_received_at;
@@ -676,10 +687,12 @@ FcCommand FlightStateMachine::update(const FcState& fc,
             age < 0.0f || age > config_.armor.max_sample_gap_seconds) {
             measured_yaw_radps_.reset();
         } else if (dt > 0.0f) {
-            measured_yaw_radps_ = clamp(std::remainder(*heading_error_rad_ - error, revolution) / dt,
+            // 选择新目标时，只用相邻的实测航向计算转速，避免把目标变化计入横移补偿。
+            measured_yaw_radps_ = clamp(std::remainder(previous_heading_rad_ - fc.heading_rad, revolution) / dt,
                                         config_.max_track_yaw_radps);
         }
         heading_at_ = sample;
+        previous_heading_rad_ = fc.heading_rad;
         heading_error_rad_ = error;
     }
     if (approaching && !close_tracking_) {

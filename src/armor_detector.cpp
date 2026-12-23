@@ -599,6 +599,7 @@ ArmorResult ArmorTracker::detectHsv(const cv::Mat& image, const ArmorParams& par
             // 配对和残缺恢复只使用原始完整观测。
             previous_ = result;
             if (filtered) {
+                std::copy_n(result.corners.begin(), 4, result.measured_corners.emplace().begin());
                 result.corners = filtered_corners_;
                 result.pixel_center = center;
             } else {
