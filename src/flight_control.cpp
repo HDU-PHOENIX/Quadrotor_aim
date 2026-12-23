@@ -100,13 +100,13 @@ float lateralDamping(float gain, float response, float depth) {
 }
 
 float gateRightSpeed(const StateMachineConfig& config, const ArmorTarget& armor,
-                     BodyVelocity measured, float forward_speed) {
+                     BodyVelocity measured, float forward_speed, float gain = kPassageLateralGain) {
     // 沿框中心射线运动时横向余速为零，机头旋转引起的图像移动不参与制动。
     const float drift = measured.right - measured.forward * armor.center_ray.x;
-    const float damping = lateralDamping(kPassageLateralGain, config.armor.response_seconds,
+    const float damping = lateralDamping(gain, config.armor.response_seconds,
                                          config.target_distance_m);
     // 横移前馈随前进速度和框中心射线变化，优先保留纠偏与侧滑制动。
-    const float correction = kPassageLateralGain * armor.bearing_error_rad - damping * drift;
+    const float correction = gain * armor.bearing_error_rad - damping * drift;
     return withFeedforward(correction, forward_speed * armor.center_ray.x, config.max_lateral_speed_mps);
 }
 }  // namespace
@@ -508,21 +508,37 @@ void FlightStateMachine::captureMotionReference(const FcState& fc) {
 
 FcCommand FlightStateMachine::alignArmor(const FcState& fc, const VisionTarget& guide,
                                         const ArmorTarget& armor, bool front, FcCommand command) {
-    // yaw 可以抵消画面横移。用飞控速度检查响应时间内仍会产生的侧向和高度位移。
     const BodyVelocity measured = bodyVelocity(fc);
     const bool velocity_valid = validVelocity(fc, measured);
     const float depth = guide.valid ? std::min(guide.z_m, config_.target_distance_m)
                                     : config_.target_distance_m;
-    const bool excess_motion =
-        std::abs(measured.right) * config_.armor.response_seconds > 0.5f * depth * config_.guide_tolerance_x ||
-        std::abs(fc.local_vz_mps) * config_.armor.response_seconds > 0.5f * depth * config_.guide_tolerance_y;
-    const bool ready = front && !excess_motion;
-    if (!ready) diagnostics_.armor.complete = false;
-    if (diagnostics_.armor.complete) return command;
+    const float response = config_.armor.response_seconds;
+    if (diagnostics_.armor.complete) {
+        // 导航异常由切换当帧的 updateMotionPosition 统一处理。
+        if (!velocity_valid) return command;
+        // 射线容差等于像素容差除以焦距。扣除沿视线的运动后，在参考深度处按米预测偏差。
+        const auto withinRange = [&](float error_px, float ray, float velocity, float ray_tolerance) {
+            const float travel = (velocity - measured.forward * ray) * response;
+            const float tolerance = config_.armor.center_tolerance_px;
+            if (tolerance == 0.0f) return travel == 0.0f;
+            const float limit = depth * ray_tolerance;
+            const float error_m = (error_px / tolerance) * limit;
+            return std::abs(travel) <= limit && std::abs(error_m - travel) <= limit;
+        };
+        if (withinRange(armor.error_x_px, armor.center_ray.x, measured.right, config_.guide_tolerance_x) &&
+            withinRange(armor.error_y_px, armor.center_ray.y, fc.local_vz_mps, config_.guide_tolerance_y))
+            return command;
+        diagnostics_.armor.complete = false;
+    }
     const bool measured_gate = velocity_valid && guide.valid && !armor.partial;
-    if (measured_gate)
+    if (measured_gate) {
+        // 视觉回正模式下，距离过远时仍按半个容差限制低速接近。
+        const bool ready = front &&
+            std::abs(measured.right) * response <= 0.5f * depth * config_.guide_tolerance_x &&
+            std::abs(fc.local_vz_mps) * response <= 0.5f * depth * config_.guide_tolerance_y;
         command.vx = approachSpeed(guide, armor, measured.forward, measured.right,
                                    fc.local_vz_mps, ready);
+    }
     // 首次到达指定距离前，航向误差尚未启用，框口居中只使用平移。
     if (heading_error_rad_ || (config_.target_heading_rad && measured_gate))
         return steerGate(command, guide, armor.center_ray, armor.bearing_error_rad,
@@ -627,13 +643,48 @@ bool FlightStateMachine::passageAreaReady(const FcState& fc, const ArmorTarget& 
            std::isfinite(scale) && scale >= 1.10f;
 }
 
+bool FlightStateMachine::compensateTilt(ArmorTarget& target) const {
+    if (!entry_tilt_ || !frame_tilt_) return false;
+    // 相机射线按机体前、右、下排列。只消除相对入口姿态的横滚和俯仰，保留航向变化。
+    const auto rotation = [](const cv::Vec2f& tilt) {
+        const double roll = tilt[0], pitch = tilt[1];
+        const double cr = std::cos(roll), sr = std::sin(roll);
+        const double cp = std::cos(pitch), sp = std::sin(pitch);
+        return cv::Matx33d(cp, sp * sr, sp * cr,
+                          0.0, cr, -sr,
+                          -sp, cp * sr, cp * cr);
+    };
+    const auto ray = target.center_ray;
+    const cv::Vec3d corrected = rotation(*entry_tilt_).t() *
+        (rotation(*frame_tilt_) * cv::Vec3d(1.0, ray.x, ray.y));
+    if (!(corrected[0] > 1e-6)) return false;
+    const cv::Point2f stabilized(static_cast<float>(corrected[1] / corrected[0]),
+                                 static_cast<float>(corrected[2] / corrected[0]));
+    // 从原始角误差恢复配置目标，按去畸变后的焦距统一计算控制滤波所用的像素偏差。
+    const float goal_x = std::atan(ray.x) - target.bearing_error_rad;
+    const float goal_y = std::atan(ray.y) - target.elevation_error_rad;
+    const float dx = (stabilized.x - std::tan(goal_x)) * config_.focal_px.x;
+    const float dy = (stabilized.y - std::tan(goal_y)) * config_.focal_px.y;
+    if (!std::isfinite(dx) || !std::isfinite(dy)) return false;
+    target.center_ray = stabilized;
+    target.error_x_px = dx;
+    target.error_y_px = dy;
+    target.bearing_error_rad = std::atan(stabilized.x) - goal_x;
+    target.elevation_error_rad = std::atan(stabilized.y) - goal_y;
+    return true;
+}
+
 FcCommand FlightStateMachine::flyWithVision(const FcState& fc, const ArmorTarget& armor,
                                            const FcCommand& correction) const {
-    // 框口可见时直接使用机体系速度，各方向独立限幅。
-    const float speed = config_.advance_speed_mps;
+    // 前飞设定值立即生效，横移和升降仅补偿已经产生的前向运动。
+    const auto measured = bodyVelocity(fc);
+    const float speed = std::clamp(measured.forward, 0.0f, config_.advance_speed_mps);
     FcCommand command;
-    command.vx = -speed;
-    command.vy = -gateRightSpeed(config_, armor, bodyVelocity(fc), speed);
+    command.vx = -config_.advance_speed_mps;
+    // 横向偏差除以剩余飞行时间约为角误差乘以前速，增益上限沿用居中阶段的尺度。
+    const float max_gain = std::max(kPassageLateralGain, kTurnGain * config_.target_distance_m);
+    const float gain = std::min(kPassageLateralGain + speed, max_gain);
+    command.vy = -gateRightSpeed(config_, armor, measured, speed, gain);
     command.vz = withFeedforward(correction.vz, speed * armor.center_ray.y, config_.max_vertical_speed_mps);
     command.vyaw = config_.target_heading_rad ? headingRate() : correction.vyaw;
     return command;

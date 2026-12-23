@@ -252,6 +252,7 @@ FcState Communicate::readStateLocked(std::chrono::steady_clock::time_point now) 
         isFresh(local_position_received_at_, now, std::chrono::milliseconds(500));
     result.heading_valid = result.heading_valid &&
         isFresh(result.heading_received_at, now, std::chrono::seconds(1));
+    result.attitude_valid = result.attitude_valid && result.heading_valid;
     return result;
 }
 
@@ -538,12 +539,22 @@ void Communicate::consumeBytes(const uint8_t* data, size_t size) {
                     state_cv_.notify_all();
                 } else if (msgid == kAttitudeId &&
                            ((v2 && payload_len > 0) || payload_len >= 28)) {
+                    const float roll = getLe<float>(payload + 4);
+                    const float pitch = getLe<float>(payload + 8);
                     const float yaw = getLe<float>(payload + 12);
                     constexpr float kPi = 3.14159265358979323846f;
                     constexpr float kTwoPi = 2.0f * kPi;
-                    // 仅容许角度边界附近的数值误差，拒绝无效姿态航向。
-                    latest_state_.heading_valid = std::isfinite(yaw) &&
-                        std::abs(yaw) <= kPi + 1e-4f;
+                    const auto valid_angle = [](float angle) {
+                        return std::isfinite(angle) && std::abs(angle) <= kPi + 1e-4f;
+                    };
+                    // 航向独立校验，横滚或俯仰异常只关闭姿态补偿。
+                    latest_state_.heading_valid = valid_angle(yaw);
+                    latest_state_.attitude_valid = latest_state_.heading_valid &&
+                        valid_angle(roll) && valid_angle(pitch);
+                    if (latest_state_.attitude_valid) {
+                        latest_state_.roll_rad = roll;
+                        latest_state_.pitch_rad = pitch;
+                    }
                     if (latest_state_.heading_valid) {
                         float heading = yaw < 0.0f ? yaw + kTwoPi : yaw;
                         if (heading >= kTwoPi) heading = 0.0f;

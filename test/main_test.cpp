@@ -165,6 +165,7 @@ int main(int argc, char** argv) {
             break;
         }
         const auto observation_at = std::chrono::steady_clock::now();
+        const FcState frame_state = fc.readState();
         const auto [detection, target, armor_result, armor_target] =
             vision.observe(frame, state_machine, observation_at);
 
@@ -180,7 +181,7 @@ int main(int argc, char** argv) {
             break;
         }
         const auto now = std::chrono::steady_clock::now();
-        const FcCommand command = state_machine.update(flight_state, target, now, armor_target);
+        const FcCommand command = state_machine.update(flight_state, target, now, armor_target, &frame_state);
         fc.sendCommand(command);
         ++fps_frames;
 

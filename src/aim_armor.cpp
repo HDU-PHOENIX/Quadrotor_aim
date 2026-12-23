@@ -353,19 +353,27 @@ FcCommand ArmorAiming::update(const ArmorTarget& target,
     diagnostics_.loss_seconds = 0.0f;
     diagnostics_.filtered_x_px = filtered_x_px_;
     diagnostics_.filtered_y_px = filtered_y_px_;
-    diagnostics_.centered = std::abs(target.error_x_px) <= config_.center_tolerance_px &&
-        std::abs(target.error_y_px) <= config_.center_tolerance_px;
+    const float tolerance = config_.center_tolerance_px;
+    const auto centered = [tolerance](const ArmorTarget& sample) {
+        return std::abs(sample.error_x_px) <= tolerance && std::abs(sample.error_y_px) <= tolerance;
+    };
+    diagnostics_.centered = centered(target);
     diagnostics_.velocity_x_pxps = velocity_.x_pxps;
     diagnostics_.velocity_y_pxps = velocity_.y_pxps;
     diagnostics_.predicted_x_px = target.error_x_px + config_.response_seconds * velocity_.x_pxps;
     diagnostics_.predicted_y_px = target.error_y_px + config_.response_seconds * velocity_.y_pxps;
-    const float allowed_motion = config_.center_tolerance_px * 0.5f;
-    diagnostics_.motion_settled = samples_.size() >= 3 &&
-        std::abs(velocity_.x_pxps) * config_.response_seconds <= allowed_motion &&
-        std::abs(velocity_.y_pxps) * config_.response_seconds <= allowed_motion;
-    const bool ready = !target.partial && diagnostics_.centered && diagnostics_.motion_settled &&
-        std::abs(diagnostics_.predicted_x_px) <= config_.center_tolerance_px &&
-        std::abs(diagnostics_.predicted_y_px) <= config_.center_tolerance_px;
+    const float motion = std::max(std::abs(velocity_.x_pxps), std::abs(velocity_.y_pxps)) *
+                         config_.response_seconds;
+    const bool predictable = samples_.size() >= 3;
+    const bool in_range = !target.partial && diagnostics_.centered &&
+        std::abs(diagnostics_.predicted_x_px) <= tolerance && std::abs(diagnostics_.predicted_y_px) <= tolerance;
+    // 启程时最近两帧都要完整居中，最新一帧还要满足预测位置和移动量限制。
+    if (!flying_forward && new_sample && predictable && in_range && motion <= tolerance) {
+        const auto& previous = samples_[samples_.size() - 2].target;
+        diagnostics_.entry_ready = !previous.partial && centered(previous);
+    }
+    diagnostics_.motion_settled = predictable && motion <= tolerance * 0.5f;
+    const bool ready = in_range && diagnostics_.motion_settled;
     if (new_sample) {
         confirmations_.push_back(ready);
         if (confirmations_.size() > kMotionWindowSize) confirmations_.pop_front();

@@ -102,6 +102,72 @@ void checkResidualVelocity(const StateMachineConfig& config, FcState fc, const V
     }
 }
 
+void checkEntryPrediction() {
+    StateMachineConfig config;
+    config.target_heading_rad = 0.0f;
+    config.target_distance_m = 0.40f;
+    config.distance_tolerance_m = 0.10f;
+    config.armor.response_seconds = 0.20f;
+    config.armor.center_tolerance_px = 5.0f;
+    config.guide_tolerance_x = config.guide_tolerance_y = 5.0f / 185.0f;
+    const VisionTarget guide{true, 0, 0, config.target_distance_m};
+    FcState fc;
+    fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+    fc.local_position_valid = fc.heading_valid = true;
+    fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+    for (bool vertical : {false, true}) {
+        for (float sign : {-1.0f, 1.0f}) {
+            const auto sample = [&](float error) {
+                auto target = vertical ? observation(0, sign * error) : observation(sign * error, 0);
+                target.center_ray = {target.error_x_px / 185.0f, target.error_y_px / 185.0f};
+                return target;
+            };
+            const auto enter = [&](float first, float second, float third, float speed, float forward = 0.0f) {
+                auto moving = fc;
+                moving.local_vx_mps = forward;
+                (vertical ? moving.local_vz_mps : moving.local_vy_mps) = sign * speed;
+                FlightStateMachine machine(config);
+                machine.update(moving, guide, timeAt(0));
+                machine.update(moving, guide, timeAt(0.1), sample(first));
+                machine.update(moving, guide, timeAt(0.2), sample(second));
+                check(machine.state() == FlightState::ArmorAlign, "两帧观测尚不能完成速度估计");
+                const auto cmd = machine.update(moving, guide, timeAt(0.3), sample(third));
+                if (machine.state() == FlightState::FlyForward) {
+                    check(cmd.vx == -config.advance_speed_mps && !machine.passageCommitted(),
+                          "通过预测检查后当帧前飞，面积计时保持独立");
+                    return true;
+                }
+                check(machine.state() == FlightState::ArmorAlign, "预测超出容差时继续居中");
+                return false;
+            };
+            check(enter(7, 5, 3, 0.04f), "向中心移动每秒 20 像素，两项预测分别通过即可前飞");
+            check(enter(1, 2, 3, 0.04f) && !enter(1, 3, 5, 0.04f),
+                  "视觉预测恰好到达边界时允许前飞，超出容差时继续调整");
+            check(!enter(9, 5, 3, 0) && !enter(4, 6, 4, 0),
+                  "预测位移过大或前一帧超出容差时禁止前飞");
+            check(!enter(7, 5, 3, -0.04f) && !enter(7, 5, 3, 0.06f),
+                  "向外漂移或机体预计移动超过一个容差时禁止前飞");
+            check(enter(3, 3, 3, 0.06f, 0.5f), "沿框中心射线接近的分量不计入余速");
+        }
+    }
+
+    ArmorAiming aiming(config.armor);
+    aiming.reset(timeAt(1));
+    auto partial = observation(0, 0);
+    partial.partial = true;
+    aiming.update(observation(0, 0), timeAt(1.1));
+    aiming.update(partial, timeAt(1.2));
+    aiming.update(observation(0, 0), timeAt(1.3));
+    check(!aiming.diagnostics().entry_ready, "上一帧的残缺框口不参与启程确认");
+    aiming.update(observation(0, 0), timeAt(1.4));
+    check(aiming.diagnostics().entry_ready && !aiming.diagnostics().complete,
+          "启程确认与面积计时的稳定确认相互独立");
+    aiming.update(observation(0, 0), timeAt(1.4));
+    check(!aiming.diagnostics().entry_ready, "重复的观测时间戳不能触发前飞");
+    aiming.update(observation(0, 0), timeAt(1.7));
+    check(!aiming.diagnostics().entry_ready, "观测中断后重新估计速度");
+}
+
 void checkMotionCompletion(const ArmorAimConfig& config) {
     for (float response : {-0.1f, std::numeric_limits<float>::infinity(),
                             std::numeric_limits<float>::quiet_NaN()}) {
@@ -779,6 +845,7 @@ int main() {
     checkObservation();
     checkFrontGeometry();
     checkGateDetectionAndTracking();
+    checkEntryPrediction();
     checkMotionCompletion(aiming_config);
     checkConfigurationBoundaries(aiming_config);
 

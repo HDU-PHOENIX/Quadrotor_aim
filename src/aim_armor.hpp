@@ -56,6 +56,8 @@ struct ArmorAimDiagnostics {
     float predicted_y_px = 0.0f;
     bool motion_settled = false;
     unsigned int confirmation_count = 0;
+    // 仅用于启程。接近、绕行和前飞面积确认仍使用各自的稳定条件。
+    bool entry_ready = false;
 };
 
 bool loadArmorAimConfig(const cv::FileStorage& file, ArmorAimConfig& config);

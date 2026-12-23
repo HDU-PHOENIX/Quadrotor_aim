@@ -130,6 +130,8 @@ struct StateMachineConfig {
     float armor_pass_area_ratio = 0.18f;
 
     ArmorAimConfig armor;
+    // 去畸变图像上的像素焦距，供前飞期间的姿态补偿使用。
+    cv::Point2f focal_px{};
     ArmorAimConfig armorAimConfig() const;
     float guideYawRate(const VisionTarget& target) const;
     int singleBarDirection(const VisionTarget& guide, const ArmorTarget& armor) const;
@@ -209,7 +211,8 @@ public:
     FcCommand update(const FcState& fc,
                      const VisionTarget& target,
                      std::chrono::steady_clock::time_point now,
-                     const ArmorTarget& armor = {});
+                     const ArmorTarget& armor = {},
+                     const FcState* frame_state = nullptr);
 
 private:
     static constexpr float kMinRetainedArea = 0.97f;
@@ -261,6 +264,7 @@ private:
                          std::chrono::steady_clock::time_point now, float dt, bool correct_oblique);
     FcCommand alignArmor(const FcState& fc, const VisionTarget& guide, const ArmorTarget& armor,
                          bool front, FcCommand command);
+    bool compensateTilt(ArmorTarget& target) const;
     FcCommand flyWithVision(const FcState& fc, const ArmorTarget& armor, const FcCommand& correction) const;
     FcCommand moveAlongHeading(const FcState& fc, cv::Point2f heading, float speed) const;
     bool passageAreaReady(const FcState& fc, const ArmorTarget& armor,
@@ -268,6 +272,11 @@ private:
 
     StateMachineConfig config_;
     ArmorAiming armor_aiming_;
+    // 原始观测负责穿框确认，姿态补偿后的观测独立计算控制速度。
+    ArmorAiming passage_aiming_;
+    std::optional<cv::Vec2f> frame_tilt_;
+    std::optional<cv::Vec2f> entry_tilt_;
+    bool tilt_compensated_ = false;
     AxisRatioProbe shape_probe_;
     double configured_motion_speed_mps_;
     float retreat_tolerance_m_;

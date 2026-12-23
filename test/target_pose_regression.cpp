@@ -424,7 +424,9 @@ void checkCenteredFrameDirection(const RuntimeConfig& runtime, const FcState& fc
         for (int step = 1; step <= 20; ++step) {
             const auto command = machine.update(fc, light, timeAt(150.0 + step * dt), frame);
             if (machine.state() == FlightState::FlyForward) {
-                check(allow_forward && step >= 5, "仅持续居中且大致正面的框口允许前飞");
+                const double wait = std::max(2.0 * dt, double(runtime.flight.front_stable_seconds));
+                check(allow_forward && (step - 1) * dt + 1e-6 >= wait && (step - 2) * dt < wait - 1e-6,
+                      "连续静止居中的完整框口在满足观测数量和正面稳定时间的首帧进入前飞");
                 return;
             }
             check(machine.state() == FlightState::ArmorAlign && !machine.passageCommitted() &&
@@ -562,6 +564,94 @@ void checkFrameStageTransitions(const RuntimeConfig& runtime) {
           "完整框口重新稳定居中后进入视觉前飞，面积计时仍等待后续条件");
 }
 
+void checkPassageTilt(const RuntimeConfig& runtime) {
+    auto config = runtime.flight;
+    config.advance_timeout_seconds = 2.0f;
+    const float heading = config.target_heading_rad.value();
+    const float depth = config.target_distance_m;
+    const VisionTarget guide{true, config.guide_ray_x * depth, config.guide_ray_y * depth, depth};
+    FcState fc;
+    fc.heartbeat_valid = fc.optical_flow_distance_valid = fc.height_valid = true;
+    fc.local_position_valid = fc.heading_valid = true;
+    fc.height_m = fc.optical_flow_distance_m = config.flight_height_m;
+    fc.heading_rad = heading;
+
+    // 在相机坐标系中独立旋转固定框的视线，横滚绕光轴，俯仰绕向右的轴。
+    const auto rotation = [](double roll, double pitch) {
+        cv::Matx33d rx, rz;
+        cv::Rodrigues(cv::Vec3d(pitch, 0, 0), rx);
+        cv::Rodrigues(cv::Vec3d(0, 0, roll), rz);
+        return rx * rz;
+    };
+    const cv::Vec2f initial(0.06f, -0.035f);
+    const auto reference = rotation(initial[0], initial[1]);
+    const auto observe = [&](cv::Vec2f pose, float offset = 0.0f) {
+        const float goal_y = 180.0f * (0.5f + runtime.armor_target_y_offset_ratio);
+        std::vector<cv::Point2f> ray;
+        cv::undistortPoints(std::vector<cv::Point2f>{{160.0f + offset, goal_y - offset}}, ray,
+                            runtime.camera_matrix, runtime.dist_coeffs);
+        const auto point = rotation(pose[0], pose[1]).t() * reference * cv::Vec3d(ray[0].x, ray[0].y, 1.0);
+        std::vector<cv::Point2d> image;
+        cv::projectPoints(std::vector<cv::Point3d>{{point[0], point[1], point[2]}},
+                          cv::Vec3d::all(0), cv::Vec3d::all(0), runtime.camera_matrix, runtime.dist_coeffs, image);
+        ArmorResult result;
+        result.found = true;
+        result.pixel_center = cv::Point2f(image.front());
+        return makeArmorTarget(result, {320, 180}, runtime.camera_matrix, runtime.dist_coeffs,
+                               runtime.armor_target_y_offset_ratio);
+    };
+    const auto centered = observe(initial);
+    auto snapshot = [&](cv::Vec2f pose, double seconds) {
+        FcState frame = fc;
+        frame.attitude_valid = true;
+        frame.roll_rad = pose[0];
+        frame.pitch_rad = pose[1];
+        frame.heading_received_at = timeAt(seconds);
+        return frame;
+    };
+    FlightStateMachine machine(config);
+    double seconds = 0.0;
+    machine.update(fc, guide, timeAt(seconds));
+    for (int i = 1; i <= 10 && machine.state() != FlightState::FlyForward; ++i) {
+        seconds += 0.05;
+        const auto frame = snapshot(initial, seconds);
+        machine.update(fc, guide, timeAt(seconds), centered, &frame);
+    }
+    check(machine.state() == FlightState::FlyForward, "非零入口姿态不改变前飞准入条件");
+    const auto step = [&](const ArmorTarget& target, const FcState& frame) {
+        seconds += 0.05;
+        const auto cmd = machine.update(fc, {}, timeAt(seconds), target, &frame);
+        check(machine.state() == FlightState::FlyForward && cmd.vx == -config.advance_speed_mps,
+              "姿态补偿期间保持配置的前进速度");
+        return cmd;
+    };
+    const cv::Vec2f tilted(-0.22f, -0.19f);
+    const auto shifted = observe(tilted);
+    check(shifted.valid && std::abs(shifted.error_y_px) > 20.0f, "俯仰使原始像素产生明显纵向位移");
+    for (const auto& pose : {cv::Vec2f(0.22f, 0.04f), tilted, cv::Vec2f(-0.14f, 0.10f), tilted}) {
+        const auto cmd = step(observe(pose), snapshot(pose, seconds));
+        check(std::abs(cmd.vy) < 1e-5f && std::abs(cmd.vz) < 1e-5f,
+              "纯横滚和俯仰不引入位移指令或虚假移动速度");
+    }
+    check(!machine.diagnostics().armor.centered, "面积确认仍检查原始中心偏差");
+    auto stale = snapshot(tilted, seconds - config.armor.max_sample_gap_seconds);
+    check(step(shifted, stale).vz < 0.0f, "姿态过期时按当前视觉观测修正");
+    check(std::abs(step(shifted, snapshot(tilted, seconds)).vz) < 1e-5f,
+          "姿态恢复时不从原始像素和补偿像素之间的差值推算速度");
+    for (float offset : {-12.0f, 12.0f}) {
+        step({}, snapshot(tilted, seconds));
+        const auto cmd = step(observe(tilted, offset), snapshot(tilted, seconds));
+        check(cmd.vy * offset < 0 && cmd.vz * offset < 0, "重获框口后补偿姿态并修正真实横向与高度偏差");
+    }
+    fc.local_vx_mps = 0.5f * std::cos(heading) - 0.5f * centered.center_ray.x * std::sin(heading);
+    fc.local_vy_mps = 0.5f * std::sin(heading) + 0.5f * centered.center_ray.x * std::cos(heading);
+    step({}, snapshot(tilted, seconds));
+    const auto moving = step(shifted, snapshot(tilted, seconds));
+    check(std::abs(moving.vy + 0.5f * centered.center_ray.x) < 1e-5f &&
+              std::abs(moving.vz - 0.5f * centered.center_ray.y) < 1e-5f,
+          "实测速度前馈与视觉纠偏使用同一条补偿后的射线");
+}
+
 enum class PassageTrigger { Area, Timeout, Either, EarlyRetreat };
 enum class BarOcclusion { None, Fixed, Intermittent };
 
@@ -595,7 +685,10 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
     if (drift_side != 0.0) {
         // 从测距上界内侧开始，让固定航向先接管，再施加一次向后和侧向的速度扰动。
         const double depth = upper_depth - 0.1 * runtime.flight.distance_tolerance_m;
-        camera = {drift_side * 0.035 - depth * runtime.flight.guide_ray_x, -0.025, plane_z - depth};
+        // 相对配置目标固定起始垂直偏差，调整目标像素时保持扰动幅度一致。
+        const float initial_y = 180.0f * (0.5f + runtime.armor_target_y_offset_ratio) + 17.5f;
+        const auto initial = guideTarget(runtime, initial_y, static_cast<float>(depth));
+        camera = {drift_side * 0.035 - initial.x_m, -initial.y_m, plane_z - depth};
     } else if (initial_guide_x_m != 0.0) {
         // 将边缘观测的相机坐标转换到固定框所在的世界坐标，航向偏差由场景给定。
         const double depth = 0.54 * edge_scale;
@@ -628,6 +721,7 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
     FcCommand command;
     VisionTarget previous_guide;
     ArmorTarget previous_armor;
+    ArmorTarget last_observation;
     for (int step = 0; step < 1200 && machine.state() != FlightState::Finished; ++step) {
         const double seconds = step * dt;
         if (drift_side != 0.0 && drift_at < 0.0 && machine.state() == FlightState::ArmorAlign) {
@@ -777,23 +871,35 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
         }
         if (previous != FlightState::FlyForward && machine.state() == FlightState::FlyForward) {
             check(flight_started < 0.0, "真实投影前飞行程只记录一次起始时间");
+            const auto& limits = runtime.flight;
+            const auto& aim = machine.diagnostics().armor;
+            const double tolerance = limits.armor.center_tolerance_px;
+            const double response = limits.armor.response_seconds;
+            for (const auto* sample : {&last_observation, &observation})
+                check(sample->valid && !sample->partial && std::abs(sample->error_x_px) <= tolerance &&
+                      std::abs(sample->error_y_px) <= tolerance, "启程前最近两帧均完整居中");
+            check(std::abs(aim.velocity_x_pxps * response) <= tolerance + 1e-5 &&
+                  std::abs(aim.velocity_y_pxps * response) <= tolerance + 1e-5 &&
+                  std::abs(aim.predicted_x_px) <= tolerance && std::abs(aim.predicted_y_px) <= tolerance,
+                  "启程时视觉预测位置及移动量均在容差内");
+            // 由仿真世界速度和相机焦距独立计算预测像素，核对机体系方向与速度分解。
+            const double right = speed[0] * std::cos(heading) - speed[2] * std::sin(heading);
+            const double forward = speed[2] * std::cos(heading) + speed[0] * std::sin(heading);
+            const double depth = std::min(guide.z_m, limits.target_distance_m);
+            const double dx = (right - forward * observation.center_ray.x) * response *
+                              runtime.camera_matrix.at<double>(0, 0) / depth;
+            const double dy = (speed[1] - forward * observation.center_ray.y) * response *
+                              runtime.camera_matrix.at<double>(1, 1) / depth;
+            check(std::abs(dx) <= tolerance + 1e-5 && std::abs(dy) <= tolerance + 1e-5 &&
+                  std::abs(observation.error_x_px - dx) <= tolerance + 1e-5 &&
+                  std::abs(observation.error_y_px - dy) <= tolerance + 1e-5,
+                  "启程时机体余速产生的预测位置及移动量均在容差内");
             if (drift_side != 0.0) {
-                const auto& limits = runtime.flight;
-                const auto& aim = machine.diagnostics().armor;
                 check(returned_to_range && outside_frames > 0 && approaching_frames == outside_frames,
                       "侧向及后向扰动导致测距超出上界，在可控偏差下持续恢复距离");
                 check(lateral_overshoot_px <= limits.armor.center_tolerance_px,
                       "侧向扰动后越过框中心的最大偏差保持在居中容差内");
                 check(seconds - drift_at <= 1.4 + 1e-6, "漂移后在限定时间内完成居中并进入前飞");
-                check(aim.centered && aim.motion_settled && aim.confirmation_count >= 3 &&
-                      std::abs(aim.predicted_x_px) <= limits.armor.center_tolerance_px &&
-                      std::abs(aim.predicted_y_px) <= limits.armor.center_tolerance_px,
-                      "恢复距离后仍需当前和预测中心均达标，且通过运动和多帧确认");
-                const double right = speed[0] * std::cos(heading) - speed[2] * std::sin(heading);
-                const double depth = std::min(guide.z_m, limits.target_distance_m);
-                check(std::abs(right) * limits.armor.response_seconds <= 0.5 * depth * limits.guide_tolerance_x &&
-                      std::abs(speed[1]) * limits.armor.response_seconds <= 0.5 * depth * limits.guide_tolerance_y,
-                      "进入前飞时横向和升降的剩余位移不超过各自容差的一半");
                 std::cout << "漂移恢复 方向=" << drift_side << " 频率=" << 1.0 / dt
                           << " 延迟帧数=" << delayed_vision << " 最大深度=" << farthest
                           << " 横向超调像素=" << lateral_overshoot_px
@@ -834,6 +940,7 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
             }
             flight_started = seconds;
         }
+        last_observation = observation;
         if (machine.state() == FlightState::ArmorAlign && alignment_at < 0.0)
             alignment_at = seconds;
         if (orbit_at < 0.0 && (machine.diagnostics().shape_probe_active ||
@@ -856,8 +963,10 @@ void checkRenderedPassage(const RuntimeConfig& supplied, double passage_seconds,
         }
         if (disturbed && observation.valid && command.vx < 0.0f) {
             // 目标射线可以偏离主点，分离沿射线前飞的分量后检查纠偏方向。
-            const float right_correction = -command.vy + command.vx * observation.center_ray.x;
-            const float down_correction = command.vz + command.vx * observation.center_ray.y;
+            const double forward = std::clamp(speed[2] * std::cos(heading) + speed[0] * std::sin(heading),
+                                              0.0, double(runtime.flight.advance_speed_mps));
+            const double right_correction = -command.vy - forward * observation.center_ray.x;
+            const double down_correction = command.vz - forward * observation.center_ray.y;
             const bool yaw_correct = fixed_heading
                 ? (heading == 0.0 ? command.vyaw == 0.0f : command.vyaw * heading > 0.0)
                 : command.vyaw * observation.error_x_px < 0.0f;
@@ -1056,6 +1165,7 @@ int main() {
     check(loadRuntimeConfig("config/fly_config.yaml", "config/camera_config.yaml",
                              "config/armor_config.yaml", site), "加载正式程序共用配置");
     check(site.flight.target_heading_rad.has_value(), "现场配置提供框口目标航向");
+    checkPassageTilt(site);
     // 单独验证未配置航向时的视觉判断，保留全部原有圆周与穿框场景。
     auto config = site;
     config.flight.target_heading_rad.reset();

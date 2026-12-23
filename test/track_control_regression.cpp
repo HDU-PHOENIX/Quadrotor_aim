@@ -876,20 +876,22 @@ void checkCenteringFeedback() {
               "沿框口射线的前进分量不产生侧滑制动");
 
         // 机头跨过零度时，实测转速和当前请求的转速方向相反。
+        FlightStateMachine turning(config);
+        turning.update(fc, guide, start + 150ms);
         const auto angle = [](float a) { return a < 0.0f ? a + static_cast<float>(2 * CV_PI) : a; };
         const ArmorTarget centered{true};
         auto previous = measure(angle(side * 0.005f), 0);
         previous.heading_received_at = start + 190ms;
-        tracking.update(previous, guide, start + 200ms, centered);
+        turning.update(previous, guide, start + 200ms, centered);
         auto current = measure(angle(-side * 0.005f), side * 0.10f);
         current.heading_received_at = start + 240ms;
-        const auto turn = tracking.update(current, guide, start + 270ms, centered);
-        check(std::abs(turn.vy + turn.vyaw * guide.z_m) < 1e-5f,
+        const auto turn = turning.update(current, guide, start + 270ms, centered);
+        check(turning.state() == FlightState::ArmorAlign && std::abs(turn.vy + turn.vyaw * guide.z_m) < 1e-5f,
               "跨零度时扣除本周期实际转向所需的横移，不重复制动");
-        const auto repeated = tracking.update(current, guide, start + 320ms, centered);
+        const auto repeated = turning.update(current, guide, start + 320ms, centered);
         check(repeated.vy == turn.vy && repeated.vyaw == turn.vyaw,
               "重复读取同一条航向消息时保持转向补偿");
-        const auto expired = tracking.update(current, guide, start + 450ms, centered);
+        const auto expired = turning.update(current, guide, start + 450ms, centered);
         check((expired.vy - turn.vy) * side > 0, "过期转速不再抵消当前横移制动");
     }
 }
@@ -998,14 +1000,16 @@ void checkDistanceRecovery() {
         check(move.vx < 0 && !tracking.diagnostics().armor.motion_settled &&
               tracking.state() == FlightState::ArmorAlign, "中心仍在移动时同步修正距离");
     }
+    auto sliding_near = drifting;
+    sliding_near.local_vy_mps = 0.07f;
     for (int i = 0; i < 8; ++i) {
-        const auto hold = tracking.update(drifting, near, start + 300ms + i * 50ms, centered);
+        const auto hold = tracking.update(sliding_near, near, start + 300ms + i * 50ms, centered);
         check(hold.vx == 0 && tracking.state() == FlightState::ArmorAlign,
               "距离达标后即使中心已稳定，机体余速过大仍禁止穿框");
     }
     check(tracking.diagnostics().armor.confirmation_count >= 3, "机体制动期间继续进行视觉确认");
-    tracking.update(fc, near, start + 700ms, centered);
-    check(tracking.state() == FlightState::FlyForward, "机体余速达标后当帧进入前飞");
+    tracking.update(drifting, near, start + 700ms, centered);
+    check(tracking.state() == FlightState::FlyForward, "两轴余速降到一个容差以内后当帧进入前飞");
 
     config.armor.response_seconds = 0.0f;
     for (float limit : {0.0f, 0.60f}) {
@@ -1071,10 +1075,10 @@ void checkShortGateLoss() {
         check(machine.state() == FlightState::ArmorAlign && !machine.diagnostics().armor.complete &&
               machine.diagnostics().armor.confirmation_count == 0, "交替漏检无法通过前飞确认");
     }
-    for (int i = 10; i <= 13; ++i) {
+    for (int i = 10; i <= 12; ++i) {
         machine.update(fc, guide, start + i * 50ms, centered);
-        check(machine.state() == (i < 13 ? FlightState::ArmorAlign : FlightState::FlyForward),
-              "恢复完整观测后按原有窗口重新确认并进入前飞");
+        check(machine.state() == (i < 12 ? FlightState::ArmorAlign : FlightState::FlyForward),
+              "第九帧开始恢复完整观测，连续满足正面条件 0.15 秒后当帧进入前飞");
     }
 }
 

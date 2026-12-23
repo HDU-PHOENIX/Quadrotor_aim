@@ -164,6 +164,7 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
         !readScaledCameraMatrix(camera, cv::Size(width, height), config.camera_matrix) ||
         !readDistortionCoefficients(camera, config.dist_coeffs)) return false;
     config.focal_x_px = static_cast<float>(config.camera_matrix.at<double>(0, 0));
+    config.flight.focal_px = {config.focal_x_px, static_cast<float>(config.camera_matrix.at<double>(1, 1))};
     const float guide_y_px = height * (0.5f + config.light_target_y_offset_ratio);
     if (!std::isfinite(guide_y_px)) {
         std::cerr << "[配置] light_target_y_offset_ratio 换算后的像素坐标无法表示。\n";
@@ -175,8 +176,7 @@ bool loadRuntimeConfig(const std::string& fly_path, const std::string& camera_pa
     config.flight.guide_ray_x = reference[0].x;
     config.flight.guide_ray_y = reference[0].y;
     config.flight.guide_tolerance_x = config.flight.armor.center_tolerance_px / config.focal_x_px;
-    config.flight.guide_tolerance_y = config.flight.armor.center_tolerance_px /
-        static_cast<float>(config.camera_matrix.at<double>(1, 1));
+    config.flight.guide_tolerance_y = config.flight.armor.center_tolerance_px / config.flight.focal_px.y;
     if (!positive(config.focal_x_px) || !std::isfinite(config.flight.guide_ray_x) ||
         !std::isfinite(config.flight.guide_ray_y) ||
         !nonnegative(config.flight.guide_tolerance_x) ||
@@ -235,7 +235,7 @@ ArmorAimConfig StateMachineConfig::armorAimConfig() const {
 }
 
 FlightStateMachine::FlightStateMachine(StateMachineConfig config)
-    : config_(config), armor_aiming_(config.armorAimConfig()),
+    : config_(config), armor_aiming_(config.armorAimConfig()), passage_aiming_(config.armorAimConfig()),
       shape_probe_(config.shape_probe_interval_seconds, config.shape_probe_min_improvement,
                     config.armor.max_sample_gap_seconds) {
     if (config.target_heading_rad && !std::isfinite(*config.target_heading_rad))
@@ -262,6 +262,10 @@ void FlightStateMachine::reset() {
     state_started_ = std::chrono::steady_clock::now();
     horizontal_hold_.reset();
     armor_aiming_.reset(state_started_);
+    passage_aiming_.reset(state_started_);
+    frame_tilt_.reset();
+    entry_tilt_.reset();
+    tilt_compensated_ = false;
     single_bar_samples_ = 0;
     last_single_bar_ = last_pair_at_ = pair_front_since_ = {};
     gate_reference_.reset();
@@ -428,16 +432,21 @@ FcCommand FlightStateMachine::updateAlignment(const FcState& fc, const VisionTar
     if (correcting_oblique_ && orbiting) {
         // 停止绕行后重新采集居中观测，避免使用绕行期间积累的稳定帧直接进入前飞。
         armor_aiming_.reset(now);
-        diagnostics_.armor.complete = false;
+        diagnostics_.armor.entry_ready = false;
     }
     if (!had_pair || last_target_.valid) resetTrackingHistory(false);
     diagnostics_.front_alignment_complete = confirmed;
     diagnostics_.armor_switch_distance_m = config_.target_distance_m;
     diagnostics_.armor_switch_distance_reached = config_.inApproachRange(guide);
-    if (!confirmed || !diagnostics_.armor_switch_distance_reached) diagnostics_.armor.complete = false;
+    diagnostics_.armor.complete = confirmed && diagnostics_.armor_switch_distance_reached &&
+                                  diagnostics_.armor.entry_ready;
     command = alignArmor(fc, guide, armor, front, command);
     if (!diagnostics_.armor.complete) return command;
 
+    // 只在进入前飞时记录一次，后续位置参考的更新不会改变姿态基准。
+    entry_tilt_ = frame_tilt_;
+    tilt_compensated_ = entry_tilt_.has_value();
+    passage_aiming_ = armor_aiming_;
     captureMotionReference(fc);
     passage_samples_.clear();
     motion_last_update_ = motion_last_position_at_ = {};
@@ -487,7 +496,6 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
         return zeroCommand();
     }
     float elapsed = std::chrono::duration<float>(now - state_started_).count();
-    FcCommand visual_command;
     bool use_visual = false;
     bool begin_retreat = false;
     if (state_ == FlightState::FlyForward && !passage_visual_finished_) {
@@ -498,10 +506,8 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
         use_visual = armor.valid && !passage_visual_finished_ &&
             (armor.partial || armor.area_ratio >= passage_peak_area_ * kMinRetainedArea);
         if (use_visual) {
-            if (forward_handoff_complete_) {
-                visual_command = armor_aiming_.trackCenter(armor, now);
-            } else {
-                visual_command = armor_aiming_.update(armor, now, false, true);
+            if (!forward_handoff_complete_) {
+                armor_aiming_.update(armor, now, false, true);
                 diagnostics_.armor = armor_aiming_.diagnostics();
                 if (passageAreaReady(fc, armor, now) && diagnostics_.armor.complete) {
                     passage_started_ = now;
@@ -514,6 +520,7 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
             captureMotionReference(fc);
         } else {
             armor_aiming_.trackCenter({}, now);
+            passage_aiming_.trackCenter({}, now);
             if (passage_last_visible_ == previous_update) captureMotionReference(fc);
         }
         // 先处理本帧面积确认，仅在尚未确认时检查前飞总时长。
@@ -532,7 +539,14 @@ FcCommand FlightStateMachine::updateMotion(const FcState& fc,
         elapsed = 0.0f;
     }
     diagnostics_.motion_elapsed_seconds = elapsed;
-    if (use_visual) return flyWithVision(fc, armor, visual_command);
+    if (use_visual) {
+        ArmorTarget control_target = armor;
+        const bool compensated = compensateTilt(control_target);
+        // 姿态失效或恢复时不能把两个坐标系的差值当成框口移动速度。
+        if (compensated != tilt_compensated_) passage_aiming_.reset(now);
+        tilt_compensated_ = compensated;
+        return flyWithVision(fc, control_target, passage_aiming_.trackCenter(control_target, now));
+    }
 
     float speed = config_.advance_speed_mps;
     // 丢框后前飞仍沿配置航向修正路径，后退继续使用原有的实测参考。
@@ -587,7 +601,8 @@ FcCommand FlightStateMachine::updateTracking(const VisionTarget& target, const A
 FcCommand FlightStateMachine::update(const FcState& fc,
                                      const VisionTarget& target,
                                      std::chrono::steady_clock::time_point now,
-                                     const ArmorTarget& armor) {
+                                     const ArmorTarget& armor,
+                                     const FcState* frame_state) {
     FcCommand command{};
     diagnostics_ = {};
     diagnostics_.front_alignment_complete = front_alignment_complete_;
@@ -625,6 +640,14 @@ FcCommand FlightStateMachine::update(const FcState& fc,
         changeState(FlightState::Failsafe, now);
         return command;
     }
+    // 取图时的姿态用于视觉补偿，速度、航向与保护条件继续使用识别完成后的最新遥测。
+    frame_tilt_.reset();
+    const auto& pose = frame_state ? *frame_state : fc;
+    if (armor.valid && pose.attitude_valid && positive(config_.focal_px.x) && positive(config_.focal_px.y) &&
+        std::isfinite(pose.roll_rad) && std::isfinite(pose.pitch_rad) &&
+        pose.heading_received_at != std::chrono::steady_clock::time_point{} && now >= pose.heading_received_at &&
+        now - pose.heading_received_at <= std::chrono::duration<double>(config_.armor.max_sample_gap_seconds))
+        frame_tilt_ = cv::Vec2f(pose.roll_rad, pose.pitch_rad);
     const bool reached_distance = target.valid &&
         target.z_m <= config_.target_distance_m + config_.distance_tolerance_m;
     const bool approaching = state_ == FlightState::Search || state_ == FlightState::Track;

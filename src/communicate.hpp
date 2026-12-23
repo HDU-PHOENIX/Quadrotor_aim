@@ -36,6 +36,10 @@ struct FcState {
     bool heading_valid = false;
     // 同一条 ATTITUDE 消息被多个控制周期读取时，采样时刻保持不变。
     std::chrono::steady_clock::time_point heading_received_at{};
+    // 同一条 ATTITUDE 的横滚和俯仰，单位弧度。三轴均有效时才使用姿态补偿。
+    float roll_rad = 0.0f;
+    float pitch_rad = 0.0f;
+    bool attitude_valid = false;
 
     bool hasPreflightTelemetry() const {
         return heartbeat_valid && optical_flow_distance_valid && local_position_valid && heading_valid;
