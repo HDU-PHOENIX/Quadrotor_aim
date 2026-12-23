@@ -36,11 +36,11 @@ distance_tolerance_m: 0.1
 target_heading_deg: 180.0
 # 引导灯目标位置相对画面中心向下偏移的高度比例；0.35 在 320x180 画面对应 (160,153)
 # 比例允许任意有限数值，负值表示向上偏移。引导灯跟踪与圆周修正期间使用此高度目标。
-light_target_y_offset_ratio: 0.35
+light_target_y_offset_ratio: 0.20
 # Armor 中心的目标位置相对画面中心向下偏移的比例；正值向下，负值向上。
 # 0 表示以画面正中心为目标，ArmorAlign 和前飞阶段均以此为高度对齐基准。
 # 引导灯可见时仍使用 light_target_y_offset_ratio 控制高度，看到 Armor 后切换到此参数。
-armor_target_y_offset_ratio: 0.08
+armor_target_y_offset_ratio: 0.01
 # 引导灯跟踪及居中接近的前后速度上限，独立于 advance_speed_mps，无数值上限；0 停止接近。
 forward_speed_mps: 0.60                                                              
 # 跟踪阶段的最大左右平移速度                                                         

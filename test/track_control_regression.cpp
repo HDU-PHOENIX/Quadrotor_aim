@@ -835,6 +835,35 @@ void checkCenteringFeedback() {
             }
         }
 
+        // 首帧没有图像速度，飞控测得的余速已足以越过框中心。
+        ArmorTarget closing{true, side * 15, 0, std::atan(side * 0.08f)};
+        closing.center_ray.x = side * 0.08f;
+        const auto lateral = [&](float speed, float response) {
+            auto parameters = config;
+            parameters.target_distance_m = 0.40f;
+            parameters.armor.response_seconds = response;
+            const VisionTarget light{true, 0, 0, parameters.target_distance_m};
+            FlightStateMachine flight(parameters);
+            flight.update(fc, light, start);
+            return flight.update(measure(0, side * speed), light, start + 50ms, closing).vy * side;
+        };
+        const float stationary = lateral(0.0f, 0.20f);
+        const float slowing = lateral(0.10f, 0.20f);
+        check(stationary < slowing && slowing < 0.0f && lateral(0.18f, 0.20f) > 0.0f,
+              "框口偏离中心时根据横移余速提前减速，预计越过中心时立即制动");
+        check(lateral(0.18f, 0.0f) == stationary, "响应时间为零时保留横向位置修正并关闭余速制动");
+
+        const auto crossing = [&](float bearing) {
+            auto flight = tracking;
+            ArmorTarget frame{true, 185.0f * std::tan(bearing), 0, bearing};
+            frame.center_ray.x = std::tan(bearing);
+            return flight.update(measure(-side * 0.11f, side * 0.15f), guide, start + 50ms, frame).vy;
+        };
+        const float at_center = crossing(0.0f);
+        check(std::abs(crossing(-1e-5f) - at_center) < 0.001f &&
+                  std::abs(crossing(1e-5f) - at_center) < 0.001f,
+              "航向尚在回正时框中心越过水平目标像素，横移制动保持连续");
+
         ArmorTarget near{true, side * 4, 0, std::atan(side * 0.02f)};
         near.center_ray.x = side * 0.02f;
         const auto approaching = tracking.update(measure(0, side * 0.12f), guide, start + 50ms, near);
@@ -917,6 +946,21 @@ void checkDistanceRecovery() {
     moving.local_vx_mps = 0.9f;
     check(sample(moving, far, centered).vx == 0, "当前前向余速足以到达目标时暂停接近");
     for (float side : {-1.0f, 1.0f}) {
+        const float edge_depth = config.target_distance_m + side * config.distance_tolerance_m;
+        const auto recovery = [&](float outside, float closing_speed) {
+            auto state = fc;
+            state.local_vx_mps = side * closing_speed;
+            const VisionTarget light{true, 0, 0, edge_depth + side * outside};
+            return -side * sample(state, light, centered).vx;
+        };
+        const float slow = recovery(0.01f, 0.0f);
+        const float almost = recovery(0.001f, 0.0f);
+        check(recovery(0.0f, 0.0f) == 0.0f && almost > 0.0f && almost < 0.5f * slow &&
+                  slow < 0.5f * recovery(0.05f, 0.0f),
+              "距离从过近和过远两侧接近容差边界时连续减速，边界外仍能恢复距离");
+        check(recovery(0.01f, 0.10f) < slow && recovery(0.01f, 0.60f) == 0.0f &&
+                  recovery(0.01f, -0.30f) == slow,
+              "仅扣除朝向距离范围的余速，余速足够时停止同向驱动");
         const auto mid = sample(fc, far, offset(side * 15));
         const auto edge = sample(fc, far, offset(side * 20));
         check(std::abs(mid.vx - 0.5f * straight.vx) < 1e-5f && edge.vx == 0 &&

@@ -238,9 +238,13 @@ private:
     bool headingReady() const;
     float headingRate() const;
     float turnWeight() const;
+    struct GateFeedback {
+        float slip;
+        float gain;
+    };
     float applyHeadingTurn(FcCommand& command, const VisionTarget& guide, float ray_x,
                            float bearing_error, float right_speed = 0.0f,
-                           std::optional<float> gate_slip = std::nullopt) const;
+                           std::optional<GateFeedback> gate = std::nullopt) const;
     FcCommand steerGate(FcCommand command, const VisionTarget& guide, cv::Point2f ray,
                         float bearing, float forward, float right, bool full_gate) const;
     FcCommand bridgeArmorLoss(const FcState& fc, const VisionTarget& guide,
